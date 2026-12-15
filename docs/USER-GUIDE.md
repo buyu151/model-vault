@@ -4,6 +4,8 @@ This guide walks through the whole app in the order you meet it: pick how to run
 
 All screenshots come from the app running with **demo data** (sample models, example PCs called `GPU-SERVER`, `DESKTOP` and `LAPTOP`, example addresses such as `10.0.0.21`). Your own pages show your own models and machines.
 
+Just want it installed? The short [installation guide](../INSTALL.md) has only the install steps and a table of common problems.
+
 For every detail and the less common cases (other NAS brands, Ubuntu machines, dual boot, HTTPS, troubleshooting), see the full [setup guide](SETUP-GUIDE.md). It is also built into the app's **Help** page.
 
 **Contents**

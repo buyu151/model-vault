@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- **Installation guide.** A new short [`INSTALL.md`](INSTALL.md), linked at the top of the README: install on a NAS with Docker or on a PC or laptop, with no Git or GitHub account needed (the NAS downloads the app with one `curl` line, a PC uses Download ZIP), how to update, and a table of common problems (hidden `.env` files, `scp -O` on UGREEN, never running a second copy of the compose folder on the same NAS).
 - **Free space to keep can be 0** on a PC or laptop (Settings). Typing `0` used to save as empty, which means automatic (5 to 50 GB), so on a small drive every download stopped with "5 GB is kept free". Now 0 keeps no space free, and empty is still automatic.
 - **"Not enough free space" shows MB for small files.** A 40 MB file used to say "needs 0.0 GB more"; it now says "needs 40 MB more".
 - **Wording:** on a PC or laptop, the pull log says "already in the archive" instead of "already on the NAS". The Downloads page says where to add a Hugging Face token (Settings on a PC or laptop; `HF_TOKEN` in `.env`, Part 3, step 4 of the user guide, on the NAS) instead of pointing to DEPLOY-NAS.md. The Library page only mentions the old PowerShell PC app's `inventory.csv` when that file exists, and no longer mentions Restore from NAS in the PC app.
