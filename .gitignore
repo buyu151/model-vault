@@ -1,0 +1,16 @@
+# Per-PC settings written by the GUI (paths differ on every machine)
+AI-Models-NAS-Sync.config.json
+
+# Temporary / editor files
+*.tmp
+*.log
+.vscode/
+Thumbs.db
+desktop.ini
+
+# NAS app secrets and data (never commit)
+.env
+.env.*
+!.env.example
+nas/data/
+__pycache__/

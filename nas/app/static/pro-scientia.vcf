@@ -1,0 +1,9 @@
+BEGIN:VCARD
+VERSION:3.0
+N:Pro Scientia;;;;
+FN:Pro Scientia
+ORG:Pro Scientia
+EMAIL;TYPE=WORK:info@proscientia.ai
+TEL;TYPE=WORK,VOICE:+442039166151
+URL:https://proscientia.ai/
+END:VCARD

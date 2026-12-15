@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Restarting · AI Models NAS Sync{% endblock %}
+{% block body %}
+<div class="card">
+  <h2>Saved. Restarting the app...</h2>
+  <p>Archive: <span class="mono">{{ archive }}</span></p>
+  {% for w in warnings %}<p class="warn">{{ w }}</p>{% endfor %}
+  <p class="muted" id="msg">This page opens the app again by itself in a few seconds.</p>
+  <p class="muted">Nothing happening after a minute? The app only restarts by itself when it was started with the
+  start file (<span class="mono">Start AI Models NAS Sync</span>). Close its window and start it again.</p>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+const port={{ port|tojson }}, then={{ then|tojson }};
+const base=location.protocol+'//'+location.hostname+':'+port;
+let tries=0;
+const stay={{ 'true' if warnings else 'false' }};   // warnings: let them be read, then offer a link
+setTimeout(function poll(){
+  tries++;
+  fetch(base+'/healthz',{cache:'no-store',mode:'no-cors'}).then(()=>{
+      if(!stay){location.href=base+then;return}
+      const m=document.getElementById('msg');m.innerHTML='';const a=document.createElement('a');a.href=base+then;a.textContent='The app is back: continue';m.appendChild(a)})
+    .catch(()=>{if(tries<60)setTimeout(poll,1000);else document.getElementById('msg').textContent='The app did not come back. Start it again with its start file.'});
+},2500);
+</script>
+{% endblock %}

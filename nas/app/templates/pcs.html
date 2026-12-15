@@ -1,0 +1,134 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <div class="row" style="justify-content:space-between">
+    <h2 style="margin:0">Pull from PCs</h2>
+    <span>
+      {% if st.running %}
+      <form method="post" action="{{ url_for('pcs_stop') }}" style="display:inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Stop</button></form>
+      {% else %}
+      <form method="post" action="{{ url_for('pcs_pull') }}" style="display:inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="primary" {{ 'disabled' if not cfg.pcs }}>Pull now from all PCs</button></form>
+      {% endif %}
+    </span>
+  </div>
+  {% if standalone %}
+  <p class="muted">The app copies new and changed models from this computer's model folders, and from other PCs' read-only shared folders,
+  into the archive. Nothing in the archive is ever deleted. A PC that is off, or an archive drive that is unplugged, is tried again next time.</p>
+  {% else %}
+  <p class="muted">The NAS copies new and changed models from each PC's read-only shared folders into the shared stores. Nothing on the NAS is ever deleted.
+  A PC that is off is skipped and tried again next time. PCs can still push on demand with <b>Back up now</b> in the PC app.</p>
+  {% endif %}
+  <form method="post" action="{{ url_for('pcs_schedule') }}" class="row">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label><input type="checkbox" name="enabled" {{ 'checked' if cfg.enabled }}> Pull every day at</label>
+    <input type="text" name="daily_time" value="{{ cfg.daily_time }}" style="width:70px">
+    <button>Save</button>
+    <span class="muted">{% if standalone %}Pick a time when this computer is usually on and the archive drive is plugged in; a missed pull runs when the drive comes back the same day.{% else %}Pick a time when the PCs are usually on (and the NAS too, if it switches off at night).{% endif %}</span>
+  </form>
+  {% if not smb_user and not standalone %}<p class="err">SMB_USERNAME / SMB_PASSWORD are not set in the app's .env, so shares can't be read yet (see DEPLOY-NAS.md).</p>{% endif %}
+</div>
+
+{% if standalone and not this_pc %}
+<div class="card">
+  <h2>Back up this computer</h2>
+  <p class="muted">The app runs on this computer, so it can back up its own LM Studio, Ollama and ComfyUI model folders
+  straight into the archive. It looks for them in the usual places; you can change the paths afterwards.</p>
+  <form method="post" action="{{ url_for('pcs_add_this_pc') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+  <button class="primary">Add this computer ({{ this_pc_name }})</button></form>
+</div>
+{% endif %}
+
+{% for pc in cfg.pcs %}
+<div class="card">
+  <form method="post" action="{{ url_for('pcs_save') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="old_name" value="{{ pc.name }}">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">{{ pc.name }}</h2>
+      <span class="muted">{% set l = st.last.get(pc.name) %}{% if l %}Last pull: {{ l.result }} ({{ l.at|int|timestamp }}){% else %}Not pulled yet{% endif %}</span>
+    </div>
+    <input type="hidden" name="name" value="{{ pc.name }}">
+    <table style="margin-top:8px">
+    {% for k, s in stores.items() %}
+      <tr><td style="width:170px" class="muted">{{ s[0] }}</td>
+          <td><input type="text" name="src_{{ k }}" value="{{ pc.sources.get(k, '') }}" placeholder="\\192.168.1.x\{{ share_names[k] }}{{ ' or a folder on this computer' if standalone }} (leave empty to skip)" style="width:100%"></td>
+          <td class="muted" style="width:220px">→ {{ s[1]|join('/') }}</td></tr>
+    {% endfor %}
+    </table>
+    <div class="row" style="margin-top:10px">
+      <label><input type="checkbox" name="enabled" {{ 'checked' if pc.enabled }}> Include in the daily pull</label>
+      <button>Save</button>
+      <button formaction="{{ url_for('pcs_pull') }}" {{ 'disabled' if st.running }}>Pull now</button>
+      <button formaction="{{ url_for('pcs_pair') }}" name="for_pc" value="{{ pc.name }}" title="A one-line command that sets this PC up again (shares, helper{{ ', address tracking' if not pc.track_address }}) and keeps its name here">Set up again</button>
+      <a class="btn" href="{{ url_for('send_page', name=pc.name) }}" title="Pick models on the NAS; this PC's helper copies them into its LM Studio, Ollama or ComfyUI folder">Send models to this PC</a>
+      <button formaction="{{ url_for('pcs_delete') }}" onclick="return confirm('Remove {{ pc.name }} from the list? Its models stay on the NAS.')">Remove</button>
+    </div>
+  </form>
+</div>
+{% endfor %}
+
+<div class="card" id="add">
+  <h2>Add a PC</h2>
+  {% if pair %}
+  <p>Paste this into <b>PowerShell</b> (or Command Prompt) on {% if pair.for_pc %}<b>{{ pair.for_pc }}</b>{% else %}the new Windows PC{% endif %}, signed in as the person who uses LM Studio, Ollama or ComfyUI there:</p>
+  <div class="row">
+    <input type="text" id="paircmd" class="mono" readonly value="{{ pair.command }}" style="flex:1;min-width:300px" onclick="this.select()">
+    <button type="button" id="paircopy">Copy</button>
+  </div>
+  <p class="muted">It shares the PC's model folders read-only to the NAS (approve the administrator prompt), adds the PC to this page,
+  starts its first pull and installs the Send to PC helper. Nothing to type or paste back, and no fixed address needed in the router:
+  the helper tells the NAS when the PC's address changes.
+  {% if pair.for_pc %}This code only sets up {{ pair.for_pc }} again, under the same name.{% else %}This code only adds a new PC; to set up a PC that is already on the list again, use <b>Set up again</b> on its card.{% endif %}
+  The code <span class="mono">{{ pair.code }}</span> works once, until {{ pair.until|int|timestamp }}{% if pair.pc %}; {{ pair.pc }} is using it now{% endif %}.
+  Restarting the app cancels it.</p>
+  {% if pair.local_only %}<p class="err">This page was opened as {{ pair.url }}, which other computers can't reach.
+  Open it with this computer's network address (and allow other computers in Settings), then make a new code.</p>{% endif %}
+  <form method="post" action="{{ url_for('pcs_pair') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Make a new code</button></form>
+  {% else %}
+  <p class="muted">One step for a Windows PC: get a setup command here and paste it into PowerShell on that PC. It shares the PC's
+  LM Studio, Ollama and ComfyUI model folders read-only, adds the PC to this page and installs the Send to PC helper.</p>
+  <form method="post" action="{{ url_for('pcs_pair') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+  <button class="primary">Get a setup command</button></form>
+  {% endif %}
+  <details style="margin-top:12px"><summary>Add a PC by hand (Ubuntu, or shares you made yourself)</summary>
+  <form method="post" action="{{ url_for('pcs_save') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="old_name" value="">
+    <div class="row" style="margin-top:8px"><input type="text" name="name" placeholder="PC name, e.g. GPU-PC" required></div>
+    <table style="margin-top:8px">
+    {% for k, s in stores.items() %}
+      <tr><td style="width:170px" class="muted">{{ s[0] }}</td>
+          <td><input type="text" name="src_{{ k }}" placeholder="\\192.168.1.x\{{ share_names[k] }}{{ ' or a folder on this computer' if standalone }}, or leave empty" style="width:100%"></td>
+          <td class="muted" style="width:220px">→ {{ s[1]|join('/') }}</td></tr>
+    {% endfor %}
+    </table>
+    <div class="row" style="margin-top:10px"><label><input type="checkbox" name="enabled" checked> Include in the daily pull</label><button class="primary">Add</button></div>
+    <p class="muted">Run <span class="mono">Share-Models-For-NAS.ps1</span> (or <span class="mono">linux/share-models-for-nas.sh</span>) on the PC first: it creates the read-only shares and prints these paths.
+    <a href="{{ url_for('help_page') }}#add-windows">How to add a Windows PC</a> · <a href="{{ url_for('help_page') }}#add-ubuntu">an Ubuntu machine</a> · <a href="{{ url_for('help_page') }}#folders">where the model folders are</a></p>
+  </form>
+  </details>
+</div>
+
+<div class="card">
+  <div class="row" style="justify-content:space-between">
+    <h2 style="margin:0">Log</h2>
+    <span>
+      <button type="button" class="copylog" data-src="{{ url_for('log_txt') }}">Copy log</button>
+      <a class="btn" href="{{ url_for('log_txt', download=1) }}">Download log</a>
+    </span>
+  </div>
+  <p class="muted">Both include the PC list, recent Hugging Face downloads and the full pull log (no passwords or tokens), ready to paste into an AI chat.</p>
+  <pre id="log" class="mono" style="max-height:340px;overflow:auto;background:var(--deep);padding:10px;border-radius:6px;margin:0;white-space:pre-wrap;overflow-wrap:anywhere">{{ st.log|join('\n') or 'Nothing yet.' }}</pre>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='logtools.js') }}"></script>
+<script>
+const pc=document.getElementById('paircopy');
+if(pc)pc.onclick=async()=>{const i=document.getElementById('paircmd');i.select();
+  try{await navigator.clipboard.writeText(i.value)}catch(e){document.execCommand('copy')}pc.textContent='Copied'};
+const pre=document.getElementById('log');pre.scrollTop=pre.scrollHeight;
+let wasRunning={{ 'true' if st.running else 'false' }};
+setInterval(async()=>{try{const r=await fetch('/api/pull');if(!r.ok)return;const d=await r.json();
+  const atEnd=pre.scrollTop+pre.clientHeight>=pre.scrollHeight-20;pre.textContent=d.log.join('\n')||'Nothing yet.';if(atEnd)pre.scrollTop=pre.scrollHeight;
+  if(wasRunning&&!d.running)location.reload();wasRunning=!!d.running}catch(e){}},3000);
+</script>
+{% endblock %}

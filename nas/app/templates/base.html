@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{% block title %}AI Models NAS Sync{% endblock %}</title>
+<link rel="icon" href="{{ url_for('static', filename='icon.png') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}"></head>
+<body>
+<header>
+  <img src="{{ url_for('static', filename='logo.png') }}" alt="Pro Scientia">
+  <div><h1>AI Models NAS Sync</h1><div class="sub">&gt; models for every PC, kept {{ 'in your archive' if standalone else 'on the NAS' }}_</div></div>
+  <nav>
+    <a href="{{ url_for('downloads') }}" class="{{ 'on' if request.endpoint in ('downloads','browse') }}">Downloads</a>
+    <a href="{{ url_for('pcs') }}" class="{{ 'on' if request.endpoint == 'pcs' }}">PCs</a>
+    <a href="{{ url_for('library_page') }}" class="{{ 'on' if request.endpoint == 'library_page' }}">Library</a>
+    <a href="{{ url_for('servers_page') }}" class="{{ 'on' if request.endpoint == 'servers_page' }}">Servers</a>
+    <a href="{{ url_for('installers_page') }}" class="{{ 'on' if request.endpoint == 'installers_page' }}">Installers</a>
+    <a href="{{ url_for('repos_page') }}" class="{{ 'on' if request.endpoint == 'repos_page' }}">Repos</a>
+    <a href="{{ url_for('help_page') }}" class="{{ 'on' if request.endpoint == 'help_page' }}">Help</a>
+    {% if standalone %}<a href="{{ url_for('setup_page') }}" class="{{ 'on' if request.endpoint == 'setup_page' }}">Settings</a>{% endif %}
+    {% if not setup_needed and request.endpoint not in ('login',) %}
+    {% if archive and archive.paused %}
+    <form method="post" action="{{ url_for('resume_everything') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="small primary" title="Carry on with downloads, pulls and checks">Resume everything</button></form>
+    {% else %}
+    <form method="post" action="{{ url_for('pause_everything') }}" class="pauseall"><input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="small" title="Stop every download, pull, checksum run, repo and installer check, duplicate check and Send to PC until you resume. Use it when you need the {{ 'computer' if standalone else 'NAS' }} for something else">Pause everything</button>
+      <select name="for" class="small" title="How long to pause" aria-label="How long to pause">
+        <option value="">until I resume</option><option value="1h">for 1 hour</option><option value="3h">for 3 hours</option>
+        <option value="8h">for 8 hours</option><option value="morning">until 08:00</option></select></form>
+    {% endif %}
+    {% endif %}
+    {% if has_password and session.get('ok') %}
+    <form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="small">Log out</button></form>
+    {% endif %}
+  </nav>
+</header>
+<main>
+{% for m in get_flashed_messages() %}<div class="flash">{{ m }}</div>{% endfor %}
+{% if archive and archive.paused and not setup_needed and request.endpoint not in ('login', 'setup_page') %}
+<div class="card paused">
+  <div class="row" style="justify-content:space-between;align-items:center">
+    <div><h2 style="margin:0">Paused: everything is on hold</h2>
+    <p class="muted" style="margin:4px 0 0">Since {{ archive.paused.since|timestamp }}{% if archive.paused.until %}, carries on by itself at {{ archive.paused.until|timestamp }}{% else %}, until you resume{% endif %}.
+    Downloads, pulls, checksums, repos, installers, the duplicate check and Send to PC wait; partial files are kept and each one carries on where it stopped.</p></div>
+    <form method="post" action="{{ url_for('resume_everything') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="primary">Resume everything</button></form>
+  </div>
+</div>
+{% endif %}
+{% if archive and not archive.ok and not setup_needed and request.endpoint not in ('login', 'setup_page') %}
+<div class="card offline">
+  <h2>Archive not connected: everything is paused</h2>
+  <p>{{ archive.reason }}</p>
+  <p class="muted">Downloads, pulls, installers, repos, checksums and the duplicate check wait and carry on by themselves
+  as soon as the archive is back (checked every 15 seconds). Nothing is lost.
+  {% if standalone %}USB drive: plug it in again (same drive letter on Windows). Moved the archive? Change it in <a href="{{ url_for('setup_page') }}">Settings</a>.{% endif %}</p>
+  {% if archive.known and ('marker' in archive.reason or 'different archive' in archive.reason) %}
+  <form method="post" action="{{ url_for('archive_adopt') }}" class="row">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button onclick="return confirm({{ ('Use ' ~ archive.root ~ ' as the archive from now on? Only do this if the right drive is plugged in and mounted.')|tojson|forceescape }})">This folder is my archive</button>
+    <span class="muted">Only if the right drive is in: on Linux and macOS an unmounted drive leaves an empty folder behind.</span>
+  </form>
+  {% endif %}
+</div>
+{% endif %}
+{% block body %}{% endblock %}
+</main>
+{# Pro Scientia contact line: part of the public app. Keep it (and the Help page card) in every release. #}
+<footer class="promo">
+  <b>Want apps like this built for you?</b> Contact <a href="https://proscientia.ai/" target="_blank" rel="noopener">Pro Scientia</a>:
+  <a href="mailto:info@proscientia.ai">info@proscientia.ai</a> · <a href="tel:+442039166151">+44 (0) 203 916 6151</a> · <a href="https://proscientia.ai/" target="_blank" rel="noopener">proscientia.ai</a>
+</footer>
+<script src="{{ url_for('static', filename='sorttable.js') }}" defer></script>
+{% block scripts %}{% endblock %}
+</body></html>

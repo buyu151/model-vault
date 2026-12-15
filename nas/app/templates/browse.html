@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+{% block body %}
+<form method="post" action="{{ url_for('queue') }}">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="repo" value="{{ repo }}">
+<input type="hidden" name="revision" value="{{ revision }}">
+<div class="card">
+  <h2>{{ repo }} <span class="muted" style="font-weight:400">@ {{ revision }}</span></h2>
+  <div class="row">
+    <span class="muted">Save to:</span>
+    {% for k, label in targets.items() %}
+    <label><input type="radio" name="target" value="{{ k }}" {{ 'checked' if k == target }}> {{ label }}</label>
+    {% endfor %}
+  </div>
+  <p class="muted" id="colibrinote" style="margin:8px 0 0">{% if 'colibri' in targets %}<b>Colibri test</b> keeps quantised GGUFs for trying with <a href="{{ colibri_url }}" target="_blank" rel="noopener">Colibri</a> in a separate folder, away from the original-weight archive. Pick one quant (filter for e.g. <code>*Q4_K_M*</code>, <code>*IQ2_XXS*</code> or <code>*UD-Q2_K_XL*</code>) and tick all of its parts. To run it, copy it to a local NVMe drive first.{% endif %}</p>
+  <div class="row" style="margin-top:8px" id="comfyrow">
+    <span class="muted">ComfyUI folder:</span>
+    <select name="comfy_folder" id="comfyfolder">
+      {% if comfy_auto %}<option value="auto" selected>Auto: the folder in each file's path</option>{% endif %}
+      {% for c in comfy %}<option>{{ c }}</option>{% endfor %}</select>
+    {% if comfy_auto %}<span class="muted">Files under e.g. <code>split_files/vae/</code> go to <code>ComfyUI/models/vae</code>.</span>{% endif %}
+  </div>
+  <div class="row" style="margin-top:12px">
+    <input type="text" id="filter" placeholder="Filter files, e.g. Q4_K_M, *-Q4_K_M.gguf or *-Q4_K_M.gguf, mmproj*f16*" style="flex:1" title="Text matches anywhere. * = any characters, ? = one character. Separate several patterns with commas or spaces.">
+    <span class="muted" id="shown"></span>
+    <button type="button" onclick="tick(true)">Tick shown</button>
+    <button type="button" onclick="tick(false)">Untick all</button>
+  </div>
+  {% include "_fitbar.html" %}
+</div>
+<div class="card">
+  <table class="sortable"><thead><tr><th></th><th>File</th><th class="num">Size</th><th>Checksum</th>{% if servers %}<th>Fits on (whole quant)</th>{% endif %}</tr></thead><tbody>
+  {% for f in files %}
+  <tr data-p="{{ f.path|lower }}" {% if f.fit_attr is defined %}data-fit="{{ f.fit_attr }}"{% else %}data-nofit="1"{% endif %}><td><input type="checkbox" name="file" value="{{ f.path }}" data-size="{{ f.size }}"></td>
+    <td class="mono" data-sort="{{ f.path }}">{{ f.path }}{% if comfy_auto %} <span class="cf muted" data-cf="{{ f.comfy or '' }}"></span>{% endif %}</td><td class="num" data-sort="{{ f.size }}">{{ f.size|size }}</td>
+    <td class="muted">{{ 'SHA-256' if f.sha256 else 'size only' }}</td>
+    {% if servers %}{% if f.fits is defined %}{% set fits = f.fits %}{% include "_fitcell.html" %}{% else %}<td></td>{% endif %}{% endif %}</tr>
+  {% endfor %}
+  </tbody></table>
+</div>
+<div id="addmsg" class="flash" hidden></div>
+<div class="card row actionbar" style="justify-content:space-between">
+  <span>Selected: <b id="sel">nothing</b> · free on NAS: {{ disk.free|size }}</span>
+  <span><a class="btn" href="{{ url_for('downloads') }}">Back to search</a>
+    <button type="button" id="addq" title="Queue the ticked files and stay here, to pick more files or another folder">Add to queue</button>
+    <button class="primary" title="Queue the ticked files and go to the Downloads page">Download to NAS</button></span>
+</div>
+</form>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='fits.js') }}" defer></script>
+<script>
+function fmt(n){const u=['B','KB','MB','GB','TB'];let i=0;n=+n||0;while(n>=1024&&i<4){n/=1024;i++}return (i<2?n.toFixed(0):n.toFixed(1))+' '+u[i]}
+const boxes=[...document.querySelectorAll('input[name=file]')];
+function upd(){const s=boxes.filter(b=>b.checked);if(s.length){const m=document.getElementById('addmsg');if(m&&m.textContent.startsWith('Tick'))m.hidden=true}document.getElementById('sel').textContent=s.length?`${s.length} file(s), ${fmt(s.reduce((a,b)=>a+ +b.dataset.size,0))}`:'nothing'}
+function tick(on){boxes.forEach(b=>{const r=b.closest('tr');if(!on||!(r.classList.contains('hide')||r.classList.contains('fithide')))b.checked=on});upd()}
+boxes.forEach(b=>b.addEventListener('change',upd));
+// Filter: plain text matches anywhere in the path; * and ? are wildcards matched against the whole
+// path or just the file name (so *-Q4_K_M.gguf also finds files in subfolders). Several patterns,
+// separated by commas or spaces, show files matching any of them. Case is ignored.
+function matcher(q){
+  const terms=q.toLowerCase().split(/[\s,]+/).filter(Boolean);
+  if(!terms.length) return null;
+  const tests=terms.map(t=>{
+    if(!/[*?]/.test(t)) return p=>p.includes(t);
+    const re=new RegExp('^'+t.replace(/[.+^${}()|[\]\\]/g,'\\$&').replace(/\*/g,'.*').replace(/\?/g,'.')+'$');
+    return p=>re.test(p)||re.test(p.slice(p.lastIndexOf('/')+1));
+  });
+  return p=>tests.some(f=>f(p));
+}
+function applyFilter(){const m=matcher(document.getElementById('filter').value);let n=0;
+  document.querySelectorAll('tr[data-p]').forEach(r=>{const hide=!!m&&!m(r.dataset.p);r.classList.toggle('hide',hide);if(!hide)n++});
+  document.getElementById('shown').textContent=m?`${n} shown`:''}
+document.getElementById('filter').addEventListener('input',applyFilter);
+// "Add to queue": queue what is ticked with the current destination and folder, then stay on this list
+// (ticks cleared, filter and choices kept) so more files can be added, e.g. to another ComfyUI folder.
+document.getElementById('addq').addEventListener('click',async()=>{
+  const form=document.getElementById('addq').form, box=document.getElementById('addmsg'), btn=document.getElementById('addq');
+  if(!boxes.some(b=>b.checked)){box.textContent='Tick at least one file.';box.hidden=false;return}
+  const fd=new FormData(form); fd.set('stay','1'); btn.disabled=true;
+  try{
+    const r=await fetch(form.action,{method:'POST',body:fd,headers:{'Accept':'application/json'}});
+    let d; try{d=await r.json()}catch(e){d={ok:false,error:'The NAS answered '+r.status+'. Reload the page and try again.'}}
+    box.textContent=d.ok?d.message+' Queue now: '+fmt(d.queued_bytes)+' to download.':d.error;
+    box.hidden=false;
+    if(d.ok){boxes.forEach(b=>b.checked=false);upd()}
+  }catch(e){box.textContent='Could not reach the NAS: '+e;box.hidden=false}
+  finally{btn.disabled=false}
+});
+function comfy(){const t=document.querySelector('input[name=target]:checked').value, on=t==='comfy';
+  document.getElementById('colibrinote').style.display=t==='colibri'?'':'none';
+  document.getElementById('comfyrow').style.display=on?'':'none';
+  const sel=document.getElementById('comfyfolder').value;
+  // show where each file will land in ComfyUI
+  document.querySelectorAll('.cf').forEach(s=>{const f=sel==='auto'?s.dataset.cf:sel;
+    s.textContent=!on?'':(f?'→ '+f:(sel==='auto'?'(left out: no ComfyUI folder)':''))})}
+document.querySelectorAll('input[name=target]').forEach(r=>r.addEventListener('change',comfy));
+document.getElementById('comfyfolder').addEventListener('change',comfy);comfy();
+</script>
+{% endblock %}

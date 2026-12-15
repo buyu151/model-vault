@@ -1,0 +1,80 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">App installers</h2>
+    <form method="post" action="{{ url_for('installers_check') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="primary" {{ 'disabled' if st.running }}>Check for new versions</button></form></div>
+  <p class="muted">The NAS keeps the installers for LM Studio, LM Studio Bionic, Ollama, ComfyUI, Cline, OpenCode, Claude, Claude Code, ChatGPT, Hermes, Colibri and Git (with Git LFS), plus the NVIDIA GPU driver and the experimental open-source nvdriver, for Windows and Ubuntu. <b>Every version is kept</b>, so you can set up a PC again or roll back to an older version, unless you choose <b>Keep newest</b> 1 to 20 for an installer: then only its newest versions stay, and the oldest is deleted each time a new one is kept.
+    Files are on the NAS share in <code>Local_AI_models\installers\&lt;App&gt;\&lt;OS&gt;\&lt;version&gt;</code>, each with a <code>.sha256</code> next to it. Installers that the PC app (or you) put straight into <code>installers</code> are listed too, and stay where they are (unless a <b>Keep newest</b> limit deletes them).</p>
+  <p style="margin:0 0 12px">Installers use <b id="itotal">{{ total.size|size }}</b> on the NAS <span class="muted">({{ total.versions }} version(s), {{ total.files }} file(s))</span></p>
+  <form method="post" action="{{ url_for('installers_settings') }}" class="row" style="gap:14px;flex-wrap:wrap">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label><input type="checkbox" name="auto" {{ 'checked' if cfg.auto }}> Check once a day by itself</label>
+    {% for s in items if s.kind != 'local' %}<label class="muted"><input type="checkbox" name="on_{{ s.id }}" {{ 'checked' if s.on }}> {{ s.app }} {{ s.os }}{% if 'portable' in s.id %} portable{% endif %}</label>{% endfor %}
+    <button class="small">Save</button>
+  </form>
+  <div class="row" style="justify-content:flex-end;margin-top:12px"><button type="button" class="small copylog" data-src="{{ url_for('log_file', name='installers') }}" title="Copy the whole Installers log">Copy log</button></div>
+  <pre id="ilog" class="mono" style="max-height:240px;overflow:auto;background:var(--deep);padding:10px;border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0 0{{ '' if st.log else ';display:none' }}">{{ st.log[-30:]|join('\n') }}</pre>
+</div>
+
+<div class="tabs" role="tablist">
+  {% for t in tabs %}<a href="#{{ t.slug }}" role="tab" data-tab="{{ t.slug }}">{{ t.name }} <span class="muted">{{ t.versions }}{% if t.size %} · {{ t.size|size }}{% endif %}</span></a>{% endfor %}
+</div>
+{% for t in tabs %}
+<section class="tabpane" id="{{ t.slug }}">
+{% if t.name.startswith('nvdriver') %}<div class="card"><p class="err" style="margin:0"><b>Experimental.</b> nvdriver is an open-source replacement for NVIDIA's own Linux kernel driver (and a Windows version), from <a href="https://github.com/nvdriver/nvdriver" target="_blank" rel="noopener">github.com/nvdriver/nvdriver</a>. The NAS only keeps each release's source as an archive: nothing in this app or its scripts installs it. A kernel driver can stop a PC from booting to a desktop, so read its README and try it only on a machine you can recover, with the NVIDIA driver from the <a href="#tab-nvidia-driver">NVIDIA driver</a> tab at hand.</p></div>{% endif %}
+{% for s in t["items"] if s.kind != 'local' or s.versions %}
+<div class="card">
+  <div class="row" style="justify-content:space-between">
+    <h2 style="margin:0">{{ s.app }} <span class="muted">{{ s.os }}</span> <span class="muted isize" style="font-size:14px;font-weight:normal">{{ s.size|size if s.versions else '' }}</span></h2>
+    <span class="row" style="gap:8px"><span class="muted">{{ s.note }}</span>
+      <label class="muted" title="Every version, or only the newest few. With a number, older versions are deleted from the NAS (it shows what and asks first), and from then on the oldest goes each time a new version is kept.">Keep
+        <select class="ikeep" data-id="{{ s.id }}" data-old="{{ s.limit or 'all' }}"><option value="all">every version</option>
+          {% for n in choices %}<option value="{{ n }}" {{ 'selected' if s.limit == n }}>newest {{ n }}</option>{% endfor %}
+          {% if s.limit and s.limit not in choices %}<option value="{{ s.limit }}" selected>newest {{ s.limit }}</option>{% endif %}</select></label>
+      {% if s.kind != 'local' %}<form method="post" action="{{ url_for('installers_check') }}#{{ t.slug }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+        <button class="small" name="id" value="{{ s.id }}" {{ 'disabled' if st.running }}>Check now</button></form>{% endif %}</span></div>
+  <p class="muted isaved" style="margin:6px 0 0;text-align:right;font-size:12px" aria-live="polite"></p>
+  {% if s.versions %}
+  <table class="sortable" style="margin-top:10px"><thead><tr><th>Version</th><th>Kept on</th><th>File</th><th class="num">Size</th><th class="nosort">SHA-256</th><th class="nosort"></th></tr></thead><tbody>
+  {% for v in s.versions %}{% for f in v.files %}
+  <tr><td class="mono" data-sort="{{ v.at }}">{{ v.version }}{% if loop.first and v is sameas s.versions[0] %} <span class="st complete">latest</span>{% endif %}</td>
+    <td data-sort="{{ v.at }}">{{ v.at|int|timestamp }}</td><td class="mono">{{ f.name }}{% if f.imported_from %} <span class="muted" title="Found in the installers folder, where the PC app saves installers. It stays there.">(installers folder)</span>{% endif %}</td>
+    <td class="num" data-sort="{{ f.size }}">{{ f.size|size }}</td><td class="mono muted" title="{{ f.sha256 }}">{{ f.sha256[:12] }}…</td>
+    <td><a class="btn small" href="{{ url_for('installers_file', rel=f.rel) }}">Download</a></td></tr>
+  {% endfor %}{% endfor %}</tbody></table>
+  <p class="muted" style="margin:8px 0 0">{{ s.versions|length }} version(s), {{ s.size|size }}. {{ 'Keeps the newest %d.'|format(s.limit) if s.limit else 'Keeps every version.' }}</p>
+  {% else %}<p class="muted" style="margin:10px 0 0">None kept yet: press <b>Check now</b>.</p>{% endif %}
+</div>
+{% endfor %}
+</section>
+{% endfor %}
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='tabs.js') }}"></script>
+<script src="{{ url_for('static', filename='logtools.js') }}"></script>
+<script>
+// Keep newest N: saves in place; if it deletes older versions it shows what and how much first, and asks
+for(const sel of document.querySelectorAll('select.ikeep')){
+  sel.addEventListener('change',async()=>{const card=sel.closest('.card'),note=card.querySelector('.isaved'),id=sel.dataset.id,keep=sel.value;
+    const back=()=>{sel.value=sel.dataset.old};
+    sel.disabled=true;
+    try{const p=await (await fetch('{{ url_for('installers_limit_preview') }}?id='+encodeURIComponent(id)+'&keep='+encodeURIComponent(keep))).json();
+      if(!p.ok){note.textContent=p.message;back();return}
+      if(p.files&&!confirm(p.message)){back();return}
+      if(p.files)note.textContent='Deleting...';
+      const fd=new FormData();fd.set('csrf','{{ csrf }}');fd.set('id',id);fd.set('keep',keep);fd.set('plan',p.plan);
+      const d=await (await fetch('{{ url_for('installers_limit') }}',{method:'POST',body:fd,headers:{'X-Requested-With':'fetch'}})).json();
+      note.textContent=d.message;
+      if(!d.ok){back();return}
+      sel.dataset.old=keep;
+      if(p.files)setTimeout(()=>location.reload(),1500)}
+    catch(err){back();note.textContent="Couldn't save, try again."}
+    finally{sel.disabled=false}})}
+{% if st.running %}
+const t=setInterval(async()=>{try{const d=await (await fetch('{{ url_for('api_installers') }}')).json();
+  const el=document.getElementById('ilog');el.style.display='';el.textContent=d.log.join('\n');
+  if(!d.running){clearInterval(t);location.reload()}}catch(e){}},2000);
+{% endif %}
+</script>
+{% endblock %}

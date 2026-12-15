@@ -1,0 +1,191 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <h2>Quick help</h2>
+  <div class="helpgrid">
+    <a class="helptile" href="#add-windows"><b>Add a Windows PC</b><span class="muted">One command from PCs → Add a PC</span></a>
+    <a class="helptile" href="#add-ubuntu"><b>Add an Ubuntu machine</b><span class="muted">Same idea, with the Linux script</span></a>
+    <a class="helptile" href="#folders"><b>Where are the model folders?</b><span class="muted">LM Studio, Ollama, ComfyUI on each OS</span></a>
+    <a class="helptile" href="#use"><b>Using the app</b><span class="muted">Search, filter, queue, Library checks</span></a>
+    <a class="helptile" href="#send"><b>Send models to a PC</b><span class="muted">Copy a model from the NAS into a PC's app</span></a>
+    <a class="helptile" href="#update"><b>Updating the NAS app</b><span class="muted">After a change is merged on GitHub</span></a>
+    <a class="helptile" href="#problems"><b>Something isn't working</b><span class="muted">Copy log, and the usual fixes</span></a>
+    <a class="helptile" href="#contact"><b>Want apps like this built?</b><span class="muted">Contact Pro Scientia</span></a>
+  </div>
+</div>
+
+<div class="card help" id="add-windows">
+  <h2>Add a Windows PC</h2>
+  <p><b>The easy way (one command):</b></p>
+  <ol>
+    <li>Here, on <a href="{{ url_for('pcs') }}">PCs</a> → <b>Add a PC</b>, press <b>Get a setup command</b> and <b>Copy</b>.</li>
+    <li>On the new PC, signed in as the person who uses LM Studio, Ollama or ComfyUI, open <b>PowerShell</b> (or Command Prompt), paste the command and press Enter.</li>
+    <li>Approve the administrator prompt. A second window shares the model folders read-only, sets up the <code>nasbackup</code> account with the NAS's password, and adds the PC here; it closes by itself. If ComfyUI isn't found it asks for the folder (Enter skips it).</li>
+    <li>Then it installs the <b>Send to PC</b> helper. Done: the PC is on <a href="{{ url_for('pcs') }}">PCs</a> and its first pull has started.</li>
+  </ol>
+  <p class="muted">The code in the command works once, for 30 minutes. No router reservation is needed: the helper tells the NAS when the PC's address changes, and the NAS updates the share paths. To set up a PC that is already on the list again (after moving a model folder, or reinstalling Windows), press <b>Set up again</b> on its card for a command tied to it; it updates the PC instead of adding it twice. A plain code only adds new PCs. The command travels over plain HTTP like the rest of the app, unless you open the app through HTTPS. If the network is <b>Public</b>, the setup warns you: switch it to Private (Windows Settings → Network) and run it again.</p>
+  <p><b>By hand</b> (if you prefer, or the command can't reach the NAS):</p>
+  <ol>
+    <li>On the PC, download <code>Share-Models-For-NAS.ps1</code> from the repo on GitHub (top folder, <b>Download raw file</b>).</li>
+    <li>Open a <b>normal</b> PowerShell (not as administrator) and run:
+<pre class="mono">cd $env:USERPROFILE\Downloads
+Unblock-File .\Share-Models-For-NAS.ps1
+powershell -ExecutionPolicy Bypass -File .\Share-Models-For-NAS.ps1</pre>
+      It asks for administrator rights itself. If ComfyUI isn't found, add <code>-ComfyUIModels "&lt;path&gt;"</code>.</li>
+    <li>First time on that PC it asks for the <b><code>nasbackup</code> password</b>: the same as <code>SMB_PASSWORD</code> in the NAS <code>.env</code> (not the app password). Typed the wrong one? In an admin PowerShell: <code>net user nasbackup *</code>.</li>
+    <li>It prints this PC's address and the share paths, like <code>\\192.168.1.20\ai-lmstudio-models</code>. Reserve that address for the PC in the router.</li>
+    <li>Here, on <a href="{{ url_for('pcs') }}">PCs</a> → <b>Add a PC</b> → <b>Add a PC by hand</b>: name, paste the paths, <b>Add</b>, then <b>Pull now</b>.</li>
+    <li>If the script says the network is <b>Public</b>, switch it to Private (Windows Settings → Network) and run it again.</li>
+  </ol>
+</div>
+
+<div class="card help" id="add-ubuntu">
+  <h2>Add an Ubuntu machine</h2>
+  <ol>
+    <li>Get <code>linux/share-models-for-nas.sh</code> (clone the repo, or download it from GitHub).</li>
+    <li>From your normal account (not root):
+<pre class="mono">sudo bash share-models-for-nas.sh</pre>
+      Options: <code>--comfy &lt;path&gt;</code>, <code>--lmstudio &lt;path&gt;</code>, <code>--ollama &lt;path&gt;</code>. It installs Samba if needed.</li>
+    <li>It asks for the Samba password of <code>nasbackup</code>: the same <code>SMB_PASSWORD</code> as above. Change it later with <code>sudo smbpasswd nasbackup</code>.</li>
+    <li>Add the printed paths on <a href="{{ url_for('pcs') }}">PCs</a> and press <b>Pull now</b>.</li>
+    <li><b>Back up now</b> from Ubuntu: <code>bash nas-pull-now.sh</code> (asks once for the PC name and <code>PULL_TOKEN</code>).
+      {% if not pull_token %}<span class="err">PULL_TOKEN isn't set in the NAS .env yet, so this is off.</span>{% endif %}</li>
+    <li><b>Dual boot</b> (Windows + Ubuntu on one machine): use <b>one</b> PC entry. Both scripts use the same share names, and with the same network card the router gives the same address, so the NAS pulls whichever OS is running. On Ubuntu Wi-Fi, set the MAC address to <i>Permanent</i>.</li>
+  </ol>
+</div>
+
+<div class="card help" id="use">
+  <h2>Using the app</h2>
+  <ul>
+    <li><b><a href="{{ url_for('downloads') }}">Downloads</a></b>: search Hugging Face as you type, or paste a repo. <b>List files</b>, then sort by clicking a column header.
+      Filter with text or wildcards (<code>*-Q4_K_M.gguf</code>, <code>mmproj*f16*</code>, several separated by commas); <b>Tick shown</b> ticks just those.
+      For ComfyUI repos laid out like Comfy-Org's, choose <b>Auto</b> so each file goes to its own folder. <b>Add to queue</b> keeps you on the list to add more; <b>Download to NAS</b> opens the queue.</li>
+    <li><b>Queue</b>: speed and time left per file and in total. <b>At once</b> runs 1 to 4 downloads together. <b>Stop</b> pauses (Retry resumes); <b>Cancel</b> deletes the partial file. <b>Pause all</b> stops every download at once and keeps the partial files; <b>Resume all</b> carries on. To hold <i>everything</i> (pulls, checksums, repos, installers and the duplicate check too), use <b>Pause everything</b> at the top right of every page, for as long as you like or for 1, 3 or 8 hours or until 08:00; <b>Resume everything</b> carries on. Files already on the NAS are reflinked, not downloaded again. Finished files move to the <b>Finished</b> tab, with a button per model that says whether the model is <b>complete</b>; <b>Clear finished</b> there can clear one model at a time.</li>
+    <li><b>Colibri test</b>: to try a huge model with <a href="https://justvugg.github.io/colibri/" target="_blank" rel="noopener">Colibri</a>, list a GGUF repo, filter for one quant (Q4 or smaller, e.g. <code>*Q4_K_M*</code>), tick all its parts and choose <b>Colibri test</b>. It goes to <code>Colibri_test\&lt;owner&gt;\&lt;model&gt;</code>, apart from the archive. Colibri itself is in the <b>Colibri</b> tab on Installers. Copy the model to a local NVMe drive before running it: Colibri streams weights from disk, and the network is much slower.</li>
+    <li><b><a href="{{ url_for('library_page') }}">Library</a></b>: one tab per store (LM Studio, Ollama, ComfyUI, Hugging Face copies), plus Missing files, Checksums and Duplicates tabs. <b>Check every model</b> finds missing parts (no model file, only mmproj; split GGUF, mmproj, shards, config/tokenizer, ComfyUI text encoder/VAE, Ollama blobs) and <b>Queue missing files</b> fetches them (files already in the download queue show their progress instead); <i>guess</i> sources need checking. <b>Check for duplicates</b> then <b>Store once</b> shares identical model files' space; nothing is deleted. Leave runtime DLLs under <code>machines/</code> alone. <b>Checksums</b> reads every model file again and compares it with Hugging Face's SHA-256 (downloads), the blob name (Ollama) or its first check (PC copies). <b>Damaged</b> = changed although nothing wrote to it; <b>Download again</b> keeps the bad copy as <code>.damaged-&lt;date&gt;</code> for you to delete. Files are re-checked every 30 days by default; <b>Check what's due</b> runs that now, <b>Stop</b> is safe. The <b>Checksum</b> column on each store tab shows the result per model. <b>Delete</b> on a model deletes its files from the NAS after you type the code it shows (shared Ollama blobs stay); a model still on a PC is copied back by that PC's next pull.</li>
+    <li><b><a href="{{ url_for('installers_page') }}">Installers</a></b>: one tab per app, with every version of the LM Studio, LM Studio Bionic, Ollama, ComfyUI, Cline (VS Code extension, desktop app and CLI), OpenCode (terminal and desktop app), Claude (desktop app and Claude Code), ChatGPT, Hermes (desktop app, setup and agent source), Colibri, Git (with Git LFS, the 4 newest releases and every one after, so the <b>Repos</b> copies work offline) and NVIDIA GPU driver installers (plus the source of the <i>experimental</i> open-source nvdriver, kept as an archive only and never installed by anything here), for Windows and Ubuntu, checked once a day. To roll back, uninstall the app (models and settings stay) and run an older version. The files are also on the share under <code>installers\&lt;App&gt;\&lt;OS&gt;\&lt;version&gt;</code>. Installers the PC app saved straight into <code>installers</code> are listed too, and stay where they are, including this project's own PC app zips. The line at the top says how much space all installers use, and each tab and installer shows its own size. <b>Keep</b> on each installer chooses <b>every version</b> (the default) or only the <b>newest</b> 1 to 20: choosing a number shows which older versions it deletes and how much space that frees, and asks first; from then on the oldest is deleted each time a new version is kept (including copies the PC app saved into <code>installers</code>).</li>
+    <li><b><a href="{{ url_for('repos_page') }}">Repos</a></b>: keeps a full copy of GitHub repositories (every branch, tag and the whole history) in <code>GitHub\&lt;owner&gt;\&lt;name&gt;.git</code> and checks them for new commits every 24 hours (you can change the hours). Paste <code>owner/name</code> or a github.com link and press <b>Add and copy</b>. Branches or tags deleted or rewritten on GitHub keep their old version under <code>refs/archived</code>, and a repo deleted from GitHub stays on the NAS. With <b>Releases</b> ticked, the release files (installers, binaries) and notes are kept in <code>&lt;name&gt;.releases</code>; <b>files for newest</b> sets how many releases keep their files for that repo (empty = the page's number), and <b>Trim release files</b> deletes older releases' files after showing how much it frees (notes stay); <b>Trim release files (all repos)</b> above the list does it for every repo at once. The Size column is each repo's total (code plus releases), and the line above the list totals all repos. <b>files matching</b> chooses which release files to keep with wildcards, such as <code>!*darwin* !*arm64*</code> to skip macOS and ARM builds (empty = all files). A <b>GitHub token</b> (top of the page, with the steps to make one) lets private repos be copied and raises GitHub's API limit from 60 to 5,000 calls an hour; the box shows when it expires and warns 14 days before. <b>Copy log</b> copies the whole Repos log. <b>Remove</b> takes a repo off the list and keeps its copy; <b>Delete</b> also deletes its copy and releases from the NAS, after you type the code it shows. <b>Download .zip</b> gives the current files; to restore everything offline, see <a href="#restore-repo">Restore a repository offline</a>.</li>
+    <li><b><a href="{{ url_for('servers_page') }}">Servers</a></b>: GPUs, RAM and SSD space of each server, starting with two examples; edit them to match your machines, add or remove servers here. <b>Fits on</b> (Library and the Hugging Face file list) then shows only models that run on the chosen server: on its GPUs, with GPUs + RAM (slower), or with Colibri streaming from SSD (slowest). It is an estimate from file sizes; long contexts need more. A chip shows the quant used (<code>?</code> when the file name has none; hover for the full name). <b>draft/aux only</b> marks draft or MTP heads for speculative decoding, which can't run on their own; Missing files flags a folder with only those as "no main weights". Chip colours: green = GPU memory, yellow = GPU + RAM, grey = Colibri or draft/aux only.</li>
+    <li><b><a href="{{ url_for('pcs') }}">PCs</a></b>: <b>Add a PC</b> gives a one-line setup command for a new Windows PC, <b>Pull now</b>, the daily time, <b>Send models to this PC</b>, and <b>Copy log</b> for troubleshooting (no secrets in it).</li>
+  </ul>
+</div>
+
+<div class="card help" id="send">
+  <h2>Send models to a PC</h2>
+  <p>On <a href="{{ url_for('pcs') }}">PCs</a>, press <b>Send models to this PC</b>, tick LM Studio, Ollama or ComfyUI models and press <b>Send</b>.
+    The NAS never writes to a PC: a small helper on the PC checks the NAS every minute, copies the files into its own models folder and shows progress here.
+    {% if not pull_token %}<span class="err">PULL_TOKEN isn't set in the NAS .env yet, so the helper can't sign in.</span>{% endif %}</p>
+  <ol>
+    <li><b>Windows</b>, once per PC: download <code>Get-Models-From-NAS.ps1</code> from the repo, then in a <b>normal</b> PowerShell (not administrator):
+<pre class="mono">cd $env:USERPROFILE\Downloads
+Unblock-File .\Get-Models-From-NAS.ps1
+powershell -ExecutionPolicy Bypass -File .\Get-Models-From-NAS.ps1 -Install</pre>
+      It asks for the PC name (as on the PCs page) and the <code>PULL_TOKEN</code>, then runs hidden whenever you're signed in. Log: <code>%APPDATA%\ai-models-nas-sync\fetch.log</code>. Remove: <code>-Uninstall</code>.</li>
+    <li><b>Ubuntu</b>, once: <code>bash linux/nas-fetch.sh --install</code> (same questions; a systemd user timer checks every minute). Log: <code>journalctl --user -u ai-models-nas-fetch</code>. For a machine nobody signs in to: <code>sudo loginctl enable-linger $USER</code>.</li>
+    <li><b>Fit on &lt;PC&gt;</b>: each model says how well it runs on that PC, from its entry on <a href="{{ url_for('servers_page') }}">Servers</a> (same name as on PCs; case doesn't matter).
+      <span class="st fitc r3 best">best fit · GPU</span> runs fully in its GPU memory, <span class="st fitc r2">+RAM</span> needs system RAM too (slower),
+      <span class="st fitc r1">Colibri</span> only streams from SSD, <span class="st fitc r0">too big</span> doesn't fit at all (you're asked before sending one).
+      For a folder with several quants it names the biggest quant that runs best; Send still copies the whole folder. Use the <b>all models / best fit only / runs on</b> list to hide the rest, or click <b>Fit on</b> to sort. No entry or no GPU and RAM on Servers: the page says so and shows no labels.</li>
+    <li>Files already on the PC with the same size are skipped; an interrupted copy resumes. Ollama models arrive data first, manifest last, so Ollama never sees half a model. LM Studio and ComfyUI may need <b>refresh</b> to list new files.</li>
+    <li>Wrong folder? Windows: set <code>lms</code>, <code>ollama</code> or <code>comfy</code> in <code>%APPDATA%\ai-models-nas-sync\fetch.json</code>. Ubuntu: <code>LMS_DIR</code>, <code>OLLAMA_DIR</code>, <code>COMFY_DIR</code> in <code>~/.config/ai-models-nas-sync.conf</code>.</li>
+    <li>Ubuntu with Ollama as a system service: its folder belongs to the <code>ollama</code> user, so the helper can't write there. Either set <code>OLLAMA_DIR</code> to a folder you own and point Ollama at it, or run once: <code>sudo usermod -aG ollama $USER &amp;&amp; sudo chmod -R g+w /usr/share/ollama/.ollama/models</code>, then sign out and in.</li>
+  </ol>
+</div>
+
+<div class="card help" id="restore-repo">
+  <h2>Restore a repository offline</h2>
+  <p>Everything is on the NAS: the Git copy (<code>GitHub\&lt;owner&gt;\&lt;name&gt;.git</code>, every branch, tag and the whole history), its release files (<code>&lt;name&gt;.releases</code>, if <b>Releases</b> is ticked on <a href="{{ url_for('repos_page') }}">Repos</a>) and Git itself (<a href="{{ url_for('installers_page') }}#tab-git">Installers &gt; Git</a>). No internet needed.</p>
+  <ol>
+    <li><b>Git on the PC</b> (check with <code>git --version</code>). Windows: run <code>Git-&lt;version&gt;-64-bit.exe</code> from <code>installers\Git\Windows\&lt;version&gt;</code>, or unpack <code>PortableGit-&lt;version&gt;-64-bit.7z.exe</code> and use its <code>git-bash.exe</code>. Both include Git LFS.</li>
+    <li><b>Copy the repo off the NAS</b> (quicker, and avoids Git's "dubious ownership" stop on network folders):
+<pre class="mono">robocopy \\&lt;nas-ip&gt;\Local_AI_models\GitHub\&lt;owner&gt;\&lt;name&gt;.git C:\Repos\&lt;name&gt;.git /E</pre>
+      Ubuntu: <code>cp -a /mnt/&lt;share&gt;/GitHub/&lt;owner&gt;/&lt;name&gt;.git ~/repos/</code></li>
+    <li><b>Check it</b>: <code>git -C &lt;name&gt;.git fsck --full</code>. No <code>error:</code> or <code>missing</code> lines means it's complete (<code>dangling</code> is fine).</li>
+    <li><b>Make a working folder</b>:
+<pre class="mono">git clone &lt;name&gt;.git &lt;name&gt;
+cd &lt;name&gt;</pre></li>
+    <li><b>Look around</b>: <code>git log --oneline -20</code> (latest commits), <code>git branch -a</code> (every branch), <code>git tag</code> (every release tag), <code>git switch &lt;branch&gt;</code>, <code>git switch --detach v1.2.3</code> (a release's code). Long lists open a pager: press <b>q</b> to leave it, <b>space</b> for the next page.</li>
+    <li><b>Git LFS files</b> (repos with <b>LFS</b> ticked): <code>git lfs install</code> once, then <code>git lfs pull</code> in the working folder. They come from the copy.</li>
+    <li><b>Versions deleted or force-pushed on GitHub</b>: <code>git fetch origin "refs/archived/*:refs/archived/*"</code>, list them with <code>git for-each-ref refs/archived</code>, then <code>git switch -c rescued refs/archived/&lt;date&gt;/heads/&lt;branch&gt;</code>.</li>
+    <li><b>Release files</b> (installers, binaries): <code>\\&lt;nas-ip&gt;\Local_AI_models\GitHub\&lt;owner&gt;\&lt;name&gt;.releases\&lt;tag&gt;\</code>, with the notes in <code>RELEASE.md</code> and a <code>.sha256</code> per file. Check one: <code>certutil -hashfile &lt;file&gt; SHA256</code> (Windows) or <code>sha256sum -c &lt;file&gt;.sha256</code> (Ubuntu).</li>
+  </ol>
+  <p class="muted" style="margin-bottom:0">Quick look without copying: <code>git clone \\&lt;nas-ip&gt;\Local_AI_models\GitHub\&lt;owner&gt;\&lt;name&gt;.git</code>. If Git stops with "detected dubious ownership", copy the folder first. Full steps: guide section 9.10 below.</p>
+</div>
+
+<div class="card help" id="folders">
+  <h2>Where the model folders are</h2>
+  <p class="muted">The share scripts find these by themselves; use this when one is skipped or you moved something. Hidden folders (AppData, dot-folders) don't show up in a normal search.</p>
+  <table>
+    <thead><tr><th></th><th>Windows</th><th>Ubuntu</th><th>Where to check</th></tr></thead>
+    <tbody>
+      <tr><td><b>LM Studio</b></td><td class="mono">C:\Users\&lt;you&gt;\.lmstudio\models</td><td class="mono">~/.lmstudio/models</td><td>LM Studio → My Models (folder at the top). Older installs: <code>.cache\lm-studio\models</code></td></tr>
+      <tr><td><b>Ollama</b></td><td class="mono">C:\Users\&lt;you&gt;\.ollama\models</td><td class="mono">/usr/share/ollama/.ollama/models (service)<br>~/.ollama/models</td><td>Environment variable <code>OLLAMA_MODELS</code> if you moved it</td></tr>
+      <tr><td><b>Comfy Desktop</b></td><td class="mono">C:\Users\&lt;you&gt;\AppData\Local\Comfy-Desktop\ComfyUI-Shared\models</td><td class="muted">—</td><td>Comfy Desktop → Settings → Folders</td></tr>
+      <tr><td><b>ComfyUI (portable / git)</b></td><td class="mono">&lt;ComfyUI folder&gt;\models</td><td class="mono">~/ComfyUI/models</td><td>The <code>models</code> folder inside ComfyUI; or <code>extra_model_paths.yaml</code></td></tr>
+    </tbody>
+  </table>
+  <p class="muted" style="margin-bottom:0">Moved a folder? Move it the app's own way, then run the share script again: it re-shares the new folder under the same name, so nothing changes here.</p>
+</div>
+
+<div class="card help" id="update">
+  <h2>Updating the NAS app</h2>
+  <p>When a new version is out on GitHub, connect to the NAS over SSH and run (change the first line if you cloned the app somewhere else):</p>
+  <pre class="mono">cd ~/model-vault
+sudo cp -a nas/data "../model-vault-data-backup-$(date +%Y%m%d-%H%M%S)"
+ls -1d ../model-vault-data-backup-* | sort | head -n -5 | xargs -r sudo rm -rf
+git pull --ff-only
+cd nas &amp;&amp; sudo docker compose -f compose.nas.yaml up -d --build
+sleep 30; sudo docker compose -f compose.nas.yaml ps; curl -s http://localhost:3104/healthz; echo</pre>
+  <ul>
+    <li>The second line saves a copy of <code>nas/data</code> (queue, PC list, settings). The third keeps the 5 newest copies and deletes older ones. It never touches <code>nas/data</code>, <code>.env</code> or models.</li>
+    <li>The last line should print <code>ok</code>. Downloads that were running carry on from their partial files.</li>
+    <li>Stop the app: <code>sudo docker compose -f compose.nas.yaml down</code> in <code>nas/</code>. Models, <code>data/</code> and <code>.env</code> stay.</li>
+    <li>Logs: <code>sudo docker compose -f compose.nas.yaml logs --tail=100</code> in <code>nas/</code>.</li>
+  </ul>
+</div>
+
+<div class="card help" id="problems">
+  <h2>Something isn't working</h2>
+  <ul>
+    <li>Press <b>Copy log</b> (PCs or Downloads page) and paste it into an AI chat. It has the PC list, recent downloads, duplicates and the full pull log, without passwords or tokens.</li>
+    <li><b>Pull says "can't open \\…"</b>: the PC is off or asleep, its network is Public, or the <code>nasbackup</code> password doesn't match <code>SMB_PASSWORD</code>.</li>
+    <li><b>Hugging Face 401</b>: gated model. Accept its licence on huggingface.co and set <code>HF_TOKEN</code> in the NAS <code>.env</code>.</li>
+    <li><b>An Ollama model is missing after a pull</b>: one of its files didn't copy, so the NAS held it back. Pull again.</li>
+    <li><b>Reinstalled Windows or an app, or the PC got a new address</b>: see part 6 of the guide below.</li>
+  </ul>
+</div>
+
+{# Pro Scientia contact card: part of the public app. Keep it in every release. #}
+<div class="card help contact" id="contact">
+  <h2>Want apps like this built?</h2>
+  <div class="contactgrid">
+    <div>
+      <p class="brand"><b>PRO SCIENTIA</b><span>Intelligent process engineering</span></p>
+      <p class="lead">AI that works for your business and stays private.</p>
+      <p>This app is free, made by Pro Scientia. Tell us what takes your team the most time: start with a short call,
+      and we will tell you honestly whether AI can help, what it would take, and whether it should run locally, in the cloud or both.</p>
+      <dl>
+        <dt>Email</dt><dd><a href="mailto:info@proscientia.ai">info@proscientia.ai</a></dd>
+        <dt>Phone</dt><dd><a href="tel:+442039166151">+44 (0) 203 916 6151</a></dd>
+        <dt>Website</dt><dd><a href="https://proscientia.ai/" target="_blank" rel="noopener">proscientia.ai</a></dd>
+      </dl>
+      <p class="row"><a class="btn primary" href="{{ url_for('static', filename='pro-scientia.vcf') }}" download>Save contact</a>
+      <a class="btn" href="https://proscientia.ai/" target="_blank" rel="noopener">Visit the website</a></p>
+    </div>
+    <figure class="qr">
+      <img src="{{ url_for('static', filename='contact-qr.svg') }}" alt="QR code with Pro Scientia's contact card" width="180" height="180">
+      <figcaption class="muted">Scan to save our details: point a phone camera at this code to add our contact card.</figcaption>
+    </figure>
+  </div>
+</div>
+
+<div class="card help" id="guide">
+  <h2>Full setup guide</h2>
+  {% if guide %}
+  <details class="toc"><summary>Contents</summary>{{ toc|safe }}</details>
+  <div class="md">{{ guide|safe }}</div>
+  {% else %}
+  <p class="muted">The guide (<code>docs/SETUP-GUIDE.md</code>) isn't mounted in this container. Update the app with the commands in the repo, or read it on GitHub.</p>
+  {% endif %}
+</div>
+{% endblock %}

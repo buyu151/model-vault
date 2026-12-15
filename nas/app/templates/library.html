@@ -1,0 +1,165 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">On the NAS</h2>
+  <a class="btn" href="{{ url_for('library_page', refresh=1) }}">Rescan</a></div>
+  <div class="stats" style="margin-top:12px">
+    <div class="stat"><span class="muted">LM Studio</span><b>{{ data.lms|length }}</b>{{ totals.lms|size }}</div>
+    <div class="stat"><span class="muted">Ollama</span><b>{{ data.ollama|length }}</b>{{ totals.ollama|size }}</div>
+    <div class="stat"><span class="muted">ComfyUI</span><b>{{ data.comfy|length }}</b>{{ totals.comfy|size }}</div>
+    <div class="stat"><span class="muted">Hugging Face copies</span><b>{{ data.hf|length }}</b>{{ totals.hf|size }}</div>
+    {% if data.colibri %}<div class="stat"><span class="muted">Colibri test</span><b>{{ data.colibri|length }}</b>{{ totals.colibri|size }}</div>{% endif %}
+    <div class="stat"><span class="muted">Free space</span><b>{{ disk.free|size }}</b>of {{ disk.total|size }}</div>
+  </div>
+  <p class="muted" style="margin:10px 0 0">{% if inventory %}The Status column comes from the old PowerShell PC app's last completeness check (inventory.csv). {% endif %}The <b>Missing files</b> tab checks that every model has all its files. To copy models to a PC, use <b>Send models to this PC</b> on <a href="{{ url_for('pcs') }}">PCs</a>.</p>
+  {% include "_fitbar.html" %}
+</div>
+<div class="tabs" role="tablist">
+  {% for key, title in [('lms','LM Studio'),('ollama','Ollama'),('comfy','ComfyUI'),('hf','Hugging Face copies'),('colibri','Colibri test')] %}<a href="#tab-{{ key }}" role="tab" data-tab="tab-{{ key }}">{{ title }} <span class="muted">{{ data[key]|length }}</span></a>{% endfor %}
+  <a href="#complete" role="tab" data-tab="complete">Missing files{% if cc.findings %} <span class="muted">{{ cc.findings|length }}</span>{% endif %}</a>
+  <a href="#verify" role="tab" data-tab="verify">Checksums{% if vv.problems %} <span class="muted">{{ vv.problems|length }}</span>{% endif %}</a>
+  <a href="#duplicates" role="tab" data-tab="duplicates">Duplicates{% if dd.groups %} <span class="muted">{{ dd.groups|length }}</span>{% endif %}</a>
+</div>
+{% for key, title in [('lms','LM Studio'),('ollama','Ollama'),('comfy','ComfyUI'),('hf','Hugging Face copies'),('colibri','Colibri test')] %}
+<section class="tabpane" id="tab-{{ key }}"><div class="card">
+  <h2>{{ title }}</h2>
+  {% if key == 'colibri' %}<p class="muted" style="margin:0 0 10px">GGUF quants saved for trying with <a href="https://justvugg.github.io/colibri/" target="_blank" rel="noopener">Colibri</a>, kept apart from the original-weight archive. Copy a model to a fast local NVMe drive on the PC before running it: Colibri streams weights from disk, and the network is far slower.</p>{% endif %}
+  {% if data[key] %}
+  <table class="sortable"><thead><tr><th>Model</th>{% if key in ('lms','hf','colibri') %}<th class="num">Files</th>{% endif %}<th class="num">Size</th><th>Status</th><th>Checksum</th>{% if servers %}<th>Fits on</th>{% endif %}<th class="nosort"></th></tr></thead><tbody>
+  {% for m in data[key] %}
+  <tr data-fit="{{ m.fit_attr }}"><td class="mono">{{ m.name }}</td>{% if key in ('lms','hf','colibri') %}<td class="num">{{ m.files }}</td>{% endif %}
+    <td class="num" data-sort="{{ m.size }}">{{ m.size|size }}</td>
+    <td>{% if m.status %}<span class="st {{ 'complete' if m.status.lower().startswith('complete') else 'problem' }}">{{ m.status }}</span>{% endif %}</td>
+    <td data-sort="{{ {'bad': 0, 'none': 1, 'ok': 2}[m.verify.state] if m.verify else 1 }}">{% if m.verify %}{% if m.verify.state == 'none' %}<span class="muted" style="font-size:12px">{{ m.verify.label }}</span>{% else %}<a href="#verify" class="st {{ 'complete' if m.verify.state == 'ok' else 'problem' }}">{{ m.verify.label }}</a>{% endif %}{% endif %}</td>
+    {% if servers %}{% set fits = m.fits %}{% include "_fitcell.html" %}{% endif %}
+    <td style="width:1%"><button type="button" class="small danger delgood" data-preview="{{ url_for('library_delete_preview', store=key, name=m.name) }}" data-action="{{ url_for('library_delete') }}"
+      data-fields='{{ {"store": key, "name": m.name}|tojson }}' data-csrf="{{ csrf }}" title="Delete this model's files from the NAS. Asks you to type a code first.">Delete</button></td></tr>
+  {% endfor %}
+  </tbody></table>
+  {% else %}<p class="muted" style="margin:0">None yet.</p>{% endif %}
+</div></section>
+{% endfor %}
+<section class="tabpane" id="complete"><div class="card">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">Missing files</h2>
+    <span class="row" style="gap:6px">
+      <form method="post" action="{{ url_for('library_complete') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+        <button {{ 'disabled' if cc.running }}>Check every model</button></form>
+      {% set fixable = (cc.findings or [])|selectattr('fix')|rejectattr('fix.guessed')|selectattr('todo')|list %}
+      {% if fixable|length > 1 %}
+      <form method="post" action="{{ url_for('library_complete_queue') }}" onsubmit="return confirm('Queue the missing files for {{ fixable|length }} models ({{ fixable|sum(attribute='todo_bytes')|size }})? Guessed sources are left out: queue those one by one.')">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><button class="primary" name="id" value="all">Queue all ({{ fixable|sum(attribute='todo_bytes')|size }})</button></form>
+      {% endif %}
+    </span></div>
+  {% if cc.running %}<p id="ccprog" class="muted">Checking: {{ cc.done }} of {{ cc.todo }}...</p>
+  {% elif cc.at is none %}<p class="muted">Not checked yet. Finds split GGUFs with missing parts, GGUF models without their vision projector (mmproj), safetensors shards or config/tokenizer files missing from a copy, ComfyUI models without their text encoder or VAE, and Ollama models with missing blobs, then finds the files on Hugging Face so you can queue them.</p>
+  {% elif not cc.findings %}<p class="muted">Every model has its files ({{ cc.checked }} model folders checked, plus ComfyUI and Ollama). Checked {{ cc.at|timestamp }}.</p>
+  {% else %}
+  <p class="muted">{{ cc.findings|length }} model(s) are missing files. Checked {{ cc.at|timestamp }}.</p>
+  <table class="sortable"><thead><tr><th>Model</th><th>Missing</th><th>Get it from</th><th class="nosort"></th></tr></thead><tbody>
+  {% for f in cc.findings %}
+  <tr><td class="mono" data-sort="{{ f.store }} {{ f.model }}"><span class="muted">{{ {'lms':'LM Studio','hf':'HF copy','comfy':'ComfyUI','ollama':'Ollama'}[f.store] }}</span><br>{{ f.model }}</td>
+    <td>{% for m in f.missing %}<div class="mono" style="font-size:12px">{{ m }}</div>{% endfor %}
+        {% for n in f.notes %}<div class="muted" style="font-size:12px">{{ n }}</div>{% endfor %}</td>
+    <td>{% if f.fix %}{% for part in (f.fix.parts or [f.fix]) %}<div class="mono" style="font-size:12px"><a href="https://huggingface.co/{{ part.repo }}" target="_blank" rel="noopener">{{ part.repo }}</a></div>{% endfor %}
+        {% if f.fix.guessed %}<span class="st problem" title="Found by searching Hugging Face for the file name. Check it is the right repo before queueing.">guess: check it</span>{% endif %}
+        <div class="muted" style="font-size:12px">{{ f.fix['items']|length }} file(s), {{ f.fix.bytes|size }}</div>
+        {% elif f.store != 'ollama' %}<span class="muted" style="font-size:12px">Not found on Hugging Face</span>{% endif %}</td>
+    <td>{% if f.inq %}<div><a href="{{ url_for('downloads') }}" class="st {{ 'problem' if f.inq.failed else ('running' if f.inq.running else 'queued') }}" style="text-decoration:none"
+          title="Already in the download queue (from this page, Downloads or Add to queue)">{% if f.inq.failed %}failed in the queue: retry it on Downloads{% elif f.inq.running %}downloading{% else %}in the download queue{% endif %}{% if f.inq.of > 1 %} ({{ f.inq.files }} of {{ f.inq.of }}){% endif %}</a></div>
+        <div class="bar" style="margin-top:6px" title="{{ f.inq.done|size }} of {{ f.inq.size|size }}"><i style="width:{{ (100 * f.inq.done / f.inq.size) if f.inq.size else 0 }}%"></i></div>{% endif %}
+        {% if f.fix and f.todo %}<form method="post" action="{{ url_for('library_complete_queue') }}" style="margin-top:6px" data-ask="{{ ('Is this the right model? Found by searching Hugging Face, not certain.\n\n' if f.fix.guessed else '') ~ 'Queue from ' ~ f.fix.repo ~ ':\n' ~ (f.fix['items']|map(attribute='path')|join('\n')) ~ '\n\ninto ' ~ (f.fix['items'][0].dest.rsplit('/',1)[0]) ~ ' (' ~ (f.todo_bytes|size) ~ ')?' ~ ('\n\nFiles already in the download queue are skipped.' if f.inq else '') }}" onsubmit="return confirm(this.dataset.ask)">
+          <input type="hidden" name="csrf" value="{{ csrf }}"><button class="small{{ '' if f.fix.guessed else ' primary' }}" name="id" value="{{ f.id }}">{{ 'Queue the other ' ~ f.todo ~ ' file(s)' if f.inq else 'Queue missing files' }}</button></form>{% endif %}</td></tr>
+  {% endfor %}</tbody></table>
+  {% endif %}
+  {% if cc.error %}<p class="err">{{ cc.error }}</p>{% endif %}
+  {% if vv.problems %}<p class="err">{{ vv.problems|length }} file(s) failed the checksum check: see <a href="#verify">Checksums</a>.</p>{% endif %}
+</div>
+</section>
+<section class="tabpane" id="verify"><div class="card">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">Checksums</h2>
+    <span class="row" style="gap:6px">
+      <form method="post" action="{{ url_for('library_verify') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+        {% if vv.running %}<button name="action" value="stop">Stop</button>
+        {% else %}<button name="action" value="due" title="Files never checked, or checked more than {{ vv.settings.days }} days ago">Check what's due</button>
+        <button name="action" value="all" onclick="return confirm('Read every model file again? This can take many hours for terabytes. You can stop it and carry on later.')">Check everything</button>{% endif %}</form>
+    </span></div>
+  <p class="muted">Reads each model file again and compares it with its reference checksum: Hugging Face's SHA-256 for downloads (also checked when each download finishes), the name of each Ollama blob, and for files copied from PCs the checksum from their first check. <b>Damaged</b> means the bytes changed while the file's size and date didn't, so nothing wrote to it. Nothing is deleted or changed.</p>
+  {% if vv.running %}<p id="vvprog" class="muted">Checking: {{ vv.done }} of {{ vv.todo }} files, {{ vv.bytes_done|size }} of {{ vv.bytes_todo|size }} read...</p>{% endif %}
+  <div class="stats">
+    <div class="stat"><span class="muted">Verified</span><b>{{ (vv.counts.ok or 0) + (vv.counts.changed or 0) }}</b>{% if vv.hf %}{{ vv.hf }} against Hugging Face{% endif %}</div>
+    <div class="stat"><span class="muted">Damaged or not matching</span><b>{{ vv.problems|length }}</b></div>
+    <div class="stat"><span class="muted">Last check</span><b style="font-size:15px">{{ vv.last|timestamp if vv.last else 'Never' }}</b>{% if vv.oldest %}oldest {{ vv.oldest|timestamp }}{% endif %}</div>
+  </div>
+  {% if vv.result and not vv.running %}<p class="muted">Last run{{ ' (stopped; the next run carries on)' if vv.result.stopped }}: {% for k, n in vv.result.counts.items() %}{{ n }} {{ k }}{{ ', ' if not loop.last }}{% else %}nothing was due{% endfor %}.</p>{% endif %}
+  {% if vv.log %}<details style="margin:8px 0"><summary>Checksum log <span class="muted">(kept across restarts and updates)</span> <button type="button" class="small copylog" data-src="{{ url_for('log_file', name='checksums') }}" title="Copy the whole checksum log">Copy log</button></summary>
+  <pre class="mono" style="max-height:240px;overflow:auto;background:var(--deep);padding:10px;border-radius:6px;margin:8px 0 0;white-space:pre-wrap;overflow-wrap:anywhere">{{ vv.log|join('\n') }}</pre></details>{% endif %}
+  {% if vv.problems %}
+  <div class="scrollbox"><table class="sortable"><thead><tr><th>File</th><th>Problem</th><th>Checked</th><th></th></tr></thead><tbody>
+  {% for p in vv.problems %}
+  <tr><td class="mono">{{ p.path }}</td>
+    <td><span class="st problem">{{ {'bad':'Damaged','mismatch':'Not matching','unreadable':'Unreadable'}[p.status] }}</span> <span class="muted" style="font-size:12px">{{ p.note }}</span></td>
+    <td data-sort="{{ p.checked or 0 }}">{{ p.checked|timestamp if p.checked else '' }}</td>
+    <td>{% if p.repo and p.hf_path and p.kind in ('sha256','git') %}
+      <form method="post" action="{{ url_for('library_verify_redownload') }}" onsubmit="return confirm('Download this file again from Hugging Face? The damaged copy is renamed (.damaged-date) and kept until you delete it.')">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><button class="small primary" name="path" value="{{ p.path }}">Download again</button></form>
+      {% else %}<span class="muted" style="font-size:12px">Copy it again from the PC (Pull now) or restore it from a backup.</span>{% endif %}
+      {% if p.note and 'no longer on the NAS' in p.note %}<form method="post" action="{{ url_for('library_verify_dismiss') }}" style="margin-top:4px">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><button class="small" name="path" value="{{ p.path }}">Dismiss</button></form>{% endif %}</td></tr>
+  {% endfor %}</tbody></table></div>
+  {% endif %}
+  {% if vv.error %}<p class="err">{{ vv.error }}</p>{% endif %}
+  <form method="post" action="{{ url_for('library_verify_settings') }}" class="row" style="gap:8px;margin-top:12px;flex-wrap:wrap">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label class="row" style="gap:4px"><input type="checkbox" name="auto" value="1" {{ 'checked' if vv.settings.auto }}> Re-check each file every</label>
+    <input type="number" name="days" min="1" max="365" value="{{ vv.settings.days }}" style="width:70px"> days, starting each day at
+    <input type="time" name="at" value="{{ vv.settings.at }}">
+    <button class="small">Save</button>
+    <span class="muted" style="font-size:12px">Only files that are due are read, so most days it finishes quickly.</span>
+  </form>
+</div>
+</section>
+<section class="tabpane" id="duplicates"><div class="card">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">Duplicates</h2>
+    <span class="row" style="gap:6px">
+      <form method="post" action="{{ url_for('library_duplicates') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+        <button name="action" value="check" {{ 'disabled' if dd.running }}>Check for duplicates</button></form>
+      {% if dd.supported and dd.wasted %}
+      <form method="post" action="{{ url_for('library_duplicates') }}" onsubmit="return confirm('Store each duplicate once? Every path stays, so LM Studio, ComfyUI and Restore still find their files. Nothing is deleted.')">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><button class="primary" name="action" value="share" {{ 'disabled' if dd.running }}>Store once (free {{ dd.wasted|size }})</button></form>
+      {% endif %}
+    </span></div>
+  {% if dd.running %}<p id="ddprog" class="muted">{{ 'Sharing copies' if dd.phase == 'sharing' else 'Checking' }}: {{ dd.done }} of {{ dd.todo }} files read...</p>
+  {% elif dd.at is none %}<p class="muted">Not checked yet. Only model files are checked (GGUF, safetensors, .bin, .pth, .ckpt, Ollama blobs and similar), not app runtimes or programs. Same file = same size and SHA-256; only files that share a size are read.</p>
+  {% elif not dd.groups %}<p class="muted">No duplicates: every model file is stored once{% if dd.freed %} ({{ dd.freed|size }} freed){% endif %}. Checked {{ dd.at|timestamp }}.</p>
+  {% else %}
+  <p class="muted">The same file under more than one path. {% if dd.supported %}<b>Shared</b> copies take no extra space.{% else %}This volume can't store shared copies (needs Btrfs), so delete the copy you don't need by hand.{% endif %}
+  Checked {{ dd.at|timestamp }}{% if dd.freed %}, {{ dd.freed|size }} freed{% endif %}.</p>
+  <table class="sortable"><thead><tr><th>Paths</th><th class="num">Size</th><th class="num">Extra space</th></tr></thead><tbody>
+  {% for g in dd.groups %}
+  <tr><td class="mono">{% for p in g.paths %}{{ p.path }}{% if p.shared %} <span class="st complete">shared</span>{% endif %}<br>{% endfor %}</td>
+    <td class="num" data-sort="{{ g.size }}">{{ g.size|size }}</td><td class="num" data-sort="{{ g.wasted or 0 }}">{{ g.wasted|size if g.wasted else '—' }}</td></tr>
+  {% endfor %}</tbody></table>
+  {% endif %}
+  {% if dd.error %}<p class="err">{{ dd.error }}</p>{% endif %}
+</div>
+</section>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='tabs.js') }}"></script>
+<script src="{{ url_for('static', filename='logtools.js') }}"></script>
+<script src="{{ url_for('static', filename='fits.js') }}"></script>
+<script src="{{ url_for('static', filename='delete.js') }}"></script>
+{% if cc.running %}<script>
+setInterval(async()=>{try{const d=await (await fetch('/api/complete')).json();
+  if(!d.running)location.reload();else{const p=document.getElementById('ccprog');if(p)p.textContent='Checking: '+d.done+' of '+d.todo+'...'}}catch(e){}},3000);
+</script>{% endif %}
+{% if vv.running %}<script>
+const fs=n=>{const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(i?1:0)+' '+u[i]};
+setInterval(async()=>{try{const d=await (await fetch('/api/verify')).json();
+  if(!d.running)location.reload();else{const p=document.getElementById('vvprog');if(p)p.textContent='Checking: '+d.done+' of '+d.todo+' files, '+fs(d.bytes_done)+' of '+fs(d.bytes_todo)+' read...'}}catch(e){}},3000);
+</script>{% endif %}
+{% if dd.running %}<script>
+setInterval(async()=>{try{const d=await (await fetch('/api/duplicates')).json();
+  if(!d.running)location.reload();else{const p=document.getElementById('ddprog');if(p)p.textContent=(d.phase=='sharing'?'Sharing copies':'Checking')+': '+d.done+' of '+d.todo+' files read...'}}catch(e){}},3000);
+</script>{% endif %}
+{% endblock %}

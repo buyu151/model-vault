@@ -1,0 +1,171 @@
+{% extends "base.html" %}
+{% block title %}Repos · AI Models NAS Sync{% endblock %}
+{% block body %}
+<style>main{max-width:1440px}</style>
+<div class="card">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">GitHub repositories</h2>
+    <span class="row" style="gap:8px">
+    {% if st.running %}<form method="post" action="{{ url_for('repos_stop') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="small">Stop</button></form>{% endif %}
+    <form method="post" action="{{ url_for('repos_check') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="primary" {{ 'disabled' if st.running or not items }}>Check all now</button></form></span></div>
+  <p class="muted">The NAS keeps a full copy of each repository here, <b>with every branch, tag and its whole history</b>, and brings it up to date by itself. Copies are on the share in <code>Local_AI_models\GitHub\&lt;owner&gt;\&lt;name&gt;.git</code>. Nothing is ever lost: if a branch or tag is deleted or rewritten on GitHub, its old version is kept under <code>refs/archived</code>, and a repo that disappears from GitHub stays on the NAS. With <b>Releases</b> ticked, the built files (installers, binaries) and release notes from GitHub Releases are kept too, in <code>&lt;name&gt;.releases</code>. To work with one, use <b>Download .zip</b> for the current files, see <a href="{{ url_for('help_page') }}#restore-repo">Restore a repository offline</a>, or on any PC: <code>git clone \\NAS\Local_AI_models\GitHub\&lt;owner&gt;\&lt;name&gt;.git</code>. Git itself, for Windows and Linux, is kept on the <a href="{{ url_for('installers_page') }}#tab-git">Installers</a> page, so this works offline too.</p>
+  <form method="post" action="{{ url_for('repos_add') }}" class="row" style="gap:10px;flex-wrap:wrap">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="text" name="repo" placeholder="owner/name or https://github.com/owner/name" style="min-width:340px;flex:1" required>
+    <label class="muted" title="Large files kept with Git LFS (often model weights), for every branch and tag. They can be hundreds of GB; the fetch stops if the NAS gets close to its free-space floor.{{ '' if lfs_ok else ' git-lfs is not installed in the app, so this is skipped.' }}"><input type="checkbox" name="lfs"> Also LFS files</label>
+    <label class="muted" title="Also keep the repo's GitHub Releases: the built files (installers, binaries) and the release notes, which are not part of Git"><input type="checkbox" name="releases" checked> Releases</label>
+    <button class="primary">Add and copy</button>
+  </form>
+  <form method="post" action="{{ url_for('repos_settings') }}" class="row" style="gap:10px;flex-wrap:wrap;margin-top:12px">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label><input type="checkbox" name="auto" {{ 'checked' if cfg.auto }}> Check for new commits by itself every</label>
+    <input type="number" name="every_hours" min="{{ hours[0] }}" max="{{ hours[1] }}" value="{{ cfg.every_hours }}" style="width:70px"> hours.
+    <label title="Release notes are kept for every release; the files (installers, binaries) only for the newest few, because some repos publish hundreds of GB. 0 = every release. Files already kept are never deleted.">Release files for the newest</label>
+    <input type="number" name="release_files" min="{{ rel_files[0] }}" max="{{ rel_files[1] }}" value="{{ cfg.release_files }}" style="width:70px"> releases (0 = all)
+    <button class="small">Save</button>
+    <span class="muted">{% if cfg.auto and next_auto %}Next check {{ next_auto|int|timestamp if cfg.last_auto else 'within 5 minutes' }}{% if cfg.last_auto %} (or soon after, if the NAS is off then){% endif %}.{% elif not cfg.auto %}Only when you press Check.{% endif %}
+      {{ disk.free|size }} free; the NAS keeps {{ min_free|size }} free for models.{% if not token %} Public repos only, and GitHub's API limit is low: <a href="#token" onclick="document.getElementById('token').open=true">add a GitHub token</a>.{% endif %}</span>
+  </form>
+  {% if tok_warn %}<p class="warn" style="margin:12px 0 0"><b>{{ tok_warn }}</b></p>{% endif %}
+  <details id="token" style="margin-top:12px"{{ ' open' if open_token or tok_warn }}><summary style="cursor:pointer"><span class="btn small" style="margin-right:8px">{{ 'Change token' if tok.source else 'Set token' }}</span>GitHub token (optional): {% if tok.source == 'env' %}in use from <code>.env</code>, ends …{{ tok.tail }}{% elif tok.source %}saved here, ends …{{ tok.tail }}{% if tok.env_too %} (used instead of the one in <code>.env</code>){% endif %}{% endif %}{% if tok.source %}{% if tok_exp.expired %}, <b class="warn">expired or refused by GitHub</b>{% elif tok_exp.expires %}, expires {{ tok_exp.expires | day }} ({{ tok_exp.days | int }} day{{ '' if tok_exp.days | int == 1 else 's' }} left){% elif tok_exp.known %}, no expiry date{% else %}, expiry not known yet (GitHub is asked when the page opens){% endif %}{% else %}<b>not set</b>, so private repos can't be copied and GitHub allows only 60 API calls an hour{% endif %}</summary>
+    <div class="muted" style="margin:8px 0 0;max-width:900px">
+      <p style="margin:0 0 6px">With a token, GitHub allows 5,000 API calls an hour instead of 60, so release checks don't stop at "API limit reached", and private repos can be copied. To make one (it only needs to read):</p>
+      <ol style="margin:0 0 8px;padding-left:20px">
+        <li>On GitHub, open <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Settings › Developer settings › Fine-grained tokens › Generate new token</a>.</li>
+        <li>Name it (e.g. <i>NAS archive</i>) and pick an expiry (90 days or less is a good habit). This box shows the date, and the page warns 14 days before; then make a new one and paste it here.</li>
+        <li>Repository access: <b>Public repositories</b> is enough for public repos. For private ones choose <b>Only select repositories</b>, pick them, and under Permissions › Repository give <b>Contents: Read-only</b> (Metadata: Read-only is added by itself). Nothing else.</li>
+        <li>Press <b>Generate token</b>, copy it (it starts with <code>github_pat_</code>) and paste it below.</li>
+      </ol>
+      {% if standalone %}<p style="margin:0">On this PC, set it in <a href="{{ url_for('setup_page') }}">Settings</a> (GitHub token).</p>
+      {% else %}{% if tok.source == 'env' %}<p style="margin:0 0 6px">The token in use comes from <code>GITHUB_TOKEN</code> in <code>.env</code>. A token saved here replaces it (no restart needed); <b>Remove</b> goes back to the <code>.env</code> one.</p>
+      {% elif tok.env_too %}<p style="margin:0 0 6px">The token saved here is used. <code>.env</code> also has a <code>GITHUB_TOKEN</code>; pressing <b>Remove</b> goes back to that one.</p>{% endif %}
+      <form method="post" action="{{ url_for('repos_token') }}" class="row" style="gap:8px;flex-wrap:wrap">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="password" name="token" placeholder="{{ 'Paste a new token to replace it' if tok.source else 'github_pat_…' }}" autocomplete="off" spellcheck="false" style="min-width:320px">
+        <button class="small" name="action" value="save">Save token</button>
+        {% if tok.source == 'saved' %}<button class="small" name="action" value="clear" onclick="return confirm('Remove the GitHub token saved here?{{ ' The one in .env is used again.' if tok.env_too else '' }}')">Remove</button>{% endif %}
+      </form>
+      <p style="margin:6px 0 0">It is checked with GitHub, then kept on the NAS in <code>nas/data/secrets</code>, readable by the app only. It is never shown again (only its last 4 characters) and never written to a log.</p>{% endif %}
+    </div></details>
+  <div class="row" style="justify-content:flex-end;margin-top:12px"><button type="button" class="small copylog" data-src="{{ url_for('log_file', name='repos') }}" title="Copy the whole Repos log, to paste it somewhere">Copy log</button></div>
+  <pre id="rlog" class="mono" style="max-height:240px;overflow:auto;background:var(--deep);padding:10px;border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0 0{{ '' if st.log else ';display:none' }}">{{ st.log[-40:]|join('\n') }}</pre>
+</div>
+
+<div class="card">
+  {% if items %}
+  <div class="row" style="gap:10px;margin-bottom:10px">
+    <input type="text" id="rfilter" placeholder="Search repos: owner, name or description" style="flex:1;max-width:460px" autocomplete="off">
+    <span class="muted" id="rcount">{{ items|length }} repo(s)</span>
+    {% set code_total = items|selectattr('present')|map(attribute='size', default=0)|sum %}
+    {% set rel_total = items|map(attribute='release_size', default=0)|sum %}
+    <span class="muted" style="margin-left:auto">All repos on the NAS: <b>{{ (code_total + rel_total)|size }}</b> (code {{ code_total|size }}, releases {{ rel_total|size }})</span>
+    <button type="button" class="small" id="trimall" title="Run Trim release files for every repo: deletes the files of releases older than each repo's newest N, and files its file filter leaves out. Shows what it would delete and asks first. Release notes stay.">Trim release files (all repos)</button>
+    <span class="muted" id="trimallnote" style="font-size:12px" aria-live="polite"></span>
+  </div>
+  <div class="scrollbox"><table class="sortable"><thead><tr>
+    <th>Repository</th><th>Last check</th><th>Last change</th><th>Latest commit</th>
+    <th class="num" title="Branches / tags">Br. / tags</th><th class="num">Size</th><th class="nosort">Options</th><th class="nosort"></th></tr></thead><tbody>
+  {% for r in items %}
+  <tr id="repo-{{ loop.index }}" data-find="{{ (r.slug ~ ' ' ~ (r.description or '') ~ ' ' ~ (r.result or ''))|lower }}">
+    <td data-sort="{{ r.slug|lower }}" style="min-width:220px"><a href="https://github.com/{{ r.slug }}" target="_blank" rel="noopener" class="mono" style="white-space:nowrap">{{ r.slug }}</a>
+      {% if r.upstream_archived %} <span class="st queued" title="The owner archived it on GitHub: it gets no new commits.">archived upstream</span>{% endif %}
+      {% if r.description %}<div class="muted" style="font-size:12px">{{ r.description }}</div>{% endif %}
+      <div style="margin-top:4px">{% if st.running and st.current == r.slug %}<span class="st running rstatus">checking...</span>
+      {% elif r.ok is none %}<span class="st queued rstatus">{{ r.result }}</span>
+      {% else %}<span class="st rstatus {{ 'done' if r.ok else 'failed' }}" style="white-space:normal;display:inline-block;max-width:420px">{{ r.result }}</span>{% endif %}</div>
+    </td>
+    <td data-sort="{{ r.checked or 0 }}">{{ r.checked|int|timestamp if r.checked else 'never' }}</td>
+    <td data-sort="{{ r.changed or 0 }}">{{ r.changed|int|timestamp if r.changed else '' }}</td>
+    <td data-sort="{{ r.head_date or 0 }}">{% if r.head %}<span class="mono" title="{{ r.head }}">{{ r.head[:7] }}</span> <span class="muted">{{ r.head_date|int|day }}</span>{% endif %}</td>
+    <td class="num" data-sort="{{ r.tags or 0 }}">{% if r.present %}{{ r.branches }} / {{ r.tags }}{% endif %}</td>
+    <td class="num" data-sort="{{ ((r.size or 0) if r.present else 0) + (r.release_size or 0) }}">{% if r.release_size %}<b title="Everything this repo uses on the NAS">{{ (((r.size or 0) if r.present else 0) + r.release_size)|size }}</b><div class="muted rsize" style="font-size:12px;white-space:nowrap" title="Code: the Git copy (all branches, tags, history, LFS). Releases: files and notes kept in {{ r.slug.split('/')[1] }}.releases">code {{ r.size|size if r.present else '0 B' }} · releases <span class="rrel">{{ r.release_size|size }}</span> ({{ r.releases_count }})</div>{% elif r.present %}<b>{{ r.size|size }}</b>{% endif %}</td>
+    <td><form method="post" action="{{ url_for('repos_options') }}" class="ropts" style="display:flex;flex-direction:column;gap:2px;white-space:nowrap">
+      <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="slug" value="{{ r.slug }}">
+      <label class="muted" title="Include it in the scheduled check and Check all now"><input type="checkbox" name="enabled" {{ 'checked' if r.enabled }}> Keep up to date</label>
+      <label class="muted" title="Also fetch Git LFS files, for every branch and tag (can be hundreds of GB)"><input type="checkbox" name="lfs" {{ 'checked' if r.lfs }}> LFS</label>
+      <label class="muted" title="Also keep GitHub Releases: release notes for all, files for the newest few"><input type="checkbox" name="releases" {{ 'checked' if r.releases }}> Releases</label>
+      <label class="muted" style="padding-left:22px" title="Keep the files of only this many of its newest releases (0 = all). Empty = the number at the top of the page ({{ cfg.release_files }}). Notes are kept for every release.">files for newest <input type="number" name="release_files" min="{{ rel_files[0] }}" max="{{ rel_files[1] }}" value="{{ r.release_files if r.release_files is not none else '' }}" placeholder="{{ cfg.release_files }}" style="width:58px;padding:2px 4px"></label>
+      <label class="muted" style="padding-left:22px" title="Which release files to keep, as wildcards separated by spaces. A plain pattern keeps only matching files (*windows-amd64*); !pattern leaves files out (!*darwin* !*arm64*). Empty = every file. Notes are always kept.">files matching <input type="text" name="release_filter" value="{{ r.release_filter or '' }}" placeholder="all" spellcheck="false" style="width:150px;padding:2px 4px"></label>
+      <span class="muted rsaved" style="font-size:12px;white-space:normal;max-width:200px" aria-live="polite"></span></form></td>
+    <td style="width:1%;padding-right:12px"><span style="display:flex;flex-direction:column;gap:4px;align-items:stretch;white-space:nowrap">
+      <form method="post" action="{{ url_for('repos_check') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+        <button class="small" name="slug" value="{{ r.slug }}" {{ 'disabled' if st.running }}>Check now</button></form>
+      {% if r.releases and (r.release_size or r.present) %}<button type="button" class="small rtrim" data-slug="{{ r.slug }}" title="Delete the files of releases older than the newest N set for this repo. Release notes stay. It asks first and shows how much space it frees.">Trim release files</button>{% endif %}
+      {% if r.present and r.head %}<a class="btn small" href="{{ url_for('repos_zip', owner=r.slug.split('/')[0], name=r.slug.split('/')[1]) }}" title="The files of the default branch, as they are now">Download .zip</a>{% endif %}
+      <form method="post" action="{{ url_for('repos_remove') }}" onsubmit="return confirm('Take {{ r.slug }} off the list? Its copy stays on the NAS.')"><input type="hidden" name="csrf" value="{{ csrf }}">
+        <button class="small" name="slug" value="{{ r.slug }}" title="Take it off the list. Its copy stays on the NAS.">Remove</button></form>
+      <button type="button" class="small danger delgood" data-preview="{{ url_for('repos_delete_preview', slug=r.slug) }}" data-action="{{ url_for('repos_delete') }}"
+        data-fields='{{ {"slug": r.slug}|tojson }}' data-csrf="{{ csrf }}" title="Delete its copy from the NAS (code, LFS files, releases) and take it off the list. Asks you to type a code first.">Delete</button></span></td>
+  </tr>
+  {% endfor %}</tbody></table></div>
+  <p class="muted" style="margin:8px 0 0">{{ items|length }} repo(s), {{ (code_total + rel_total)|size }} on the NAS (code {{ code_total|size }}, releases {{ rel_total|size }}). <b>Remove</b> takes a repo off the list and keeps its copy; <b>Delete</b> deletes the copy too, after you type the code it shows.</p>
+  {% else %}<p class="muted" style="margin:0">No repositories yet: paste one above, such as <code>ggml-org/llama.cpp</code>.</p>{% endif %}
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='logtools.js') }}"></script>
+<script src="{{ url_for('static', filename='delete.js') }}"></script>
+<script>
+(()=>{const f=document.getElementById('rfilter');if(!f)return;
+  const rows=[...document.querySelectorAll('tr[data-find]')],n=document.getElementById('rcount'),key='repos-filter';
+  const run=()=>{const words=f.value.toLowerCase().split(/\s+/).filter(Boolean);let shown=0;
+    for(const r of rows){const ok=words.every(w=>r.dataset.find.includes(w));r.style.display=ok?'':'none';shown+=ok}
+    n.textContent=words.length?`${shown} of ${rows.length} repo(s)`:`${rows.length} repo(s)`;sessionStorage.setItem(key,f.value)};
+  f.value=sessionStorage.getItem(key)||'';f.addEventListener('input',run);
+  f.addEventListener('keydown',e=>{if(e.key==='Escape'){f.value='';run()}});
+  document.addEventListener('keydown',e=>{if(e.key==='/'&&document.activeElement.tagName!=='INPUT'){e.preventDefault();f.focus()}});
+  run()})();
+// keep the place on the page (and in the table) when it reloads after a check
+const box=document.querySelector('.scrollbox'),SK='repos-scroll';
+const keepPlace=()=>sessionStorage.setItem(SK,JSON.stringify([scrollX,scrollY,box?box.scrollLeft:0,box?box.scrollTop:0]));
+try{const p=JSON.parse(sessionStorage.getItem(SK)||'null');sessionStorage.removeItem(SK);
+  if(p){scrollTo(p[0],p[1]);if(box){box.scrollLeft=p[2];box.scrollTop=p[3]}}}catch(e){}
+let polling=null;
+const poll=()=>{if(polling)return;polling=setInterval(async()=>{try{const d=await (await fetch('{{ url_for('api_repos') }}')).json();
+  const el=document.getElementById('rlog');el.style.display='';el.textContent=d.log.join('\n');el.scrollTop=el.scrollHeight;
+  if(!d.running){clearInterval(polling);keepPlace();location.reload()}}catch(e){}},2000)};
+// the Keep up to date / LFS / Releases boxes save in place: no reload, no jump to the top
+for(const form of document.querySelectorAll('form.ropts')){
+  const note=form.querySelector('.rsaved');let timer;
+  form.querySelectorAll('input[type=number],input[type=text]').forEach(n=>n.dataset.old=n.value);
+  form.addEventListener('submit',e=>{e.preventDefault();document.activeElement.blur()});   // Enter saves in place too
+  form.addEventListener('change',async e=>{const cb=e.target;const boxes=[...form.querySelectorAll('input[type=checkbox]')];
+    boxes.forEach(b=>b.disabled=true);note.textContent='Saving...';clearTimeout(timer);
+    try{const fd=new FormData(form);boxes.forEach(b=>{if(b.checked)fd.set(b.name,'on')});
+      const r=await fetch(form.action,{method:'POST',body:fd,headers:{'X-Requested-With':'fetch'}});
+      const d=await r.json();if(!r.ok||!d.ok){note.textContent=d.error||"Couldn't save, try again.";if(cb.type!=='checkbox')cb.value=cb.dataset.old;return}
+      if(cb.type!=='checkbox')cb.dataset.old=cb.value;
+      note.textContent=d.message;
+      if(d.started){const pill=form.closest('tr').querySelector('.rstatus');if(pill){pill.className='st running rstatus';pill.textContent='checking...'}
+        document.querySelectorAll('form[action$="/repos/check"] button').forEach(b=>b.disabled=true);poll()}
+      else timer=setTimeout(()=>note.textContent='',6000)}
+    catch(err){if(cb.type==='checkbox')cb.checked=!cb.checked;else cb.value=cb.dataset.old;note.textContent="Couldn't save, try again."}
+    finally{boxes.forEach(b=>b.disabled=false)}})}
+// Trim release files: shows what it would delete and how much it frees, and asks before deleting anything
+for(const b of document.querySelectorAll('button.rtrim')){
+  b.addEventListener('click',async()=>{const row=b.closest('tr'),note=row.querySelector('.rsaved'),slug=b.dataset.slug;
+    try{const p=await (await fetch('{{ url_for('repos_trim_preview') }}?slug='+encodeURIComponent(slug))).json();
+      if(!p.files){note.textContent=p.message;return}
+      if(!confirm(p.message))return;
+      b.disabled=true;note.textContent='Deleting...';
+      const fd=new FormData();fd.set('csrf','{{ csrf }}');fd.set('slug',slug);fd.set('keep',p.keep);fd.set('files',p.files);
+      const r=await fetch('{{ url_for('repos_trim') }}',{method:'POST',body:fd,headers:{'X-Requested-With':'fetch'}});
+      const d=await r.json();note.textContent=d.message;
+      const sz=row.querySelector('.rrel');if(d.ok&&sz)sz.textContent=d.size}
+    catch(err){note.textContent="Couldn't trim, try again."}
+    finally{b.disabled=false}})}
+// Trim release files for every repo: one preview with the totals, asks, then deletes; the page reloads with the new sizes
+(()=>{const b=document.getElementById('trimall');if(!b)return;const note=document.getElementById('trimallnote');
+  b.addEventListener('click',async()=>{
+    try{const p=await (await fetch('{{ url_for('repos_trim_all_preview') }}')).json();
+      if(!p.files){note.textContent=p.message;return}
+      if(!confirm(p.message))return;
+      b.disabled=true;note.textContent='Deleting...';
+      const fd=new FormData();fd.set('csrf','{{ csrf }}');fd.set('plan',p.plan);
+      const d=await (await fetch('{{ url_for('repos_trim_all') }}',{method:'POST',body:fd,headers:{'X-Requested-With':'fetch'}})).json();
+      note.textContent=d.message;if(d.ok&&d.message!=='Nothing to trim.')setTimeout(()=>location.reload(),1500)}
+    catch(err){note.textContent="Couldn't trim, try again."}
+    finally{b.disabled=false}})})();
+{% if st.running %}poll();{% endif %}
+</script>
+{% endblock %}

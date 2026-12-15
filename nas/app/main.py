@@ -1,0 +1,1952 @@
+"""AI Models NAS Sync - web app that runs on the NAS.
+Downloads Hugging Face models straight into Local_AI_models and shows what the NAS holds."""
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import secrets
+import threading
+import shutil
+import time
+from datetime import datetime, timedelta
+from functools import wraps
+
+from flask import Flask, Response, abort, flash, jsonify, redirect, render_template, request, send_file, session, url_for
+
+import completeness
+import dedup
+import delcode
+import hub
+import installers
+import integrity
+import jobs
+import library
+import pairing
+import puller
+import repos
+import servers
+import sends
+import standalone
+import storage
+
+MODELS_ROOT = os.environ.get("MODELS_ROOT", "/models")
+DATA_DIR = os.environ.get("DATA_DIR", "/data")
+PASSWORD = os.environ.get("APP_PASSWORD", "")
+# Running on a PC or laptop through desktop/launcher.py instead of Docker on a NAS (see standalone.py)
+STANDALONE = os.environ.get("STANDALONE", "") == "1"
+SETUP_NEEDED = STANDALONE and os.environ.get("SETUP_NEEDED", "") == "1"
+RESTART_CODE = 75       # the launcher starts the app again when it exits with this
+
+COMFY_FOLDERS = ["checkpoints", "diffusion_models", "unet", "loras", "vae", "text_encoders", "clip",
+                 "clip_vision", "controlnet", "upscale_models", "embeddings", "style_models", "ipadapter"]
+COMFY_AUTO = "auto"   # each file goes to the ComfyUI folder named in its repo path
+
+
+def comfy_folder_in(path):
+    """The ComfyUI models folder named by a file's repo path, e.g. split_files/vae/ae.safetensors -> vae.
+    Only folder parts count (not the file name); the last known folder wins. None if there is none."""
+    found = None
+    for part in path.split("/")[:-1]:
+        if part.lower() in COMFY_FOLDERS:
+            found = part.lower()
+    return found
+
+
+TARGETS = {
+    "lms": "LM Studio (LM_Studio/models/owner/name)",
+    "comfy": "ComfyUI (ComfyUI/models/<folder>)",
+    "hf": "Hugging Face copy (HuggingFace/owner/name)",
+    # quantised GGUFs to try with Colibri (https://justvugg.github.io/colibri/), kept apart from the archive
+    "colibri": "Colibri test (Colibri_test/owner/name)",
+}
+COLIBRI_URL = "https://justvugg.github.io/colibri/"
+
+
+def _secret_key():
+    p = os.path.join(DATA_DIR, "secret.key")
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if not os.path.exists(p):
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_hex(32))
+    with open(p) as f:
+        return f.read().strip()
+
+
+app = Flask(__name__)
+app.secret_key = _secret_key()
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
+                  # set COOKIE_SECURE=true once the app is only reached through HTTPS (see DEPLOY-NAS.md)
+                  SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "").lower() in ("1", "true", "yes"))
+storage.ensure()        # the first time: marks the archive folder, so an unplugged drive is recognised later
+
+
+@app.template_filter("size")
+def fmt_size(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit in ("B", "KB") else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+@app.template_filter("day")
+def fmt_day(t):
+    return datetime.fromtimestamp(t).strftime("%d/%m/%Y") if t else ""
+
+
+@app.template_filter("timestamp")
+def fmt_ts(t):
+    return datetime.fromtimestamp(t).strftime("%d/%m %H:%M") if t else ""
+
+
+def login_required(f):
+    @wraps(f)
+    def inner(*a, **kw):
+        if PASSWORD and not session.get("ok"):
+            if request.path.startswith("/api/"):
+                abort(401)
+            return redirect(url_for("login", next=request.path))
+        return f(*a, **kw)
+    return inner
+
+
+@app.before_request
+def csrf():
+    if request.method == "POST" and request.endpoint not in ("login", "api_pull_now", "api_pc_send_report", "api_join_smb", "api_join_register",
+                                                          "api_join_helper"):
+        sent = request.form.get("csrf") or request.headers.get("X-CSRF")
+        if not sent or not hmac.compare_digest(sent, session.get("csrf", "")):
+            abort(400, "Form expired - reload the page and try again.")
+
+
+@app.before_request
+def local_only_host():
+    """Only this computer (BIND_HOST 127.0.0.1): refuse other Host names, so a web page can't reach the app
+    through DNS rebinding (a site whose name it points at 127.0.0.1). The NAS doesn't set BIND_HOST."""
+    if os.environ.get("BIND_HOST") == "127.0.0.1":
+        host = (request.host or "").lower()
+        host = host[1:host.index("]")] if host.startswith("[") and "]" in host else host.rsplit(":", 1)[0]
+        if host not in ("localhost", "127.0.0.1", "::1"):
+            abort(403)
+
+
+@app.before_request
+def first_run():
+    """On a PC with no archive folder picked yet, every page leads to Settings."""
+    if SETUP_NEEDED and request.endpoint not in ("setup_page", "static", "healthz", "login", "logout"):
+        return redirect(url_for("setup_page"))
+
+
+@app.context_processor
+def inject():
+    if "csrf" not in session:
+        session["csrf"] = secrets.token_hex(16)
+    return {"csrf": session["csrf"], "has_password": bool(PASSWORD), "standalone": STANDALONE,
+            "setup_needed": SETUP_NEEDED, "archive": storage.status()}
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if not PASSWORD:
+        return redirect(url_for("downloads"))
+    if request.method == "POST":
+        if hmac.compare_digest(request.form.get("password", ""), PASSWORD):
+            session["ok"] = True
+            nxt = request.args.get("next") or "/"
+            return redirect(nxt if nxt.startswith("/") and not nxt.startswith("//") else "/")
+        time.sleep(1)
+        flash("Wrong password.")
+    return render_template("login.html")
+
+
+@app.post("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+
+@app.get("/healthz")
+def healthz():
+    if SETUP_NEEDED:
+        return "ok (waiting for setup)", 200
+    if not STANDALONE:
+        # NAS: report the last known state without touching the archive, so Docker's health check every
+        # minute doesn't keep idle hard drives awake. Work starting and pages opening still check for real.
+        return (_ok(), 200) if storage.cached() else ("archive not connected: " + storage.archive_reason(), 503)
+    if not storage.connected():       # a pause is not a health problem
+        return "archive not connected: " + storage.archive_reason(), 503
+    ok = os.path.isdir(MODELS_ROOT) and os.access(MODELS_ROOT, os.W_OK)
+    return (_ok(), 200) if ok else ("models folder not writable", 500)
+
+
+def _ok():
+    """ "ok", plus a warning that needs a person but isn't a health problem. No login is needed here, so it
+    says only that the GitHub token needs attention; the Repos page has the details."""
+    return "ok (warning: GitHub token needs attention, see the Repos page)" if repos.token_warning() else "ok"
+
+
+PAUSE_FOR = {"1h": 3600, "3h": 3 * 3600, "8h": 8 * 3600}
+
+
+@app.post("/pause")
+@login_required
+def pause_everything():
+    """Pause everything: hold every download, pull, check and fetch until Resume everything (or a set time)."""
+    how = request.form.get("for", "")
+    if how in PAUSE_FOR:
+        until = time.time() + PAUSE_FOR[how]
+    elif how == "morning":          # tomorrow at 08:00, local time
+        t = datetime.now().replace(hour=8, minute=0, second=0, microsecond=0)
+        until = (t if t > datetime.now() else t + timedelta(days=1)).timestamp()
+    else:
+        until = None
+    storage.pause(until)         # the Paused banner on every page says the rest
+    return redirect(request.referrer if (request.referrer or "").startswith(request.host_url) else url_for("downloads"))
+
+
+@app.post("/resume")
+@login_required
+def resume_everything():
+    storage.resume()
+    flash("Resumed: downloads, pulls and checks carry on where they stopped.")
+    return redirect(request.referrer if (request.referrer or "").startswith(request.host_url) else url_for("downloads"))
+
+
+@app.post("/archive/adopt")
+@login_required
+def archive_adopt():
+    """'This folder is my archive': mark it again (marker deleted, or an archive copied from elsewhere)."""
+    try:
+        storage.adopt()
+        flash(f"{MODELS_ROOT} is the archive again. Paused work carries on by itself.")
+    except storage.Offline as e:
+        flash(str(e))
+    return redirect(request.referrer if (request.referrer or "").startswith(request.host_url) else url_for("downloads"))
+
+
+def disk():
+    try:
+        u = shutil.disk_usage(MODELS_ROOT)
+        return {"free": u.free, "total": u.total}
+    except OSError:
+        return {"free": 0, "total": 0}
+
+
+@app.get("/")
+@login_required
+def downloads():
+    return render_template("downloads.html", paused=jobs.paused(), targets=TARGETS, comfy=COMFY_FOLDERS, disk=disk(),
+                           token=bool(hub.token()), dlog=jobs.LOG.lines(200))
+
+
+GUIDE_PATHS = [os.environ.get("GUIDE_PATH", "/app/docs/SETUP-GUIDE.md"),
+               os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "docs", "SETUP-GUIDE.md")]
+
+
+def _guide_html():
+    import markdown
+    for p in GUIDE_PATHS:
+        try:
+            with open(p, encoding="utf-8") as f:
+                text = f.read()
+        except OSError:
+            continue
+        md = markdown.Markdown(extensions=["tables", "fenced_code", "toc", "sane_lists"],
+                               extension_configs={"toc": {"toc_depth": "2-3", "permalink": False}})
+        html = md.convert(text)
+        return html, md.toc
+    return None, None
+
+
+@app.get("/help")
+@login_required
+def help_page():
+    guide, toc = _guide_html()
+    return render_template("help.html", guide=guide, toc=toc, pull_token=bool(os.environ.get("PULL_TOKEN")))
+
+
+@app.get("/api/search")
+@login_required
+def api_search():
+    try:
+        res = hub.search(request.args.get("q", ""), limit=20, gguf_only=request.args.get("gguf") == "1")
+    except Exception as e:
+        return jsonify(error=f"Couldn't reach Hugging Face: {e}", results=[]), 502
+    return jsonify(results=res)
+
+
+@app.post("/browse")
+@login_required
+def browse():
+    rev = (request.form.get("revision") or "main").strip() or "main"
+    try:
+        repo = hub.parse_repo(request.form.get("repo"))
+        files, _raw = hub.list_files(repo, rev)
+    except hub.HubError as e:
+        flash(str(e))
+        return redirect(url_for("downloads"))
+    except Exception as e:
+        flash(f"Couldn't reach Hugging Face: {e}")
+        return redirect(url_for("downloads"))
+    srv = servers.load()
+    grp = servers.groups([(f["path"], f["size"]) for f in files])
+    for f in files:
+        f["comfy"] = comfy_folder_in(f["path"])
+        g = grp.get(f["path"])
+        if g:      # which servers this file's quant (all its parts) or weights would run on
+            f["fits"] = servers.summary([g], srv)
+            f["fit_attr"] = servers.attr(f["fits"])
+    comfy_auto = any(f["comfy"] for f in files)
+    if comfy_auto:
+        target = "comfy"          # e.g. Comfy-Org repos: split_files/<diffusion_models|text_encoders|vae|loras>/...
+    elif any(f["path"].lower().endswith(".gguf") for f in files):
+        target = "lms"
+    else:
+        target = "hf"
+    return render_template("browse.html", repo=repo, revision=rev, files=files, targets=TARGETS, colibri_url=COLIBRI_URL,
+                           comfy=COMFY_FOLDERS, comfy_auto=comfy_auto, target=target, disk=disk(), servers=srv)
+
+
+def dest_for(target, repo, path, comfy_folder):
+    org, name = repo.split("/", 1)
+    rel = hub.safe_rel(path)
+    if target == "lms":
+        base = os.path.join(MODELS_ROOT, "LM_Studio", "models", org, name)
+        full = os.path.join(base, *rel.split("/"))
+    elif target == "comfy":
+        if comfy_folder == COMFY_AUTO:
+            comfy_folder = comfy_folder_in(rel)
+            if not comfy_folder:
+                raise hub.HubError(f"{path} has no ComfyUI folder in its path. Untick it, or choose a folder.")
+        if comfy_folder not in COMFY_FOLDERS:
+            raise hub.HubError("Choose a ComfyUI folder.")
+        base = os.path.join(MODELS_ROOT, "ComfyUI", "models", comfy_folder)
+        full = os.path.join(base, rel.split("/")[-1])
+    elif target == "hf":
+        base = os.path.join(MODELS_ROOT, "HuggingFace", org, name)
+        full = os.path.join(base, *rel.split("/"))
+    elif target == "colibri":
+        base = os.path.join(MODELS_ROOT, "Colibri_test", org, name)
+        full = os.path.join(base, *rel.split("/"))
+    else:
+        raise hub.HubError("Unknown destination.")
+    real_base = os.path.realpath(base)
+    if os.path.commonpath([real_base, os.path.realpath(full)]) != real_base:
+        raise hub.HubError(f"Unsafe file path: {path}")
+    return base, full
+
+
+@app.post("/queue")
+@login_required
+def queue():
+    rev = (request.form.get("revision") or "main").strip() or "main"
+    target = request.form.get("target", "")
+    comfy_folder = request.form.get("comfy_folder", "")
+    chosen = set(request.form.getlist("file"))
+    stay = request.form.get("stay") == "1"     # "Add to queue": answer in JSON and let the page stay on this file list
+    try:
+        repo = hub.parse_repo(request.form.get("repo"))
+        if not chosen:
+            raise hub.HubError("Tick at least one file.")
+        files, raw = hub.list_files(repo, rev)    # sizes and checksums come from Hugging Face, not the form
+        picked = [f for f in files if f["path"] in chosen]
+        skipped = []
+        if target == "comfy" and comfy_folder == COMFY_AUTO:
+            # README, scripts and the like have no ComfyUI folder: leave them out instead of failing
+            skipped = [f["path"] for f in picked if not comfy_folder_in(f["path"])]
+            picked = [f for f in picked if comfy_folder_in(f["path"])]
+            if not picked:
+                raise hub.HubError("None of the ticked files has a ComfyUI folder in its path. Choose a folder instead of Auto.")
+        items, base = [], None
+        for f in picked:
+            base, full = dest_for(target, repo, f["path"], comfy_folder)
+            items.append({"path": f["path"], "dest": full, "size": f["size"], "sha256": f["sha256"],
+                          "git_oid": f.get("git_oid")})
+        need = sum(f["size"] for f in picked) + jobs.pending_bytes()
+        free = disk()["free"]
+        if need > free:
+            raise hub.HubError(f"Not enough free space on the NAS: needs {fmt_size(need)} "
+                               f"(including the queue), {fmt_size(free)} free.")
+    except hub.HubError as e:
+        if stay:
+            return jsonify(ok=False, error=str(e)), 400
+        flash(str(e))
+        return redirect(url_for("downloads"))
+    batch = f"{repo}@{rev}"
+    n = jobs.add(batch, repo, rev, items, target)
+    library.invalidate()
+    added_bytes = sum(it["size"] for it in items)
+    msg = (f"Queued {n} file(s) from {repo}" + (f" ({fmt_size(added_bytes)})." if n == len(items) else ".")
+           + ("" if n == len(items) else f" {len(items) - n} were already in the queue.")
+           + (f" Left out (no ComfyUI folder in the path): {', '.join(skipped)}." if skipped else ""))
+    if stay:
+        return jsonify(ok=True, message=msg, added=n, queued_bytes=jobs.pending_bytes())
+    flash(msg)
+    return redirect(url_for("downloads"))
+
+
+def _batch_done(rows):
+    """Write LM Studio metadata only after the batch's files are on the NAS, and only if the
+    file list still describes exactly the bytes that were downloaded."""
+    first = rows[0]
+    if first["target"] != "lms":
+        return
+    files, raw = hub.list_files(first["repo"], first["revision"])
+    by_path = {f["path"]: f for f in files}
+    for r in rows:
+        f = by_path.get(r["path"])
+        if not f or f["size"] != r["size"] or (f["sha256"] or None) != (r["sha256"] or None) \
+                or (f.get("git_oid") or None) != (r.get("git_oid") or None):
+            print(f"{first['batch']}: revision changed since download; HF_FILES.json not updated", flush=True)
+            return
+    base = first["dest"][: -len(first["path"])].rstrip("/\\")
+    _write_metadata(base, first["repo"], first["revision"], raw)
+    library.invalidate()
+
+
+jobs.on_batch_done = _batch_done
+
+
+def _write_metadata(base, repo, rev, raw):
+    """Same files the PC backup engine writes, so its completeness check and model cards work."""
+    os.makedirs(base, exist_ok=True)
+    tmp = os.path.join(base, f".HF_FILES.json.{secrets.token_hex(4)}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(raw, f)
+    os.replace(tmp, os.path.join(base, "HF_FILES.json"))
+    card = os.path.join(base, "MODEL_CARD.md")
+    if not os.path.exists(card):
+        try:
+            txt = hub.fetch_readme(repo, rev)
+            if txt:
+                with open(card, "w", encoding="utf-8") as f:
+                    f.write(f"<!-- https://huggingface.co/{repo} (saved {time.strftime('%Y-%m-%d')}) -->\n" + txt)
+        except Exception:
+            pass
+
+
+_last_rate = {"speed": 0.0, "at": 0.0}   # last non-zero total speed, so the ETA stays up while the next file starts
+LAST_RATE_KEEP = 30 * 60                 # seconds a stale estimate is still shown
+
+
+@app.get("/api/jobs")
+@login_required
+def api_jobs():
+    js = jobs.listing()
+    rate = sum(j["speed"] for j in js)
+    now = time.time()
+    if rate > 0:
+        _last_rate.update(speed=rate, at=now)
+    last = _last_rate["speed"] if now - _last_rate["at"] <= LAST_RATE_KEEP else 0
+    models = jobs.by_model()
+    left = sum(m["left"] for m in models)          # the whole queue, not only the rows shown
+    return jsonify(jobs=js, disk=disk(), speed=rate, left=left, models=models, finished=jobs.finished_by_model(),
+                   last_speed=last, parallel=jobs.parallel(),
+                   paused=jobs.paused(), running=sum(j["status"] == "running" for j in js))
+
+
+@app.post("/downloads/parallel")
+@login_required
+def downloads_parallel():
+    try:
+        n = jobs.set_parallel(request.form.get("n", "1"))
+        flash(f"{n} file(s) now download at the same time.")
+    except (ValueError, OSError) as e:
+        flash(f"Couldn't change it: {e}")
+    return redirect(url_for("downloads"))
+
+
+@app.post("/downloads/pause")
+@login_required
+def downloads_pause():
+    if request.form.get("action") == "resume":
+        n = jobs.resume_all()
+        flash("Downloads resumed" + (f", including {n} file(s) you had stopped." if n else "."))
+    else:
+        n = jobs.pause_all()
+        flash("All downloads paused" + (f": {n} stopped mid-file and will carry on from there" if n else "")
+              + ". Nothing new starts until you press Resume all, even after a restart.")
+    return redirect(url_for("downloads"))
+
+
+@app.post("/jobs/<int:job_id>/cancel")
+@login_required
+def job_cancel(job_id):
+    jobs.cancel(job_id)
+    return redirect(url_for("downloads"))
+
+
+@app.post("/jobs/<int:job_id>/discard")
+@login_required
+def job_discard(job_id):
+    state, freed = jobs.discard(job_id)
+    if state == "removed":
+        flash("Download cancelled and removed from the queue" + (f"; deleted {fmt_size(freed)} of partial download." if freed else "."))
+    elif state == "stopping":
+        flash("Cancelling: the download stops and its partial file is deleted in a few seconds.")
+    elif state == "finished":
+        flash("That file has finished downloading, so it was kept. Delete it from the NAS by hand if you don't want it.")
+    return redirect(url_for("downloads"))
+
+
+@app.post("/jobs/<int:job_id>/retry")
+@login_required
+def job_retry(job_id):
+    jobs.retry(job_id)
+    return redirect(url_for("downloads"))
+
+
+@app.post("/jobs/clear")
+@login_required
+def jobs_clear():
+    repo = (request.form.get("repo") or "").strip()
+    jobs.clear_finished(repo or None)
+    return redirect(url_for("downloads") + ("#finished" if request.form.get("tab") == "finished" else ""))
+
+
+@app.get("/library")
+@login_required
+def library_page():
+    if request.args.get("refresh"):
+        library.invalidate()
+    data = library.scan(MODELS_ROOT)
+    totals = {k: sum(x["size"] for x in v) for k, v in data.items()}
+    cc = completeness.status()
+    queue_state(cc.get("findings"))
+    vv = integrity.status()
+    results = integrity.by_path()
+    folders = integrity.by_folder(results)
+    srv = servers.load()
+    roots = {"lms": "LM_Studio/models/", "hf": "HuggingFace/", "colibri": "Colibri_test/"}
+    for key, rows in data.items():       # Checksum column: one summary per model
+        for m in rows:
+            if key in roots:
+                m["verify"] = integrity.summarize(results, folders, prefix=roots[key] + m["name"])
+            elif key == "comfy":
+                m["verify"] = integrity.summarize(results, paths=["ComfyUI/models/" + m["name"]])
+            elif key == "ollama":
+                m["verify"] = integrity.summarize(results, paths=m.get("blobs") or [])
+            # which servers it runs on: the best of its quants / weights for each server
+            vs = servers.variants(m.get("weights") or []) if key in roots else [("", m["size"])]
+            m["fits"] = servers.summary(vs, srv)
+            m["fit_attr"] = servers.attr(m["fits"])
+    inventory = os.path.exists(os.path.join(MODELS_ROOT, "inventory.csv"))    # only written by the old PowerShell PC app
+    return render_template("library.html", data=data, totals=totals, disk=disk(), dd=dedup.status(), cc=cc, vv=vv, servers=srv,
+                           inventory=inventory)
+
+
+@app.get("/library/delete")
+@login_required
+def library_delete_preview():
+    store, name = request.args.get("store", ""), request.args.get("name", "")
+    try:
+        plan = library.delete_plan(MODELS_ROOT, store, name)
+    except library.DeleteError as e:
+        return jsonify(ok=False, message=str(e))
+    code = delcode.issue(("model", store, plan["name"]))
+    msg = (f"Delete {library.STORE_NAMES[store]} model {plan['name']} from the NAS for good?\n\n"
+           f"{len(plan['files'])} file(s), {fmt_size(plan['bytes'])}."
+           + (f" {plan['kept']} blob(s) that other Ollama models also use are kept." if plan["kept"] else "")
+           + ("\n\nIf a PC still has this model, the next pull from that PC copies it back: delete it on the PC "
+              "too." if store in library.FROM_PCS else "")
+           + f"\n\nThis can't be undone. To delete it, type this code: {code}")
+    return jsonify(ok=True, message=msg, code_len=len(code))
+
+
+@app.post("/library/delete")
+@login_required
+def library_delete():
+    store, name = request.form.get("store", ""), request.form.get("name", "")
+    back = redirect(url_for("library_page") + "#tab-" + (store if store in library.STORE_NAMES else "lms"))
+    try:
+        plan = library.delete_plan(MODELS_ROOT, store, name)
+    except library.DeleteError as e:
+        flash(f"Not deleted: {e}")
+        return back
+    if not delcode.take(("model", store, plan["name"]), request.form.get("code")):
+        flash(f"Not deleted: the code didn't match (or it was more than 5 minutes old). {plan['name']} is still on "
+              "the NAS; press Delete again for a new code.")
+        return back
+    why = _delete_blocked(plan)
+    if why:
+        flash(f"Not deleted: {why}")
+        return back
+    n, freed = library.delete(MODELS_ROOT, plan)
+    integrity.forget(plan["files"])
+    dedup.forget(plan["files"])
+    integrity.LOG.add(f"Deleted {library.STORE_NAMES[store]} model {plan['name']} from the NAS on request "
+                      f"({n} file(s), {fmt_size(freed)}); its checksum records were dropped")
+    flash(f"Deleted {plan['name']} from the NAS: {n} file(s), {fmt_size(freed)} freed.")
+    return back
+
+
+def _delete_blocked(plan):
+    """Why a model can't be deleted right now, or None."""
+    if plan["store"] in library.FROM_PCS and puller.status()["running"]:
+        return "a pull from the PCs is running. Delete when it has finished."
+    if integrity.running():
+        return "a checksum check is running and may be reading this model. Stop it (Checksums tab) or wait."
+    if dedup.running():
+        return "the duplicates check is running. Wait for it to finish."
+    files = set(plan["files"])
+    dirs = [d + os.sep for d in plan["dirs"]]
+    for j in jobs.unfinished():
+        if (j["dest"] in files or any(j["dest"].startswith(d) for d in dirs)):
+            return (f"{j['repo']} still has files in the download queue for this folder (queued, downloading, "
+                    "failed or stopped). Cancel them on Downloads first, or they would download it again.")
+    return None
+
+
+@app.get("/servers")
+@login_required
+def servers_page():
+    items = servers.load()
+    return render_template("servers.html", items=items, seeded=not os.path.exists(servers.PATH), error=servers.error())
+
+
+@app.post("/servers/save")
+@login_required
+def servers_save():
+    try:
+        s = servers.upsert(request.form.get("old_name") or None, request.form)
+        flash(f"Saved {s['name']}.")
+    except ValueError as e:
+        flash(f"Not saved: {e}")
+    return redirect(url_for("servers_page"))
+
+
+@app.post("/servers/delete")
+@login_required
+def servers_delete():
+    servers.delete(request.form.get("name", ""))
+    flash(f"Removed {request.form.get('name', '')} from the list.")
+    return redirect(url_for("servers_page"))
+
+
+@app.post("/library/verify")
+@login_required
+def library_verify():
+    action = request.form.get("action")
+    if action == "stop":
+        integrity.stop()
+        flash("Stopping the checksum check after the current file. The next check carries on from there.")
+    elif integrity.start(due_only=action == "due"):
+        flash("Checking checksums. This reads every file again and can take hours for terabytes; "
+              "you can leave the page.")
+    else:
+        flash("A checksum check is already running.")
+    return redirect(url_for("library_page") + "#verify")
+
+
+@app.post("/library/verify/settings")
+@login_required
+def library_verify_settings():
+    try:
+        integrity.save_settings(auto=request.form.get("auto") == "1", days=request.form.get("days", "30"),
+                                at=request.form.get("at", "10:00"))
+        flash("Saved the checksum check schedule.")
+    except (ValueError, TypeError) as e:
+        flash(f"Not saved: {e}")
+    return redirect(url_for("library_page") + "#verify")
+
+
+@app.post("/library/verify/redownload")
+@login_required
+def library_verify_redownload():
+    rel = request.form.get("path", "")
+    p = integrity.problem(rel)
+    if not p or not p.get("repo") or not p.get("hf_path") or p.get("kind") not in ("sha256", "git"):
+        flash("That file has no Hugging Face source to download it from again.")
+        return redirect(url_for("library_page") + "#verify")
+    full = os.path.realpath(os.path.join(MODELS_ROOT, *rel.split("/")))
+    if not full.startswith(os.path.realpath(MODELS_ROOT) + os.sep):
+        abort(400)
+    try:
+        files, _raw = hub.list_files(p["repo"], p["revision"] or "main")
+    except Exception as e:
+        flash(f"Couldn't reach Hugging Face: {e}")
+        return redirect(url_for("library_page") + "#verify")
+    f = next((x for x in files if x["path"] == p["hf_path"]), None)
+    if not f or (f["sha256"] or f.get("git_oid")) != p["expect"]:
+        flash(f"{p['hf_path']} on Hugging Face is no longer the file that was downloaded, so it wasn't queued.")
+        return redirect(url_for("library_page") + "#verify")
+    if jobs.busy(full):
+        flash(f"{p['hf_path']} is already in the download queue.")
+        return redirect(url_for("library_page") + "#verify")
+    # the damaged file may already be gone (deleted by hand): then there is nothing to set aside
+    aside, prev = integrity.set_aside(rel) if os.path.exists(full) else (None, {})
+    # fresh: download from Hugging Face, never reuse a copy on the NAS (it may share the same damaged data)
+    n = jobs.add(f"verify-{int(time.time())}", p["repo"], p["revision"] or "main",
+                 [{"path": f["path"], "dest": full, "size": f["size"], "sha256": f["sha256"],
+                   "git_oid": f.get("git_oid"), "fresh": True}], p.get("target") or "hf")
+    if not n:
+        if aside:
+            integrity.put_back(rel, aside, prev)
+        flash(f"{p['hf_path']} couldn't be queued (it is already in the queue), so the file was left as it was.")
+        return redirect(url_for("library_page") + "#verify")
+    library.invalidate()
+    flash(f"Queued {p['hf_path']} again." + (f" The damaged copy is kept as {os.path.basename(aside)}: "
+          "delete it by hand once the new copy shows Verified." if aside else ""))
+    return redirect(url_for("library_page") + "#verify")
+
+
+@app.post("/library/verify/dismiss")
+@login_required
+def library_verify_dismiss():
+    rel = request.form.get("path", "")
+    if integrity.dismiss(rel):
+        flash(f"Dismissed {rel}.")
+    else:
+        flash("That file is still on the NAS, so its finding stays until it is fixed.")
+    return redirect(url_for("library_page") + "#verify")
+
+
+@app.get("/api/verify")
+@login_required
+def api_verify():
+    s = integrity.status()
+    return jsonify(running=s["running"], done=s["done"], todo=s["todo"], bytes_done=s["bytes_done"],
+                   bytes_todo=s["bytes_todo"], current=s["current"])
+
+
+@app.post("/library/complete")
+@login_required
+def library_complete():
+    if completeness.start(online=True):
+        flash("Checking that every model has all its files...")
+    else:
+        flash("A completeness check is already running.")
+    return redirect(url_for("library_page") + "#complete")
+
+
+@app.get("/api/complete")
+@login_required
+def api_complete():
+    s = completeness.status()
+    return jsonify(running=s["running"], done=s["done"], todo=s["todo"])
+
+
+def _fix_items(fix):
+    for part in fix.get("parts") or [fix]:
+        for it in part["items"]:
+            yield part["repo"], it
+
+
+def queue_state(findings):
+    """Mark each finding's files that are already in the download queue (from any page: Downloads,
+    Add to queue or here). A file matches a job with the same place on the NAS, or the same repo and
+    file name. Sets f["inq"] = {files, of, done, size, running, failed} and f["todo"] = files still to queue."""
+    act = jobs.active()
+    by_dest = {j["dest"]: j for j in act}
+    by_name = {(j["repo"], os.path.basename(j["path"]).lower()): j for j in act}
+    for f in findings or []:
+        if not f.get("fix"):
+            continue
+        hits, todo, todo_bytes = [], 0, 0
+        for repo, it in _fix_items(f["fix"]):
+            full = os.path.join(MODELS_ROOT, *it["dest"].split("/"))
+            j = by_dest.get(full) or by_name.get((repo, os.path.basename(it["path"]).lower()))
+            if j:
+                hits.append(j)
+            else:
+                todo += 1
+                todo_bytes += it["size"]
+        f["inq"] = {"files": len(hits), "of": len(hits) + todo, "size": sum(j["size"] for j in hits),
+                    "done": sum(j["done"] for j in hits), "running": any(j["status"] == "running" for j in hits),
+                    "failed": sum(j["status"] == "failed" for j in hits)} if hits else None
+        f["todo"], f["todo_bytes"] = todo, todo_bytes
+    return findings
+
+
+def _without_queued(fix):
+    """The fix minus files already in the download queue."""
+    act = jobs.active()
+    dests = {j["dest"] for j in act}
+    names = {(j["repo"], os.path.basename(j["path"]).lower()) for j in act}
+    parts = []
+    for part in fix.get("parts") or [fix]:
+        items = [it for it in part["items"] if os.path.join(MODELS_ROOT, *it["dest"].split("/")) not in dests
+                 and (part["repo"], os.path.basename(it["path"]).lower()) not in names]
+        if items:
+            parts.append(dict(part, items=items))
+    if not parts:
+        return None
+    return parts[0] if len(parts) == 1 and not fix.get("parts") else dict(fix, parts=parts)
+
+
+def queue_fix(fix):
+    """Queue the files a completeness finding suggests. Each item names its own place on the NAS
+    (next to the model it completes); it must stay inside the models folder."""
+    parts = fix.get("parts") or [fix]
+    root = os.path.realpath(MODELS_ROOT)
+    plans = []
+    for part in parts:
+        items = []
+        for it in part["items"]:
+            rel = hub.safe_rel(it["dest"])
+            full = os.path.join(MODELS_ROOT, *rel.split("/"))
+            if os.path.commonpath([root, os.path.realpath(full)]) != root:
+                raise hub.HubError(f"Unsafe file path: {it['dest']}")
+            items.append({"path": it["path"], "dest": full, "size": it["size"], "sha256": it["sha256"],
+                          "git_oid": it.get("git_oid")})
+        plans.append((part["repo"], items))
+    need = sum(i["size"] for _r, items in plans for i in items) + jobs.pending_bytes()
+    if need > disk()["free"]:
+        raise hub.HubError(f"Not enough free space on the NAS: needs {fmt_size(need)} (including the queue).")
+    n = 0
+    for repo, items in plans:
+        n += jobs.add(f"complete:{repo}@main", repo, "main", items, "fix")
+    return n
+
+
+@app.post("/library/complete/queue")
+@login_required
+def library_complete_queue():
+    which = request.form.get("id", "")
+    s = completeness.status()
+    if which == "all":
+        picked = [f for f in s.get("findings") or [] if f.get("fix") and not f["fix"].get("guessed")]
+    else:
+        f = completeness.finding(int(which)) if which.isdigit() else None
+        picked = [f] if f and f.get("fix") else []
+    if not picked:
+        flash("Nothing to queue. Run the check again.")
+        return redirect(url_for("library_page") + "#complete")
+    fixes = [x for x in (_without_queued(f["fix"]) for f in picked) if x]
+    if not fixes:
+        flash("Those files are already in the download queue.")
+        return redirect(url_for("library_page") + "#complete")
+    try:
+        n = sum(queue_fix(x) for x in fixes)
+    except hub.HubError as e:
+        flash(str(e))
+        return redirect(url_for("library_page") + "#complete")
+    for f in picked:
+        f["queued"] = True
+    flash(f"Queued {n} missing file(s) for {len(picked)} model(s). They download on the Downloads page.")
+    return redirect(url_for("library_page") + "#complete")
+
+
+@app.post("/library/duplicates")
+@login_required
+def library_duplicates():
+    share = request.form.get("action") == "share"
+    if share and not dedup.reflink_supported():
+        flash("This volume can't store shared copies (needs Btrfs). Delete the copy you don't need by hand.")
+    elif dedup.start(do_share=share):
+        flash("Sharing duplicate copies..." if share else "Checking for duplicates...")
+    else:
+        flash("A duplicate check is already running.")
+    return redirect(url_for("library_page") + "#duplicates")
+
+
+@app.get("/api/duplicates")
+@login_required
+def api_duplicates():
+    s = dedup.status()
+    return jsonify(running=s["running"], phase=s["phase"], done=s["done"], todo=s["todo"])
+
+
+# ---------- PCs: the NAS pulls from their shared model folders ----------
+def _clean_name(n):
+    n = (n or "").strip().upper()
+    if not n or not all(c.isalnum() or c in "-_" for c in n) or len(n) > 40:
+        raise ValueError("PC name: letters, digits, - and _ only (e.g. GPU-PC).")
+    return n
+
+
+def _clean_src(p):
+    p = (p or "").strip()
+    if not p:
+        return ""
+    if p.startswith("\\\\"):
+        if ".." in p.split("\\"):
+            raise ValueError("Invalid share path.")
+        try:
+            puller.check_smb_host(p.lstrip("\\").split("\\")[0])
+        except PermissionError as e:
+            raise ValueError(str(e))
+        return p.rstrip("\\")
+    if os.path.isabs(p) and ".." not in re.split(r"[\\/]", p):     # also C:\... when running on Windows
+        try:
+            puller.check_local_source(p)
+        except PermissionError as e:
+            raise ValueError(str(e))
+        return p if len(p) <= 3 else p.rstrip("/\\")
+    raise ValueError(f"Use a share path like \\\\192.168.1.20\\ai-lmstudio-models (got {p}).")
+
+
+SHARE_NAMES = {"lms": "ai-lmstudio-models", "ollama": "ai-ollama-models", "comfy": "ai-comfyui-models"}
+
+
+@app.get("/pcs")
+@login_required
+def pcs():
+    cfg = puller.load_cfg()
+    return render_template("pcs.html", cfg=cfg, st=puller.status(), stores=puller.STORES,
+                           smb_user=os.environ.get("SMB_USERNAME", ""), share_names=SHARE_NAMES,
+                           seen={p["name"]: sends.last_seen(p["name"]) for p in cfg["pcs"]},
+                           this_pc_name=standalone.pc_name() if STANDALONE else "",
+                           this_pc=STANDALONE and any(p["name"] == standalone.pc_name() for p in cfg["pcs"]),
+                           pair=_pair_info())
+
+
+def _pair_info():
+    """The newest setup code still waiting, for the PCs page's Add a PC card."""
+    act = pairing.active()
+    if not act:
+        return None
+    code, until, pc, for_pc = act[0]
+    url = _nas_url()
+    return {"code": code, "until": until, "pc": pc, "for_pc": for_pc, "command": _setup_command(code), "url": url,
+            "local_only": _local_only_url(url)}
+
+
+@app.post("/pcs/save")
+@login_required
+def pcs_save():
+    try:
+        old = request.form.get("old_name", "")
+        name = _clean_name(request.form.get("name"))
+        pc = {"name": name, "enabled": request.form.get("enabled") == "on",
+              "sources": {k: _clean_src(request.form.get(f"src_{k}")) for k in puller.STORES}}
+        if not any(pc["sources"].values()):
+            raise ValueError("Give at least one shared folder.")
+        with puller.edit_cfg() as cfg:
+            if old != name and any(p["name"] == name for p in cfg["pcs"]):
+                raise ValueError(f"{name} is already in the list.")
+            others = [p for p in cfg["pcs"] if p["name"] not in (old, name)]
+            cfg["pcs"] = sorted(others + [pc], key=lambda p: p["name"])
+        flash(f"Saved {name}.")
+    except ValueError as e:
+        flash(str(e))
+    return redirect(url_for("pcs"))
+
+
+@app.post("/pcs/delete")
+@login_required
+def pcs_delete():
+    name = request.form.get("name", "")
+    with puller.edit_cfg() as cfg:
+        cfg["pcs"] = [p for p in cfg["pcs"] if p["name"] != name]
+    flash(f"Removed {name} from the list. Its models stay on the NAS.")
+    return redirect(url_for("pcs"))
+
+
+@app.post("/pcs/schedule")
+@login_required
+def pcs_schedule():
+    try:
+        t = puller.normalize_time(request.form.get("daily_time"))
+    except ValueError:
+        flash("Time must look like 21:00.")
+        return redirect(url_for("pcs"))
+    with puller.edit_cfg() as cfg:
+        cfg["daily_time"] = t
+        cfg["enabled"] = request.form.get("enabled") == "on"
+    flash("Schedule saved.")
+    return redirect(url_for("pcs"))
+
+
+@app.post("/pcs/pull")
+@login_required
+def pcs_pull():
+    name = request.form.get("name")
+    if puller.status()["running"]:
+        flash("A pull is already running.")
+    elif not storage.ok(max_age=0):
+        flash("Not started: " + storage.reason())
+    else:
+        puller.run_async([name] if name else None)
+        library.invalidate()
+        flash(f"Pull started from {name or 'all PCs'}.")
+    return redirect(url_for("pcs"))
+
+
+PULL_TOKEN = (os.environ.get("PULL_TOKEN") or "").strip()
+
+
+def _token_ok():
+    sent = request.headers.get("Authorization", "")
+    return bool(PULL_TOKEN) and sent.startswith("Bearer ") and hmac.compare_digest(sent[7:].strip(), PULL_TOKEN)
+
+
+@app.route("/api/pull-now", methods=["GET", "POST"])
+def api_pull_now():
+    """For scripts on a PC ("back up this PC now"): POST starts a pull of one PC, GET reports on it.
+    Needs PULL_TOKEN from .env as a Bearer token; no cookies, so no CSRF."""
+    if not PULL_TOKEN:
+        return jsonify(error="PULL_TOKEN is not set in the NAS app's .env"), 404
+    if not _token_ok():
+        return jsonify(error="wrong token"), 401
+    name = (request.values.get("pc") or (request.get_json(silent=True) or {}).get("pc") or "").strip().upper()
+    if not any(p["name"] == name for p in puller.load_cfg()["pcs"]):
+        return jsonify(error=f"{name or '(no name)'} is not on the NAS app's PCs page"), 404
+    st = puller.status()
+    if request.method == "POST":
+        if st["running"]:
+            return jsonify(started=False, running=st["running"], error="a pull is already running"), 409
+        puller.run_async([name])
+        library.invalidate()
+        return jsonify(started=True, pc=name), 202
+    mine = [l for l in st["log"] if f"[{name}]" in l]
+    return jsonify(running=st["running"], last=(st["last"] or {}).get(name), log=mine[-40:])
+
+
+@app.post("/pcs/stop")
+@login_required
+def pcs_stop():
+    puller.stop()
+    flash("Stopping after the current read. Unfinished files resume next time.")
+    return redirect(url_for("pcs"))
+
+
+# ---------- one-command "Add a PC" (pairing.py) ----------
+# The PC scripts served to a PC that is being set up: the repo folder (mounted read-only into the
+# container, see compose.nas.yaml) or, on a PC/laptop, this checkout.
+PC_SCRIPTS_DIR = os.environ.get("PC_SCRIPTS_DIR") or (
+    "/app/repo" if os.path.isdir("/app/repo") else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+PC_SCRIPTS = ("Share-Models-For-NAS.ps1", "Get-Models-From-NAS.ps1")
+
+
+def _nas_url():
+    """This app's address as the browser reached it, for the PC to call back. Only plain host[:port]."""
+    host = (request.host or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9.\-]+(:\d{1,5})?|\[[0-9A-Fa-f:]+\](:\d{1,5})?", host):
+        host = "localhost"
+    return f"{request.scheme if request.scheme in ('http', 'https') else 'http'}://{host}"
+
+
+def _local_only_url(url):
+    h = url.split("://", 1)[1].rsplit(":", 1)[0].strip("[]").lower()
+    return h in ("localhost", "127.0.0.1", "::1")
+
+
+def _setup_command(code):
+    return f'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm {_nas_url()}/join/{code} | iex"'
+
+
+@app.post("/pcs/pair")
+@login_required
+def pcs_pair():
+    if not (os.environ.get("SMB_USERNAME") and os.environ.get("SMB_PASSWORD")):
+        flash("Set SMB_USERNAME and SMB_PASSWORD first" + (" in Settings." if STANDALONE else " in the app's .env (see DEPLOY-NAS.md)."))
+        return redirect(url_for("pcs"))
+    for_pc = (request.form.get("for_pc") or "").strip().upper() or None
+    if for_pc and not any(p["name"] == for_pc for p in puller.load_cfg()["pcs"]):
+        abort(404)
+    pairing.new_code(for_pc)
+    return redirect(url_for("pcs") + "#add")
+
+
+def _join_error(msg, status=404):
+    return jsonify(error=msg), status
+
+
+def _join_rec(code):
+    who = request.remote_addr or ""
+    if pairing.locked_out(who):
+        return None, _join_error("Too many wrong setup codes; wait a minute and try again.", 429)
+    rec = pairing.check(code, who)
+    if not rec:
+        return None, _join_error("This setup code has expired or was already used. "
+                                 "Make a new one on the PCs page (Add a PC).")
+    return rec, None
+
+
+def _ps_quote(s):
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+@app.get("/join/<code>")
+def join_script(code):
+    """What the one-line setup command runs (irm ... | iex): fetch the two PC scripts, then run them
+    with the code. An expired code gets a script that only says so."""
+    rec, bad = _join_rec(code)
+    if bad:
+        body = f"Write-Host {_ps_quote(bad[0].get_json()['error'])} -ForegroundColor Red\n"
+    else:
+        body = render_template("join.ps1", nas=_ps_quote(_nas_url()), code=_ps_quote(pairing.normalize(code)))
+    return Response(body, mimetype="text/plain", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/join/<code>/files/<name>")
+def join_file(code, name):
+    rec, bad = _join_rec(code)
+    if bad:
+        return bad
+    if name not in PC_SCRIPTS:
+        abort(404)
+    p = os.path.join(PC_SCRIPTS_DIR, name)
+    if not os.path.isfile(p):
+        return _join_error(f"{name} is not on the NAS (PC_SCRIPTS_DIR={PC_SCRIPTS_DIR}).", 500)
+    return send_file(p, mimetype="text/plain", as_attachment=False, max_age=0)
+
+
+@app.post("/api/join/<code>/smb")
+def api_join_smb(code):
+    """For Share-Models-For-NAS.ps1 -PairCode: the account the NAS signs in to the PC's shares with."""
+    rec, bad = _join_rec(code)
+    if bad:
+        return bad
+    user, pw = os.environ.get("SMB_USERNAME", ""), os.environ.get("SMB_PASSWORD", "")
+    if not (user and pw):
+        return _join_error("SMB_USERNAME / SMB_PASSWORD are not set on the NAS app.", 409)
+    if not all(ch.isalnum() or ch in "._-" for ch in user) or len(user) > 20:
+        return _join_error("SMB_USERNAME must be a plain Windows account name (letters, digits, . _ -; up to 20).", 409)
+    return jsonify(username=user, password=pw)
+
+
+@app.post("/api/join/<code>/register")
+def api_join_register(code):
+    """For Share-Models-For-NAS.ps1 -PairCode: add (or update) this PC with its new shares and start a pull.
+    Only the app's own share names on the PC's private LAN address are accepted, never other paths."""
+    rec, bad = _join_rec(code)
+    if bad:
+        return bad
+    d = request.get_json(silent=True) or {}
+    try:
+        name = rec.get("for_pc") or _clean_name(d.get("name"))      # a code made for one PC keeps that PC's name
+        address = str(d.get("address") or "").strip()
+        try:
+            ipaddress.IPv4Address(address)
+            puller.check_smb_host(address)
+        except (ValueError, PermissionError) as e:
+            raise ValueError(f"The PC's address {address or '(none)'} can't be used: {e}")
+        shares = set(d.get("shares") or [])
+        sources = {k: f"\\\\{address}\\{share}" for k, share in SHARE_NAMES.items() if share in shares}
+        if not sources:
+            raise ValueError("No model folders were shared on the PC.")
+    except ValueError as e:
+        return _join_error(str(e), 400)
+    with puller.edit_cfg() as cfg:
+        pc = next((p for p in cfg["pcs"] if p["name"] == name), None)
+        if pc and rec.get("for_pc") != name:
+            # a plain code only adds a new PC; it never changes one already on the list (Set up again does)
+            return _join_error(f"{name} is already on the NAS PCs page. To set it up again, press Set up again "
+                               f"on {name}'s card there and use that command.", 409)
+        if pc:
+            pc.setdefault("sources", {}).update(sources)
+            was = "updated"
+        else:
+            pc = {"name": name, "enabled": True, "sources": sources}
+            cfg["pcs"] = sorted(cfg["pcs"] + [pc], key=lambda p: p["name"])
+            was = "added"
+        pc["track_address"] = True
+        pc["address"] = address
+    pairing.set_pc(code, name)
+    puller._log(f"[{name}] {was} by the one-command setup ({address}: " + ", ".join(puller.STORES[k][0] for k in sources) + ")")
+    started = False
+    if not puller.status()["running"] and storage.ok(max_age=0):
+        puller.run_async([name])
+        library.invalidate()
+        started = True
+    if not PULL_TOKEN:
+        pairing.use_up(code)
+    return jsonify(ok=True, pc=name, added=was == "added", pull_started=started, helper=bool(PULL_TOKEN))
+
+
+@app.post("/api/join/<code>/helper")
+def api_join_helper(code):
+    """For Get-Models-From-NAS.ps1 -Install -PairCode: the PC name and PULL_TOKEN. Uses the code up."""
+    rec, bad = _join_rec(code)
+    if bad:
+        return bad
+    if not PULL_TOKEN:
+        return _join_error("PULL_TOKEN is not set on the NAS app, so the Send to PC helper can't be installed.", 409)
+    if not rec.get("pc"):
+        return _join_error("Share this PC's folders first (the setup command does both).", 409)
+    # this PC's own secret: only a helper that has it can move this PC's share paths to a new address
+    # (PULL_TOKEN is the same on every PC). The NAS keeps only its hash; a new setup replaces it.
+    pc_secret = secrets.token_urlsafe(32)
+    with puller.edit_cfg() as cfg:
+        pc = next((p for p in cfg["pcs"] if p["name"] == rec["pc"]), None)
+        if not pc:
+            return _join_error(f"{rec['pc']} was removed from the PCs page meanwhile.", 409)
+        pc["helper_hash"] = hashlib.sha256(pc_secret.encode()).hexdigest()
+    pairing.use_up(code)
+    return jsonify(pc=rec["pc"], token=PULL_TOKEN, pc_secret=pc_secret)
+
+
+def _pc_secret_ok(name):
+    """The helper sent this PC's own secret (from its setup command)."""
+    sent = request.headers.get("X-PC-Secret", "").strip()
+    if not sent:
+        return False
+    want = next((p.get("helper_hash") or "" for p in puller.load_cfg()["pcs"] if p["name"] == name), "")
+    return bool(want) and hmac.compare_digest(hashlib.sha256(sent.encode()).hexdigest(), want)
+
+
+@app.get("/log.txt")
+@login_required
+def log_txt():
+    """Everything useful for diagnosing a problem, as plain text (no passwords or tokens)."""
+    st = puller.status()
+    cfg = puller.load_cfg()
+    d = disk()
+    out = [f"AI Models NAS Sync diagnostic log, {datetime.now():%Y-%m-%d %H:%M:%S}",
+           f"Models folder {MODELS_ROOT}: {fmt_size(d['free'])} free of {fmt_size(d['total'])}",
+           f"Hugging Face token set: {'yes' if hub.token() else 'no'}; SMB user set: {'yes' if os.environ.get('SMB_USERNAME') else 'no'}",
+           f"Daily pull: {'on' if cfg['enabled'] else 'off'} at {cfg['daily_time']}; last scheduled run {cfg['last_auto'] or 'never'}",
+           f"Pull running now: {st['running'] or 'no'}", "", "== PCs =="]
+    for pc in cfg["pcs"]:
+        last = (st["last"] or {}).get(pc["name"]) or {}
+        when = datetime.fromtimestamp(last["at"]).strftime("%Y-%m-%d %H:%M") if last.get("at") else "never"
+        out.append(f"{pc['name']} ({'in' if pc.get('enabled', True) else 'not in'} daily pull), last pull {when}: {last.get('result', '-')}")
+        for k, v in (pc.get("sources") or {}).items():
+            if v:
+                out.append(f"    {k}: {v}")
+    out += ["", "== Hugging Face downloads (newest 100) =="]
+    for j in jobs.listing(100):
+        line = f"#{j['id']} {j['status']:9} {j['repo']}@{j['revision']} {j['path']} -> {j['target']} ({fmt_size(j['size'])})"
+        if j.get("error"):
+            line += f"  ERROR: {j['error']}"
+        out.append(line)
+    dd = dedup.status()
+    out += ["", "== Duplicates ==",
+            f"Shared copies supported (reflink): {'yes' if dd['supported'] else 'no'}; last check "
+            + (datetime.fromtimestamp(dd['at']).strftime('%Y-%m-%d %H:%M') if dd['at'] else 'never')
+            + f"; {len(dd['groups'] or [])} group(s), {fmt_size(dd['wasted'])} stored more than once"]
+    for g in (dd["groups"] or [])[:50]:
+        out.append(f"{fmt_size(g['size'])} sha256 {g['sha'][:16]}: " + ", ".join(
+            p["path"] + (" (shared)" if p["shared"] else "") for p in g["paths"]))
+    if dd["error"]:
+        out.append(f"Last error: {dd['error']}")
+    rc = repos.load()
+    out += ["", "== GitHub repositories ==",
+            f"Scheduled check: {'every ' + str(rc['every_hours']) + ' h' if rc['auto'] else 'off'}; last "
+            + (datetime.fromtimestamp(rc['last_auto']).strftime('%Y-%m-%d %H:%M') if rc['last_auto'] else 'never')]
+    for r in rc["repos"]:
+        out.append(f"{r['slug']} ({'kept up to date' if r.get('enabled', True) else 'not updated'}"
+                   + (", LFS" if r.get("lfs") else "") + (", releases" if r.get("releases") else "")
+                   + f"): {r.get('result', '-')}"
+                   + (f", checked {datetime.fromtimestamp(r['checked']):%Y-%m-%d %H:%M}" if r.get("checked") else ""))
+    # Copy log is pasted into an AI chat: short tails. Download log is a file: the full kept logs.
+    full = bool(request.args.get("download"))
+    small, big = (512 * 1024, 2 * 1024 * 1024) if full else (64 * 1024, 256 * 1024)
+    out += ["", "== Repos log ==", repos.LOG.text(small).rstrip()]
+    out += ["", "== Downloads log ==", jobs.LOG.text(small).rstrip()]
+    out += ["", "== Checksums log ==", integrity.LOG.text(small).rstrip()]
+    out += ["", "== Installers log ==", installers.LOG.text(small).rstrip()]
+    out += ["", "== Pull log ==", puller.log_text(big).rstrip()]
+    text = "\n".join(out) + "\n"
+    headers = {}
+    if request.args.get("download"):
+        headers["Content-Disposition"] = f"attachment; filename=ai-models-nas-sync-log-{datetime.now():%Y%m%d-%H%M}.txt"
+    return Response(text, mimetype="text/plain; charset=utf-8", headers=headers)
+
+
+@app.get("/api/pull")
+@login_required
+def api_pull():
+    return jsonify(puller.status())
+
+
+jobs.start()
+# ---------- send models from the NAS to a PC (the PC's helper fetches them; the NAS never writes to a PC) ----------
+def _pc_or_404(name):
+    name = (name or "").strip().upper()
+    if not any(p["name"] == name for p in puller.load_cfg()["pcs"]):
+        abort(404)
+    return name
+
+
+@app.get("/pcs/<name>/send")
+@login_required
+def send_page(name):
+    name = _pc_or_404(name)
+    cat = sends.catalog()
+    # how well each model runs on this PC, from its entry on the Servers page (same estimate as Fits on)
+    srv = servers.find(servers.load(), name)
+    if servers.has_specs(srv):
+        for k, rows in cat.items():
+            for m in rows:
+                vs = servers.variants(m.get("weights") or []) if k == "lms" else [("", m["size"])]
+                m["fit"] = servers.summary(vs, [srv]).get(srv["name"]) if vs else None
+                m["nvar"] = len(vs)
+    counts = {k: sum(1 for m in rows if (m.get("fit") or {}).get("rank") == 3 and not m.get("incomplete")
+                     and not m["fit"].get("aux")) for k, rows in cat.items()}
+    return render_template("send.html", pc=name, cat=cat, kinds=sends.KINDS, items=sends.listing(name),
+                           seen=sends.last_seen(name), token_set=bool(PULL_TOKEN), srv=srv,
+                           specs=servers.has_specs(srv), best=counts)
+
+
+@app.post("/pcs/<name>/send")
+@login_required
+def send_add(name):
+    name = _pc_or_404(name)
+    n, errors = 0, []
+    for v in request.form.getlist("m"):
+        kind, _, key = v.partition("|")
+        if kind not in sends.KINDS:
+            continue
+        try:
+            if sends.add(name, kind, key):
+                n += 1
+        except ValueError as e:
+            errors.append(str(e))
+    flash(f"{n} model(s) will be sent to {name}." + (" " + " ".join(errors) if errors else "")
+          + ("" if sends.last_seen(name) else f" {name}'s helper hasn't checked in yet: install it on the PC (Help > Send models to a PC)."))
+    return redirect(url_for("send_page", name=name))
+
+
+@app.post("/pcs/<name>/send/<int:sid>/<action>")
+@login_required
+def send_action(name, sid, action):
+    name = _pc_or_404(name)
+    if action == "cancel":
+        sends.cancel(name, sid)
+    elif action == "retry":
+        sends.retry(name, sid)
+    return redirect(url_for("send_page", name=name))
+
+
+@app.post("/pcs/<name>/send/clear")
+@login_required
+def send_clear(name):
+    sends.clear(_pc_or_404(name))
+    return redirect(url_for("send_page", name=name))
+
+
+@app.get("/api/pcs/<name>/sends")
+@login_required
+def api_send_status(name):
+    name = _pc_or_404(name)
+    return jsonify(seen=sends.last_seen(name), items=[{k: s[k] for k in ("id", "kind", "name", "total", "done", "status", "message")}
+                                                     for s in sends.listing(name)])
+
+
+def _helper_auth():
+    if not PULL_TOKEN:
+        return jsonify(error="PULL_TOKEN is not set in the NAS app's .env"), 404
+    if not _token_ok():
+        return jsonify(error="wrong token"), 401
+    return None
+
+
+@app.get("/api/pc/<name>/sends")
+def api_pc_sends(name):
+    """For the helper on a PC: the models waiting to be fetched, with each file's place in the PC's store."""
+    bad = _helper_auth()
+    if bad:
+        return bad
+    name = _pc_or_404(name)
+    addr = request.headers.get("X-PC-Address", "").strip()
+    if addr and _pc_secret_ok(name):            # only this PC's own helper, not any holder of PULL_TOKEN
+        puller.update_address(name, addr)       # writes nothing unless the PC's address really changed
+    if not storage.ok():        # paused, or the archive is away: nothing to fetch now; the helper asks again later
+        return jsonify(items=[], paused=storage.is_paused(), reason=storage.reason())
+    return jsonify(items=[{"id": s["id"], "kind": s["kind"], "name": s["name"], "total": s["total"], "status": s["status"],
+                           "files": [{"i": i, "dest": f["dest"], "size": f["size"]} for i, f in enumerate(s["files"])]}
+                          for s in sends.pending(name)])
+
+
+SEND_CHUNK = 4 * 1024 * 1024
+
+
+@app.get("/api/pc/<name>/sends/<int:sid>/file/<int:index>")
+def api_pc_send_file(name, sid, index):
+    """One file of an open request. Supports Range, so a PC can resume."""
+    bad = _helper_auth()
+    if bad:
+        return bad
+    name = _pc_or_404(name)
+    if not storage.ok():        # the helper keeps its partial file and carries on after the pause
+        r = jsonify(error=storage.reason(), paused=storage.is_paused())
+        r.status_code, r.headers["Retry-After"] = 503, "300"
+        return r
+    fp = sends.source_path(name, sid, index)
+    if not fp:
+        abort(404)
+    size = os.path.getsize(fp)
+    start, status = 0, 200
+    rng = request.range
+    if rng and rng.units == "bytes" and len(rng.ranges) == 1:
+        a, b = rng.ranges[0]
+        if a is not None and a >= 0 and b is None:
+            if a >= size:
+                return Response(status=416, headers={"Content-Range": f"bytes */{size}"})
+            start, status = a, 206
+
+    def stream():
+        # read in chunks, so Pause everything (or an unplugged drive) stops a transfer of many GB part-way;
+        # the PC keeps what it has and resumes with Range after the pause
+        with open(fp, "rb") as f:
+            f.seek(start)
+            while not storage.is_paused():
+                chunk = f.read(SEND_CHUNK)
+                if not chunk:
+                    return
+                yield chunk
+    headers = {"Content-Length": str(size - start), "Accept-Ranges": "bytes", "Cache-Control": "no-store"}
+    if status == 206:
+        headers["Content-Range"] = f"bytes {start}-{size - 1}/{size}"
+    return Response(stream(), status=status, headers=headers, mimetype="application/octet-stream",
+                    direct_passthrough=True)
+
+
+@app.post("/api/pc/<name>/sends/<int:sid>")
+def api_pc_send_report(name, sid):
+    bad = _helper_auth()
+    if bad:
+        return bad
+    name = _pc_or_404(name)
+    d = request.get_json(silent=True) or {}
+    ok = sends.report(name, sid, status=d.get("status"), done=d.get("done"), message=d.get("message"))
+    return jsonify(ok=ok, cancelled=(sends.get(name, sid) or {}).get("status") == "cancelled")
+
+
+# ---------- installers of the AI apps, every version kept (or the newest N, per installer) ----------
+@app.get("/installers")
+@login_required
+def installers_page():
+    try:
+        installers.settings(strict=True)
+    except ValueError:
+        flash("The installer settings file couldn't be read, so the boxes show the defaults. Press Save to fix it.")
+    items = installers.listing()
+    return render_template("installers.html", items=items, tabs=installers.tabs(items), st=installers.status(),
+                           cfg=installers.settings(), where=installers.root(), total=installers.totals(items),
+                           choices=installers.LIMIT_CHOICES)
+
+
+def _limit_arg(v):
+    """"all" or empty = every version; else a whole number (bad input raises LimitError)."""
+    v = (v or "").strip().lower()
+    if v in ("", "all"):
+        return None
+    if not v.isdigit():
+        raise installers.LimitError("Keep must be a number from 1 to 999, or every version.")
+    return int(v)
+
+
+@app.get("/installers/limit")
+@login_required
+def installers_limit_preview():
+    try:
+        sid, n = request.args.get("id") or "", _limit_arg(request.args.get("keep"))
+        p = installers.limit_preview(sid, n)
+    except installers.LimitError as e:
+        return jsonify(ok=False, message=str(e)), 400
+    src = installers._source(sid)
+    name = f"{src['app']} {src['os']}"
+    if p["files"]:
+        vs = ", ".join(p["versions"][:6]) + (f" and {len(p['versions']) - 6} more" if len(p["versions"]) > 6 else "")
+        msg = (f"Keep only the newest {n} version(s) of {name}? This deletes {len(p['versions'])} older version(s) "
+               f"({vs}), {p['files']} file(s), {fmt_size(p['bytes'])}, from the NAS now, and from now on the oldest "
+               "goes each time a new version is kept. This can't be undone.")
+    else:
+        msg = ""
+    return jsonify(dict(p, ok=True, message=msg))
+
+
+@app.post("/installers/limit")
+@login_required
+def installers_limit():
+    fetch = request.headers.get("X-Requested-With") == "fetch"
+    try:
+        sid, n = request.form.get("id") or "", _limit_arg(request.form.get("keep"))
+        gone = installers.set_limit(sid, n, request.form.get("plan") or None)
+        if gone["files"]:
+            stuck = len(installers.index().get(sid, [])) > n
+            msg = (f"Saved. Deleted {gone['versions']} older version(s), {fmt_size(gone['bytes'])}."
+                   + (" Some files couldn't be deleted; the next check tries again." if stuck else ""))
+        else:
+            msg = f"Saved: keeps the newest {n}." if n else "Saved: keeps every version."
+        ok = True
+    except installers.LimitError as e:
+        msg, ok = str(e), False
+    except ValueError:
+        msg, ok = "The installer settings file couldn't be read. Press Save above to fix it, then try again.", False
+    if fetch:
+        items = installers.listing()
+        it = next((x for x in items if x["id"] == request.form.get("id")), None)
+        return jsonify(ok=ok, message=msg, size=fmt_size(it["size"]) if it else "",
+                       versions=len(it["versions"]) if it else 0, total=fmt_size(installers.totals(items)["size"]))
+    flash(msg)
+    return redirect(url_for("installers_page"))
+
+
+@app.post("/installers/check")
+@login_required
+def installers_check():
+    sid = request.form.get("id") or None
+    try:
+        started = installers.start([sid] if sid else None)
+    except ValueError:
+        flash("The installer settings file couldn't be read. Press Save above to fix it, then check again.")
+        return redirect(url_for("installers_page"))
+    if started:
+        flash("Checking for new installers. New versions are downloaded and kept next to the old ones.")
+    else:
+        flash("A check is already running.")
+    return redirect(url_for("installers_page"))
+
+
+@app.post("/installers/settings")
+@login_required
+def installers_settings():
+    auto = request.form.get("auto") == "on"
+    off = [x["id"] for x in installers.SOURCES if request.form.get("on_" + x["id"]) != "on"]
+    try:
+        installers.update_settings(lambda s: s.update(auto=auto, off=off))
+        flash("Saved.")
+    except ValueError:      # the file was unreadable: what you just saved replaces it
+        with installers._settings_lock:
+            installers.save_settings({"auto": auto, "last_auto": 0, "off": off})
+        flash("The settings file couldn't be read, so it was replaced with what you just saved.")
+    return redirect(url_for("installers_page"))
+
+
+@app.get("/api/installers")
+@login_required
+def api_installers():
+    st = installers.status()
+    return jsonify(running=st["running"], log=st["log"][-30:])
+
+
+@app.get("/installers/file/<path:rel>")
+@login_required
+def installers_file(rel):
+    fp = installers.safe_file(rel)
+    if not fp:
+        abort(404)
+    return send_file(fp, as_attachment=True, download_name=os.path.basename(fp), conditional=True)
+
+
+# ---------- GitHub repositories kept on the NAS, with their history ----------
+def _repo_or_404(slug):
+    r = repos.find(slug)
+    if not r:
+        abort(404)
+    return r
+
+
+@app.get("/repos")
+@login_required
+def repos_page():
+    try:
+        repos.load(strict=True)
+    except ValueError:
+        flash("The repository list (data/repos.json) couldn't be read. Nothing was changed; fix or remove the file.")
+    c = repos.listing()
+    repos.learn_token_expiry()
+    return render_template("repos.html", cfg=c, items=c["repos"], st=repos.status(), next_auto=repos.next_auto(c),
+                           hours=repos.HOURS, rel_files=repos.RELEASE_FILES, lfs_ok=repos.has_lfs(), token=bool(repos.token()), tok=repos.token_info(),
+                           tok_exp=repos.token_expiry(), tok_warn=repos.token_warning(),
+                           open_token=request.args.get("token") == "1",
+                           min_free=repos.MIN_FREE, disk=disk())
+
+
+@app.post("/repos/add")
+@login_required
+def repos_add():
+    try:
+        slug = repos.add(request.form.get("repo"), lfs=request.form.get("lfs") == "on",
+                         releases=request.form.get("releases") == "on")
+    except ValueError as e:      # RepoError, or an unreadable list
+        flash(f"Not added: {e}")
+        return redirect(url_for("repos_page"))
+    if repos.start([slug]):
+        flash(f"Added {slug}. Copying it now, with its whole history; big repos can take a while.")
+    else:
+        flash(f"Added {slug}. Another check is running, so it is copied at the next check (or press Check now later).")
+    return redirect(url_for("repos_page"))
+
+
+@app.post("/repos/check")
+@login_required
+def repos_check():
+    slug = request.form.get("slug") or None
+    if slug:
+        _repo_or_404(slug)
+    try:
+        started = repos.start([slug] if slug else None)
+    except ValueError:
+        flash("The repository list couldn't be read, so nothing was checked.")
+        return redirect(url_for("repos_page"))
+    flash("Checking for new commits..." if started else
+          "A check is already running." if repos.status()["running"] else "Nothing to check.")
+    return redirect(url_for("repos_page"))
+
+
+@app.post("/repos/stop")
+@login_required
+def repos_stop():
+    repos.stop()
+    flash("Stopping. A repo that was being copied for the first time is left out; updates carry on next time.")
+    return redirect(url_for("repos_page"))
+
+
+@app.post("/repos/options")
+@login_required
+def repos_options():
+    r = _repo_or_404(request.form.get("slug"))
+    lfs, rel = request.form.get("lfs") == "on", request.form.get("releases") == "on"
+    fetch = request.headers.get("X-Requested-With") == "fetch"
+    old_keep = repos.files_kept(r)
+    try:
+        if "release_files" in request.form:
+            repos.set_options(r["slug"], request.form.get("enabled") == "on", lfs, rel, request.form.get("release_files"),
+                              request.form.get("release_filter", r.get("release_filter") or ""))
+        else:
+            repos.set_options(r["slug"], request.form.get("enabled") == "on", lfs, rel)
+    except repos.RepoError as e:
+        if fetch:
+            return jsonify(ok=False, error=str(e)), 400
+        flash(f"{r['slug']}: not saved: {e}")
+        return redirect(url_for("repos_page"))
+    new_keep = repos.files_kept(repos.find(r["slug"]))
+    added = [n for n, now, was in (("LFS files", lfs, r.get("lfs")), ("releases", rel, r.get("releases"))) if now and not was]
+    if rel and r.get("releases") and (new_keep == 0 < old_keep or 0 < old_keep < new_keep):
+        added.append("release files for the newer releases")
+    new_flt = repos.find(r["slug"]).get("release_filter") or ""
+    flt_changed = new_flt != (r.get("release_filter") or "")
+    if rel and r.get("releases") and flt_changed:
+        added.append("release files the new filter lets in")
+    started = False
+    if added and r.get("ok") is not None:
+        # ticked on a repo that is already copied: fetch what is missing now, on top of the copy (no new clone)
+        started = repos.start([r["slug"]])
+        if started:
+            msg = f"Saved. Fetching its {' and '.join(added)} now, on top of the copy already on the NAS."
+        else:
+            msg = (f"Saved. Another check is running, so its {' and '.join(added)} come with the next check "
+                   "(or press Check now when it has finished).")
+    else:
+        msg = "Saved."
+    if rel and ((new_keep and (old_keep == 0 or new_keep < old_keep)) or (flt_changed and new_flt)):
+        msg += " Files already kept that this leaves out stay until you press Trim."
+    if fetch:
+        # the Repos page saves the boxes in place, so the page doesn't reload and jump to the top
+        return jsonify(ok=True, message=msg, started=started)
+    flash(f"{r['slug']}: {msg}")
+    return redirect(url_for("repos_page"))
+
+
+@app.get("/repos/trim")
+@login_required
+def repos_trim_preview():
+    r = _repo_or_404(request.args.get("slug"))
+    p = repos.trim_preview(r["slug"])
+    if not p["files"]:
+        msg = "Nothing to trim: every file kept is in the newest releases and passes the file filter."
+    else:
+        why = (f"older than the newest {p['keep']}" if p["keep"] else "") + (
+            (" or " if p["keep"] else "") + "left out by the file filter" if r.get("release_filter") else "")
+        msg = (f"Delete {p['files']} file(s), {fmt_size(p['bytes'])}, from {p['releases']} release(s) of {r['slug']} "
+               f"({why})? Release notes stay. This can't be undone.")
+    return jsonify(dict(p, message=msg))
+
+
+@app.post("/repos/trim")
+@login_required
+def repos_trim():
+    r = _repo_or_404(request.form.get("slug"))
+    try:
+        def num(k):
+            v = request.form.get(k)
+            return int(v) if v not in (None, "") and v.isdigit() else None
+        d = repos.trim_releases(r["slug"], num("keep"), num("files"))
+        msg = (f"Deleted {d['files']} file(s), {fmt_size(d['bytes'])}, from {d['releases']} older release(s). "
+               "Notes kept." if d["files"] else "Nothing to trim.")
+        ok = True
+    except repos.RepoError as e:
+        msg, ok = str(e), False
+    if request.headers.get("X-Requested-With") == "fetch":
+        return jsonify(ok=ok, message=msg, size=fmt_size(repos.find(r["slug"]).get("release_size") or 0))
+    flash(f"{r['slug']}: {msg}")
+    return redirect(url_for("repos_page"))
+
+
+@app.get("/repos/trim-all")
+@login_required
+def repos_trim_all_preview():
+    p = repos.trim_all_preview()
+    if not p["files"]:
+        msg = "Nothing to trim: every repo's files are in its newest releases and pass its file filter."
+    else:
+        each = ", ".join(f"{x['slug']} {fmt_size(x['bytes'])}" for x in sorted(p["repos"], key=lambda x: -x["bytes"])[:8])
+        more = f" and {len(p['repos']) - 8} more" if len(p["repos"]) > 8 else ""
+        msg = (f"Delete {p['files']} release file(s), {fmt_size(p['bytes'])}, from {len(p['repos'])} repo(s) "
+               f"({each}{more})? Each repo keeps the files of its newest releases (its own setting) and what its "
+               "file filter lets in. Release notes stay. This can't be undone.")
+    return jsonify(files=p["files"], bytes=p["bytes"], repos=len(p["repos"]), plan=p["plan"], message=msg)
+
+
+@app.post("/repos/trim-all")
+@login_required
+def repos_trim_all():
+    try:
+        d = repos.trim_all(request.form.get("plan") or "")
+        msg, ok = (f"Deleted {d['files']} file(s), {fmt_size(d['bytes'])}, from {d['repos']} repo(s). Notes kept."
+                   if d["files"] else "Nothing to trim."), True
+    except repos.RepoError as e:
+        msg, ok = str(e), False
+    if request.headers.get("X-Requested-With") == "fetch":
+        return jsonify(ok=ok, message=msg)
+    flash(msg)
+    return redirect(url_for("repos_page"))
+
+
+@app.post("/repos/token")
+@login_required
+def repos_token():
+    if STANDALONE:
+        abort(404)
+    if request.form.get("action") == "clear":
+        repos.clear_token()
+        flash("Removed the saved GitHub token." + (" The one in .env is used again." if repos.token() else ""))
+        return redirect(url_for("repos_page", token=1))
+    t = (request.form.get("token") or "").strip()
+    try:
+        if not repos.TOKEN_RE.match(t):
+            raise repos.RepoError("That doesn't look like a GitHub token (they start with github_pat_ or ghp_).")
+        ok = repos.check_token(t)
+        if ok is False:
+            raise repos.RepoError("GitHub didn't accept this token (wrong, expired or revoked). Nothing was saved.")
+        repos.save_token(t)
+        flash("Saved the GitHub token." + (" GitHub couldn't be reached to test it; it's used from the next check."
+                                            if ok is None else " GitHub accepted it; it's used from the next check."))
+    except repos.RepoError as e:
+        flash(str(e))
+    return redirect(url_for("repos_page", token=1))
+
+
+LOGS = {"repos": lambda: repos.LOG, "installers": lambda: installers.LOG, "checksums": lambda: integrity.LOG,
+        "downloads": lambda: jobs.LOG}
+
+
+@app.get("/logs/<name>.txt")
+@login_required
+def log_file(name):
+    """One activity log as plain text, for the Copy log buttons (no tokens are ever logged)."""
+    if name not in LOGS:
+        abort(404)
+    return Response(LOGS[name]().text(), mimetype="text/plain; charset=utf-8")
+
+
+@app.get("/repos/delete")
+@login_required
+def repos_delete_preview():
+    r = _repo_or_404(request.args.get("slug"))
+    p = repos.delete_preview(r["slug"])
+    code = delcode.issue(("repo", r["slug"]))
+    parts = ", ".join(f"{x['what']} {fmt_size(x['bytes'])}" for x in p["parts"]) or "nothing copied yet"
+    msg = (f"Delete {r['slug']} from the NAS for good?\n\nThis deletes its copy ({parts}; {fmt_size(p['bytes'])} in "
+           "all) and takes it off the list. Use Download .zip first if you want to keep the files somewhere else."
+           f"\n\nThis can't be undone. To delete it, type this code: {code}")
+    return jsonify(ok=True, message=msg, code_len=len(code))
+
+
+@app.post("/repos/delete")
+@login_required
+def repos_delete():
+    r = _repo_or_404(request.form.get("slug"))
+    if not delcode.take(("repo", r["slug"]), request.form.get("code")):
+        flash(f"Not deleted: the code didn't match (or it was more than 5 minutes old). {r['slug']} is still on "
+              "the NAS; press Delete again for a new code.")
+        return redirect(url_for("repos_page"))
+    try:
+        d = repos.delete(r["slug"])
+        flash(f"Deleted {r['slug']} from the NAS ({fmt_size(d['bytes'])} freed) and took it off the list.")
+    except (repos.RepoError, OSError) as e:
+        flash(f"{r['slug']}: not deleted: {e}")
+    return redirect(url_for("repos_page"))
+
+
+@app.post("/repos/remove")
+@login_required
+def repos_remove():
+    r = _repo_or_404(request.form.get("slug"))
+    repos.remove(r["slug"])
+    flash(f"Took {r['slug']} off the list. Its copy stays on the NAS in {repos.FOLDER}/{r['slug']}.git; "
+          "delete that folder by hand if you don't want it.")
+    return redirect(url_for("repos_page"))
+
+
+@app.post("/repos/settings")
+@login_required
+def repos_settings():
+    try:
+        repos.save_schedule(request.form.get("auto") == "on", request.form.get("every_hours", "24"),
+                            request.form.get("release_files"))
+        flash("Saved the schedule.")
+    except ValueError as e:
+        flash(f"Not saved: {e}")
+    return redirect(url_for("repos_page"))
+
+
+@app.get("/api/repos")
+@login_required
+def api_repos():
+    st = repos.status()
+    return jsonify(running=st["running"], current=st["current"], log=st["log"][-40:])
+
+
+@app.get("/repos/zip/<owner>/<name>")
+@login_required
+def repos_zip(owner, name):
+    r = _repo_or_404(f"{owner}/{name}")
+    if not r.get("head"):
+        abort(404)
+    try:
+        body = repos.archive_stream(r["slug"])
+    except ValueError:
+        abort(404)
+    fname = f"{name}-{r['head'][:7]}.zip"
+    return Response(body, mimetype="application/zip", headers={"Content-Disposition": f"attachment; filename={fname}"})
+
+
+# ---------- Settings: running on a PC or laptop (no NAS) ----------
+def _restart_soon():
+    """Exit with RESTART_CODE once this response is out; desktop/launcher.py starts the app again."""
+    if os.environ.get("APP_NO_RESTART") == "1":     # tests
+        return
+    threading.Timer(1.0, lambda: os._exit(RESTART_CODE)).start()
+
+
+@app.route("/setup", methods=["GET", "POST"])
+@login_required
+def setup_page():
+    if not STANDALONE:
+        abort(404)
+    cfg = standalone.load()
+    found = standalone.detect_model_folders()
+    if request.method == "POST":
+        f = request.form
+        try:
+            raw = os.path.expanduser((f.get("archive") or "").strip().strip('"'))
+            sources = {k: found[k] for k in puller.STORES if found.get(k) and f.get(f"local_{k}")}
+            for k, v in sources.items():    # checked before check_archive creates the folder
+                if raw and os.path.isabs(raw) and (standalone._inside(v, raw) or standalone._inside(raw, v)):
+                    raise ValueError(f"The archive can't be inside the {puller.STORES[k][0]} folder or hold it.")
+            if cfg.get("archive") and raw and os.path.normcase(os.path.normpath(raw)) == os.path.normcase(cfg["archive"]):
+                archive, warnings = cfg["archive"], []      # unchanged: save the rest even while the drive is unplugged
+            else:
+                archive, warnings = standalone.check_archive(raw)
+            reserve = (f.get("reserve_gb") or "").strip()
+            if reserve:
+                try:
+                    reserve = int(reserve)
+                except ValueError:
+                    raise ValueError("Free space to keep: a whole number of GB.")
+                if not 0 <= reserve <= 100000:
+                    raise ValueError("Free space to keep: 0 to 100000 GB.")
+            listen = "network" if f.get("listen") == "network" else "local"
+            password = f.get("password") or cfg.get("password") or ""
+            if listen == "network" and len(password) < 8:
+                raise ValueError("To open the app to other computers, set a password of at least 8 characters.")
+            try:
+                port = int(f.get("port") or standalone.DEFAULT_PORT)
+            except ValueError:
+                port = 0
+            if not 1024 <= port <= 65535:
+                raise ValueError("Port: a number from 1024 to 65535.")
+            changed = os.path.normcase(archive) != os.path.normcase(cfg.get("archive") or "")
+            cfg.update(archive=archive, reserve_gb=None if reserve == "" else reserve, listen=listen, password=password, port=port)
+            for k in ("hf_token", "github_token", "smb_password", "pull_token"):
+                if f.get(f"clear_{k}"):
+                    cfg[k] = ""
+                elif (f.get(k) or "").strip():
+                    cfg[k] = f.get(k).strip()
+            if f.get("new_pull_token"):
+                cfg["pull_token"] = secrets.token_hex(32)
+            cfg["smb_username"] = (f.get("smb_username") or "").strip()
+            want_auto = bool(f.get("autostart"))
+            if want_auto != standalone.autostart_on():
+                standalone.set_autostart(want_auto, os.environ.get("START_FILE", ""))
+            if sources:
+                _save_this_pc(sources)
+            standalone.save(cfg)
+            if changed:
+                try:        # the new folder is marked (or its marker adopted) when the app starts again
+                    os.remove(storage.RECORD)
+                except OSError:
+                    pass
+            _restart_soon()
+            if listen == "local" and cfg.get("pull_token"):
+                warnings.append("The helper token is set, but only this computer can open the app, so other PCs' "
+                                "helpers can't reach it. Choose 'Other computers on my network too' for Send to PC.")
+            return render_template("restarting.html", warnings=warnings, archive=archive,
+                                   port=port, listen=listen, then=url_for("pcs") if sources else url_for("downloads"))
+        except ValueError as e:
+            flash(str(e))
+    this_pc = next((p for p in puller.load_cfg()["pcs"] if p["name"] == standalone.pc_name()), None)
+    return render_template("setup.html", cfg=cfg, drives=standalone.drives(), found=found, stores=puller.STORES,
+                           this_pc=this_pc, pc_name=standalone.pc_name(), system=standalone.system_label(),
+                           autostart=standalone.autostart_on(), pull_token=cfg.get("pull_token") or "",
+                           reserve_auto=standalone.default_reserve_gb(cfg["archive"]) if cfg.get("archive") else None)
+
+
+@app.post("/setup/stop")
+@login_required
+def setup_stop():
+    """Stop the app (for when it runs in the background after sign-in, with no window to close)."""
+    if not STANDALONE:
+        abort(404)
+    if os.environ.get("APP_NO_RESTART") != "1":
+        threading.Timer(1.0, lambda: os._exit(0)).start()
+    return render_template("stopped.html")
+
+
+def _save_this_pc(sources):
+    """Add (or update) this computer on the PCs page with its own model folders as sources."""
+    name = standalone.pc_name()
+    with puller.edit_cfg() as c:
+        pc = next((p for p in c["pcs"] if p["name"] == name), None)
+        if pc:
+            pc.setdefault("sources", {}).update(sources)
+        else:
+            c["pcs"] = sorted(c["pcs"] + [{"name": name, "enabled": True, "sources": sources}], key=lambda p: p["name"])
+
+
+@app.post("/pcs/add-this-pc")
+@login_required
+def pcs_add_this_pc():
+    if not STANDALONE:
+        abort(404)
+    found = {k: v for k, v in standalone.detect_model_folders().items() if v}
+    if not found:
+        flash("No LM Studio, Ollama or ComfyUI model folders found on this computer. Add them by hand below.")
+    else:
+        try:
+            for v in found.values():
+                puller.check_local_source(v)
+        except PermissionError as e:
+            flash(str(e))
+            return redirect(url_for("pcs"))
+        _save_this_pc(found)
+        flash(f"Added {standalone.pc_name()} with " + ", ".join(puller.STORES[k][0] for k in found) +
+              ". Press Pull now to back it up.")
+    return redirect(url_for("pcs"))
+
+
+if not SETUP_NEEDED:
+    # in-memory "is anything running?" for the heartbeat; never touches the disks
+    storage.set_busy(lambda: jobs.downloading() or bool(puller._state["running"]) or integrity._state["running"]
+                     or dedup._state["running"] or repos._state["running"] or installers._state["running"])
+    # PC: watch for an unplugged USB drive. NAS: nothing in the background, so idle disks can spin down
+    storage.start(watch=STANDALONE)
+
+    def _hold_everything():         # Pause everything: running work stops at its next safe point
+        jobs.hold()
+        puller.stop()
+        integrity.stop()
+        repos.stop()
+    storage.on_pause(_hold_everything)
+    puller.start()
+    if os.environ.get("INTEGRITY_AUTO", "1") != "0":
+        integrity.start_scheduler()   # re-checks files that are due, once a day at the set time
+    installers.start_auto()
+    repos.start_auto()          # brings the GitHub copies up to date at the set interval
+    if os.environ.get("INSTALLERS_AUTO", "1") != "0":
+        installers.start([])     # at start: move v5.5's Installers folder into installers, list what is already there
+
+if __name__ == "__main__":
+    from waitress import serve
+    serve(app, host=os.environ.get("BIND_HOST", "0.0.0.0"), port=int(os.environ.get("PORT", "8080")), threads=8)
+

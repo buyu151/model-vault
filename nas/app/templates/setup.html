@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+{% block title %}Settings · AI Models NAS Sync{% endblock %}
+{% block body %}
+<form method="post">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+
+<div class="card">
+  <h2>{% if setup_needed %}Welcome: where should the archive go?{% else %}Archive folder{% endif %}</h2>
+  <p class="muted">The app is running on this computer ({{ system }}). Models, installers and repos are kept in one folder,
+  on this computer's own disk or on a USB / external drive. The app's settings and queue stay on this computer, so it
+  still opens while the drive is unplugged; everything just waits until the drive is back.</p>
+  <div class="row"><input type="text" name="archive" id="archive" value="{{ cfg.archive }}" style="flex:1;min-width:320px"
+       placeholder="e.g. E:\AI Models Archive  or  /Volumes/MyDrive/AI Models Archive" required></div>
+  <table style="margin-top:10px">
+    <tr><th>Drive</th><th>Type</th><th class="num">Free</th><th class="num">Size</th><th>Format</th><th></th></tr>
+    {% for d in drives %}
+    <tr><td class="mono">{{ d.path }}</td>
+        <td class="muted">{{ {'removable': 'USB / removable', 'fixed': 'internal or external disk', 'network': 'network drive', 'drive': 'drive', 'home': 'your home folder', 'ram': 'RAM disk'}[d.kind] }}</td>
+        <td class="num">{{ d.free|size }}</td><td class="num">{{ d.total|size }}</td>
+        <td>{{ d.fs or '' }}{% if d.fat %} <span class="err">no files over 4 GB</span>{% endif %}</td>
+        <td><button type="button" class="small" onclick="document.getElementById('archive').value={{ d.suggest|tojson|forceescape }}">Use {{ d.suggest }}</button></td></tr>
+    {% endfor %}
+  </table>
+  <p class="muted">A USB drive should be formatted <b>exFAT</b> (Windows and Mac) or <b>NTFS</b> (Windows); FAT32 can't hold
+  files over 4 GB. On Windows, give the drive a fixed letter in Disk Management so it comes back as the same letter.
+  The app puts a small hidden file, <span class="mono">{{ archive.marker }}</span>, in the archive folder to recognise it:
+  leave it there. Changing the folder later doesn't move anything: copy the old folder to the new place first.</p>
+</div>
+
+<div class="card">
+  <h2>Back up this computer ({{ pc_name }})</h2>
+  <p class="muted">Model folders found on this computer. Ticked ones are copied into the archive (new and changed files
+  only, nothing is ever deleted) every day and whenever you press <b>Pull now</b> on the PCs page. Other PCs on your
+  network can be added there too.</p>
+  <table>
+  {% for k, s in stores.items() %}
+    <tr><td style="width:190px">{% if found[k] %}<label><input type="checkbox" name="local_{{ k }}" {{ 'checked' if not this_pc or this_pc.sources.get(k) }}> {{ s[0] }}</label>{% else %}<span class="muted">{{ s[0] }}</span>{% endif %}</td>
+        <td class="mono">{{ found[k] or 'not found on this computer' }}</td>
+        <td class="muted" style="width:220px">→ {{ s[1]|join('/') }}</td></tr>
+  {% endfor %}
+  </table>
+</div>
+
+<div class="card">
+  <h2>Space, tokens and access</h2>
+  <table>
+    <tr><td style="width:230px">Free space to keep on the drive</td>
+        <td><input type="number" name="reserve_gb" min="0" value="{{ cfg.reserve_gb if cfg.reserve_gb is not none else '' }}" style="width:100px"> GB
+        <span class="muted">Empty = automatic{% if reserve_auto is not none %} ({{ reserve_auto }} GB here){% endif %}: 5% of the drive, 5 to 50 GB. Downloads, installers and repos stop short of it.</span></td></tr>
+    <tr><td>Hugging Face token</td>
+        <td><input type="password" name="hf_token" autocomplete="off" placeholder="{{ 'set (leave empty to keep)' if cfg.hf_token else 'only for gated or private models' }}" style="width:320px">
+        {% if cfg.hf_token %}<label class="muted"><input type="checkbox" name="clear_hf_token"> remove</label>{% endif %}</td></tr>
+    <tr><td>GitHub token</td>
+        <td><input type="password" name="github_token" autocomplete="off" placeholder="{{ 'set (leave empty to keep)' if cfg.github_token else 'only for private repos on the Repos page' }}" style="width:320px">
+        {% if cfg.github_token %}<label class="muted"><input type="checkbox" name="clear_github_token"> remove</label>{% endif %}</td></tr>
+    <tr><td>Other PCs' shared folders</td>
+        <td><input type="text" name="smb_username" value="{{ cfg.smb_username }}" autocomplete="off" placeholder="Windows account, e.g. nasbackup" style="width:200px">
+        <input type="password" name="smb_password" autocomplete="new-password" placeholder="{{ 'password set (leave empty to keep)' if cfg.smb_password else 'its password' }}" style="width:220px">
+        {% if cfg.smb_password %}<label class="muted"><input type="checkbox" name="clear_smb_password"> remove</label>{% endif %}
+        <div class="muted">Only to back up other PCs over the network: the account that <span class="mono">Share-Models-For-NAS.ps1</span> creates on them (read-only shares).</div></td></tr>
+    <tr><td>Helper token</td>
+        <td>{% if pull_token %}<input type="text" readonly value="{{ pull_token }}" class="mono" style="width:330px" onclick="this.select()" title="Click to select, then copy">
+        <label class="muted"><input type="checkbox" name="clear_pull_token"> remove</label>{% else %}<span class="muted">not set</span>{% endif %}
+        <label><input type="checkbox" name="new_pull_token"> make a new one</label>
+        <div class="muted">For other PCs' helpers: <b>Send models to this PC</b> and "back up now" scripts sign in with it: give it to the helper when you install it on that PC. They reach this computer only with "Other computers on my network too" below.</div></td></tr>
+    <tr><td>Who can open the app</td>
+        <td><label><input type="radio" name="listen" value="local" {{ 'checked' if cfg.listen != 'network' }}> Only this computer</label>
+            &nbsp; <label><input type="radio" name="listen" value="network" {{ 'checked' if cfg.listen == 'network' }}> Other computers on my network too (needs a password)</label></td></tr>
+    <tr><td>Password</td>
+        <td><input type="password" name="password" autocomplete="new-password" placeholder="{{ 'set (leave empty to keep)' if cfg.password else 'at least 8 characters' }}" style="width:320px"></td></tr>
+    <tr><td>Start with the computer</td>
+        <td><label><input type="checkbox" name="autostart" {{ 'checked' if autostart }}> Start the app in the background when I sign in</label>
+        <span class="muted">so the daily backup and downloads run without opening anything. Its output goes to app.log in the settings folder.</span></td></tr>
+    <tr><td>Port</td><td><input type="number" name="port" min="1024" max="65535" value="{{ cfg.port }}" style="width:100px">
+        <span class="muted">The app is at http://localhost:{{ cfg.port }}</span></td></tr>
+  </table>
+</div>
+
+<div class="row"><button class="primary">{% if setup_needed %}Save and start{% else %}Save and restart the app{% endif %}</button>
+<span class="muted">The app restarts to use the new settings (a few seconds). A running download carries on from where it was.</span></div>
+</form>
+{% if not setup_needed %}
+<form method="post" action="{{ url_for('setup_stop') }}" class="row" style="margin-top:18px">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button onclick="return confirm('Stop the app? Downloads and backups stop until you start it again with its start file.')">Stop the app</button>
+  <span class="muted">Stops it on this computer (also when it runs in the background). A running download resumes next time.</span>
+</form>
+{% endif %}
+{% endblock %}

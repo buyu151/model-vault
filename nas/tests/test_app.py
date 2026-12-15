@@ -1,0 +1,3716 @@
+"""Run from nas/:  python -m pytest -q tests
+Uses a fake Hugging Face server and temporary folders; no network or SMB needed."""
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import threading
+import time
+from datetime import datetime
+
+import pytest
+from werkzeug.serving import make_server
+from flask import Flask, Response, request, abort
+
+TMP = tempfile.mkdtemp()
+os.environ.update(APP_NO_RESTART="1", MODELS_ROOT=os.path.join(TMP, "models"), DATA_DIR=os.path.join(TMP, "data"),
+                  HF_ENDPOINT="http://127.0.0.1:18765", APP_PASSWORD="pw",
+                  IMPORT_ROOT=os.path.join(TMP, "import"), DEDUP_MIN_MB="0",
+                  REPOS_GIT_BASE="file://" + os.path.join(TMP, "gh"), REPOS_AUTO="0", REPOS_MIN_FREE_GB="0")
+os.makedirs(os.environ["MODELS_ROOT"])
+os.makedirs(os.environ["IMPORT_ROOT"])
+IMP = os.environ["IMPORT_ROOT"]
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
+
+BIG = os.urandom(3 * 1024 * 1024 + 123)
+FILES = {
+    "model-Q4_K_M.gguf": BIG,
+    "sub/model-Q8_0.gguf": b"q8" * 1000,
+    "README.md": b"# Test model\n",
+    "config.json": b"{}",
+}
+BAD_SHA = {"broken.gguf": b"abc"}
+def lfs_entry(p, b):
+    return {"type": "file", "path": p, "size": len(b), "lfs": {"oid": hashlib.sha256(b).hexdigest(), "size": len(b)}}
+
+
+EXTRA = {   # repos for the completeness check
+    "acme/split": {"x-00001-of-00002.gguf": b"p1" * 40, "x-00002-of-00002.gguf": b"p2" * 40,
+                   "mmproj-F32.gguf": b"m32" * 20, "mmproj-F16.gguf": b"m16" * 20,
+                   "Q8/split-Q8_0-00001-of-00002.gguf": b"q1" * 40, "Q8/split-Q8_0-00002-of-00002.gguf": b"q2" * 40},
+    "acme/shards": {"model.safetensors.index.json": b'{"weight_map": {"a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors"}}',
+                    "model-00001-of-00002.safetensors": b"s1" * 30, "model-00002-of-00002.safetensors": b"s2" * 30,
+                    "config.json": b"{}", "tokenizer.json": b'{"t": 1}'},
+    "Comfy-Org/z_image_turbo": {"split_files/text_encoders/qwen_3_4b.safetensors": b"te4" * 30,
+                                "split_files/vae/ae.safetensors": b"vae" * 30},
+}
+COMFY = {"split_files/diffusion_models/z.safetensors": b"dm" * 50, "split_files/text_encoders/q.safetensors": b"te" * 50,
+         "split_files/vae/ae.safetensors": b"va" * 50, "README.md": b"# comfy\n"}
+SLOW = os.urandom(4 * 1024 * 1024)   # served in small pieces with pauses, so a test can cancel it mid-way
+fake = Flask("fakehf")
+served_ranges = []
+
+
+@fake.get("/api/models/<org>/<name>/tree/<rev>")
+def tree(org, name, rev):
+    if name == "gated":
+        abort(401)
+    if name == "gone":
+        abort(404)
+    if f"{org}/{name}" in EXTRA:
+        out = []
+        for p, b in EXTRA[f"{org}/{name}"].items():
+            if p.endswith((".gguf", ".safetensors")):
+                out.append(lfs_entry(p, b))
+            else:
+                out.append({"type": "file", "path": p, "size": len(b), "oid": hashlib.sha1(b"blob %d\0" % len(b) + b).hexdigest()})
+        return out
+    if name == "comfy":     # Comfy-Org layout: split_files/<ComfyUI folder>/...
+        return [{"type": "file", "path": p, "size": len(b), "oid": hashlib.sha1(b"blob %d\0" % len(b) + b).hexdigest()}
+                for p, b in COMFY.items()]
+    if name == "slow":
+        return [{"type": "file", "path": n, "size": len(SLOW),
+                 "lfs": {"oid": hashlib.sha256(SLOW).hexdigest(), "size": len(SLOW)}} for n in ("slow.gguf", "slow2.gguf")]
+    if name == "evil":
+        return [{"type": "file", "path": "../../etc/x.gguf", "size": 1, "lfs": {"oid": "0" * 64, "size": 1}}]
+    out = [{"type": "directory", "path": "sub"}]
+    for p, b in {**FILES, **BAD_SHA}.items():
+        e = {"type": "file", "path": p, "size": len(b),
+             "oid": hashlib.sha1(b"blob %d\0" % len(b) + b).hexdigest()}
+        if p.endswith(".gguf"):
+            sha = "0" * 64 if p in BAD_SHA else hashlib.sha256(b).hexdigest()
+            e["lfs"] = {"oid": sha, "size": len(b), "pointerSize": 130}
+        out.append(e)
+    return out
+
+
+SEARCH_SEEN = []
+
+
+@fake.get("/api/models")
+def models_search():
+    SEARCH_SEEN.append(request.query_string.decode())
+    q = request.args.get("search", "").lower()
+    allm = [
+        {"id": "moonshotai/Kimi-K2-Instruct", "downloads": 120000, "likes": 2100, "lastModified": "2026-11-02T10:00:00.000Z",
+         "tags": ["transformers", "safetensors"], "gated": False, "pipeline_tag": "text-generation"},
+        {"id": "unsloth/Kimi-K2-Instruct-GGUF", "downloads": 45000, "likes": 300, "lastModified": "2026-11-05T10:00:00.000Z",
+         "tags": ["gguf"], "gated": False},
+        {"id": "meta-llama/Llama-4", "downloads": 9, "likes": 1, "tags": [], "gated": "manual"},
+        {"id": "acme/model", "downloads": 1, "likes": 0, "tags": ["gguf"], "gated": False},
+        {"id": "acme/split", "downloads": 1, "likes": 0, "tags": ["gguf"], "gated": False},
+    ]
+    res = [m for m in allm if q in m["id"].lower()]
+    if request.args.get("filter") == "gguf":
+        res = [m for m in res if "gguf" in m["tags"]]
+    return res
+
+
+@fake.get("/<org>/<name>/resolve/<rev>/<path:p>")
+def resolve(org, name, rev, p):
+    if f"{org}/{name}" in EXTRA:
+        return Response(EXTRA[f"{org}/{name}"][p])
+    if name == "comfy":
+        return Response(COMFY[p])
+    if p in ("slow.gguf", "slow2.gguf"):
+        start = int(re.match(r"bytes=(\d+)-", request.headers.get("Range", "bytes=0-")).group(1))
+        def gen():
+            for i in range(start, len(SLOW), 64 * 1024):
+                time.sleep(0.05)
+                yield SLOW[i:i + 64 * 1024]
+        return Response(gen(), status=206 if start else 200)
+    data = {**FILES, **BAD_SHA}[p]
+    rng = request.headers.get("Range")
+    if rng:
+        start = int(re.match(r"bytes=(\d+)-", rng).group(1))
+        served_ranges.append(start)
+        return Response(data[start:], status=206)
+    return Response(data)
+
+
+@fake.get("/<org>/<name>/raw/<rev>/README.md")
+def raw(org, name, rev):
+    return FILES["README.md"]
+
+
+srv = make_server("127.0.0.1", 18765, fake)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+os.environ["PULL_TOKEN"] = "tok123"
+os.environ["INSTALLERS_AUTO"] = "0"
+os.environ["INSTALLERS_MIN_FREE_GB"] = "0"
+os.environ["INTEGRITY_AUTO"] = "0"
+import main  # noqa: E402  (after env is set)
+import hub, jobs, puller, library, dedup, integrity  # noqa: E402
+
+M = os.environ["MODELS_ROOT"]
+
+
+@pytest.fixture
+def c():
+    cl = main.app.test_client()
+    cl.post("/login", data={"password": "pw"})
+    cl.get("/")
+    with cl.session_transaction() as s:
+        token = s["csrf"]
+    cl.token = token
+    return cl
+
+
+def wait_jobs(timeout=20):
+    end = time.time() + timeout
+    while time.time() < end:
+        if not any(j["status"] in ("queued", "running") for j in jobs.listing()):
+            return jobs.listing()
+        time.sleep(0.1)
+    raise AssertionError("jobs did not finish")
+
+
+def wait_for(cond, timeout=10):
+    end = time.time() + timeout
+    while time.time() < end:
+        if cond():
+            return
+        time.sleep(0.05)
+    raise AssertionError("condition not met")
+
+
+def test_login_required():
+    r = main.app.test_client().get("/library")
+    assert r.status_code == 302 and "/login" in r.headers["Location"]
+
+
+def test_csrf_required(c):
+    r = c.post("/browse", data={"repo": "acme/model"})
+    assert r.status_code == 400
+
+
+def test_parse_repo():
+    assert hub.parse_repo("https://huggingface.co/Qwen/Qwen3-8B-GGUF/tree/main") == "Qwen/Qwen3-8B-GGUF"
+    for bad in ("", "noslash", "../etc/passwd", "a/..", "a b/c"):
+        with pytest.raises(hub.HubError):
+            hub.parse_repo(bad)
+
+
+def test_browse_lists_files(c):
+    r = c.post("/browse", data={"csrf": c.token, "repo": "acme/model"})
+    assert r.status_code == 200
+    assert b"model-Q4_K_M.gguf" in r.data and b"sub/model-Q8_0.gguf" in r.data
+    assert b'id="shown"' in r.data and b"function matcher" in r.data   # wildcard filter
+    assert b'class="sortable"' in r.data and b"sorttable.js" in r.data
+    assert b'data-sort="%d"' % len(BIG) in r.data       # sizes sort by bytes, not by "4 KB" text
+
+
+def test_download_to_lmstudio_with_resume(c):
+    dest = os.path.join(M, "LM_Studio", "models", "acme", "model", "model-Q4_K_M.gguf")
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    with open(dest + ".part", "wb") as f:          # half-finished download from before a power-off
+        f.write(BIG[:1000000])
+    served_ranges.clear()
+    r = c.post("/queue", data={"csrf": c.token, "repo": "acme/model", "target": "lms",
+                               "file": ["model-Q4_K_M.gguf", "sub/model-Q8_0.gguf"]})
+    assert r.status_code == 302
+    js = wait_jobs()
+    assert all(j["status"] == "done" for j in js if j["repo"] == "acme/model"), js
+    assert open(dest, "rb").read() == BIG
+    assert 1000000 in served_ranges
+    assert os.path.exists(os.path.join(M, "LM_Studio", "models", "acme", "model", "sub", "model-Q8_0.gguf"))
+    base = os.path.join(M, "LM_Studio", "models", "acme", "model")
+    wait_for(lambda: os.path.exists(os.path.join(base, "HF_FILES.json")))   # written once the batch is done
+    assert json.load(open(os.path.join(base, "HF_FILES.json")))   # same metadata the PC engine writes
+    assert "Test model" in open(os.path.join(base, "MODEL_CARD.md")).read()
+    # queueing again skips files that are already there
+    c.post("/jobs/clear", data={"csrf": c.token})
+    c.post("/queue", data={"csrf": c.token, "repo": "acme/model", "target": "lms", "file": ["model-Q4_K_M.gguf"]})
+    assert wait_jobs()[0]["status"] == "skipped"
+
+
+def test_comfy_target_and_checksum_failure(c):
+    c.post("/jobs/clear", data={"csrf": c.token})
+    c.post("/queue", data={"csrf": c.token, "repo": "acme/model", "target": "comfy", "comfy_folder": "loras",
+                           "file": ["sub/model-Q8_0.gguf", "broken.gguf"]})
+    js = {j["path"]: j for j in wait_jobs()}
+    assert js["sub/model-Q8_0.gguf"]["status"] == "done"
+    assert os.path.exists(os.path.join(M, "ComfyUI", "models", "loras", "model-Q8_0.gguf"))
+    assert js["broken.gguf"]["status"] == "failed" and "Checksum" in js["broken.gguf"]["error"]
+    assert not os.path.exists(os.path.join(M, "ComfyUI", "models", "loras", "broken.gguf.part"))
+
+
+def test_bad_comfy_folder_and_traversal(c):
+    r = c.post("/queue", data={"csrf": c.token, "repo": "acme/model", "target": "comfy", "comfy_folder": "../x",
+                               "file": ["README.md"]}, follow_redirects=True)
+    assert b"Choose a ComfyUI folder" in r.data
+    r = c.post("/queue", data={"csrf": c.token, "repo": "acme/evil", "target": "hf",
+                               "file": ["../../etc/x.gguf"]}, follow_redirects=True)
+    assert b"Unsafe" in r.data
+    assert not os.path.exists(os.path.join(TMP, "etc"))
+
+
+def test_gated_message(c):
+    r = c.post("/browse", data={"csrf": c.token, "repo": "acme/gated"}, follow_redirects=True)
+    assert b"HF_TOKEN" in r.data
+
+
+def test_pull_from_pc_folder(c):
+    pc = os.path.join(IMP, "pc")
+    lms = os.path.join(pc, "lms", "pub", "m")
+    oll = os.path.join(pc, "ollama")
+    os.makedirs(lms)
+    os.makedirs(os.path.join(oll, "blobs"))
+    os.makedirs(os.path.join(oll, "manifests", "registry.ollama.ai", "library", "llama3"))
+    open(os.path.join(lms, "m.gguf"), "wb").write(b"g" * 5000)
+    open(os.path.join(lms, "m.gguf.part"), "wb").write(b"skip me")
+    open(os.path.join(oll, "blobs", "sha256-" + "a" * 64), "wb").write(b"b" * 300)
+    open(os.path.join(oll, "blobs", "sha256-" + "c" * 64), "wb").write(b"{}")
+    open(os.path.join(oll, "manifests", "registry.ollama.ai", "library", "llama3", "8b"), "w").write(
+        json.dumps({"config": {"digest": "sha256:" + "c" * 64, "size": 2},
+                    "layers": [{"digest": "sha256:" + "a" * 64, "size": 300}]}))
+    # a manifest whose blob is missing on the PC must not be published on the NAS
+    open(os.path.join(oll, "manifests", "registry.ollama.ai", "library", "llama3", "70b"), "w").write(
+        json.dumps({"config": {"digest": "sha256:" + "c" * 64, "size": 2},
+                    "layers": [{"digest": "sha256:" + "d" * 64, "size": 9}]}))
+    r = c.post("/pcs/save", data={"csrf": c.token, "old_name": "", "name": "testpc", "enabled": "on",
+                                  "src_lms": os.path.join(pc, "lms"), "src_ollama": oll, "src_comfy": ""})
+    assert r.status_code == 302
+    cfg = puller.load_cfg()
+    assert cfg["pcs"][0]["name"] == "TESTPC"
+    assert puller.run(["TESTPC"])
+    assert open(os.path.join(M, "LM_Studio", "models", "pub", "m", "m.gguf"), "rb").read() == b"g" * 5000
+    assert not os.path.exists(os.path.join(M, "LM_Studio", "models", "pub", "m", "m.gguf.part"))
+    assert os.path.exists(os.path.join(M, "Ollama", "models", "blobs", "sha256-" + "a" * 64))
+    mdir = os.path.join(M, "Ollama", "models", "manifests", "registry.ollama.ai", "library", "llama3")
+    assert os.path.exists(os.path.join(mdir, "8b")) and not os.path.exists(os.path.join(mdir, "70b"))
+    log = "\n".join(puller.status()["log"])
+    assert log.index("blobs/sha256-") < log.index("copying manifests/")
+    assert "problem" in puller.status()["last"]["TESTPC"]["result"]
+    os.remove(os.path.join(oll, "manifests", "registry.ollama.ai", "library", "llama3", "70b"))
+    # second run copies nothing; a deleted PC file stays on the NAS
+    os.remove(os.path.join(lms, "m.gguf"))
+    puller.run(["TESTPC"])
+    assert "0 copied" in puller.status()["log"][-3] or "0 copied" in "\n".join(puller.status()["log"][-4:])
+    assert os.path.exists(os.path.join(M, "LM_Studio", "models", "pub", "m", "m.gguf"))
+    assert puller.status()["last"]["TESTPC"]["result"] == "ok"
+    # library shows what arrived
+    library.invalidate()
+    r = c.get("/library")
+    assert b"pub/m" in r.data and b"llama3:8b" in r.data
+
+
+def test_offline_pc_is_skipped(c):
+    c.post("/pcs/save", data={"csrf": c.token, "old_name": "", "name": "OFFPC", "enabled": "on",
+                              "src_lms": os.path.join(IMP, "nonexistent"), "src_ollama": "", "src_comfy": ""})
+    puller.run(["OFFPC"])
+    assert "problem" in puller.status()["last"]["OFFPC"]["result"]
+
+
+def test_bad_pc_inputs(c):
+    r = c.post("/pcs/save", data={"csrf": c.token, "old_name": "", "name": "a b", "src_lms": "/x"}, follow_redirects=True)
+    assert b"letters, digits" in r.data
+    r = c.post("/pcs/save", data={"csrf": c.token, "old_name": "", "name": "OK", "src_lms": "C:\\x"}, follow_redirects=True)
+    assert b"share path" in r.data
+    # folder sources must be inside the import folder, never the app's own data
+    r = c.post("/pcs/save", data={"csrf": c.token, "old_name": "", "name": "OK", "src_lms": os.environ["DATA_DIR"]},
+               follow_redirects=True)
+    assert b"is not inside" in r.data
+    r = c.post("/pcs/save", data={"csrf": c.token, "old_name": "", "name": "OK", "src_lms": "\\\\8.8.8.8\\x"},
+               follow_redirects=True)
+    assert b"not a private" in r.data
+
+
+def test_resume_only_from_same_source():
+    src_dir = os.path.join(IMP, "resume")
+    os.makedirs(src_dir)
+    src = os.path.join(src_dir, "f.bin")
+    dest = os.path.join(TMP, "resume-dest", "f.bin")
+    os.makedirs(os.path.dirname(dest))
+    open(src, "wb").write(b"CCDD")
+    st = os.stat(src)
+    open(dest + ".pull.part", "wb").write(b"AA")             # left over from an older version of the file
+    json.dump({"src": src, "size": 4, "mtime": 1.0}, open(dest + ".pull.part.json", "w"))
+    assert puller._copy(puller.LocalFS(src_dir), src, dest, 4, st.st_mtime)
+    assert open(dest, "rb").read() == b"CCDD"
+
+
+def test_schedule_time_is_normalised(c):
+    c.post("/pcs/schedule", data={"csrf": c.token, "daily_time": "9:05", "enabled": "on"})
+    assert puller.load_cfg()["daily_time"] == "09:05"
+
+
+def test_small_files_follow_revision(c):
+    c.post("/jobs/clear", data={"csrf": c.token})
+    dest = os.path.join(M, "HuggingFace", "acme", "model", "config.json")
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    open(dest, "wb").write(b"[]")                             # same size, different content
+    c.post("/queue", data={"csrf": c.token, "repo": "acme/model", "target": "hf", "file": ["config.json"]})
+    js = wait_jobs()
+    assert js[0]["status"] == "done", js
+    assert open(dest, "rb").read() == b"{}"
+
+
+def test_library_skips_bad_manifest(c):
+    d = os.path.join(M, "Ollama", "models", "manifests", "registry.ollama.ai", "library", "bad")
+    os.makedirs(d, exist_ok=True)
+    open(os.path.join(d, "latest"), "w").write("[]")
+    library.invalidate()
+    assert c.get("/library").status_code == 200
+
+
+def test_healthz():
+    assert main.app.test_client().get("/healthz").data == b"ok"
+
+
+def test_ollama_partial_files_are_skipped():
+    assert puller._skip("blobs/sha256-" + "f" * 64 + "-partial-12")
+    assert puller._skip("blobs/sha256-" + "f" * 64 + "-partial")
+    assert not puller._skip("blobs/sha256-" + "f" * 64)
+
+
+def test_log_txt_has_diagnostics_without_secrets(c):
+    os.environ["HF_TOKEN"] = "hf_secret_value"
+    try:
+        r = c.get("/log.txt")
+        assert r.status_code == 200 and b"== Pull log ==" in r.data and b"== PCs ==" in r.data
+        assert b"hf_secret_value" not in r.data and b"Hugging Face token set: yes" in r.data
+        r = c.get("/log.txt?download=1")
+        assert "attachment" in r.headers["Content-Disposition"]
+        assert b"copylog" in c.get("/pcs").data and b"Download log" in c.get("/").data
+    finally:
+        del os.environ["HF_TOKEN"]
+    assert main.app.test_client().get("/log.txt").status_code in (302, 401)
+
+
+def test_duplicates_found_and_shared(c, monkeypatch):
+    a = os.path.join(M, "HuggingFace", "dup", "x", "same.gguf")
+    b = os.path.join(M, "LM_Studio", "models", "dup", "x", "same.gguf")
+    other = os.path.join(M, "ComfyUI", "models", "loras", "other.bin")
+    # runtimes the PC app backs up (same DLL on two PCs) are not models: never listed
+    dll1 = os.path.join(M, "machines", "GPU-SERVER", "LM_Studio", "extensions", "backends", "vendor", "cublasLt64_12.dll")
+    dll2 = os.path.join(M, "machines", "DESKTOP", "LM_Studio", "extensions", "backends", "vendor", "cublasLt64_12.dll")
+    for p, data in ((a, b"D" * 5000), (b, b"D" * 5000), (other, b"E" * 5000), (dll1, b"F" * 5000), (dll2, b"F" * 5000)):
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "wb").write(data)
+    dedup.invalidate()
+    assert dedup.start()
+    wait_for(lambda: not dedup.status()["running"])
+    g = [g for g in dedup.status()["groups"] if g["size"] == 5000]
+    assert len(g) == 1 and {p["path"] for p in g[0]["paths"]} == {
+        "HuggingFace/dup/x/same.gguf", "LM_Studio/models/dup/x/same.gguf"}
+    assert g[0]["wasted"] == 5000
+    assert not any("extensions/backends" in p["path"] for g2 in dedup.status()["groups"] for p in g2["paths"])
+    assert dedup.is_model_file("Ollama/models/blobs/sha256-" + "a" * 64)
+    assert not dedup.is_model_file("machines/X/LM_Studio/extensions/backends/llama/ggml.bin")
+    assert b"LM_Studio/models/dup/x/same.gguf" in c.get("/library").data
+    # pretend the volume supports reflinks (Btrfs); a plain copy stands in for the clone here
+    monkeypatch.setattr(dedup, "_ficlone", lambda s, d: __import__("shutil").copyfile(s, d))
+    monkeypatch.setitem(dedup._supported, "value", True)
+    mtime = os.stat(a).st_mtime
+    c.post("/library/duplicates", data={"csrf": c.token, "action": "share"})
+    wait_for(lambda: not dedup.status()["running"])
+    g = [g for g in dedup.status()["groups"] if g["size"] == 5000][0]
+    assert g["wasted"] == 0 and sum(p["shared"] for p in g["paths"]) == 1
+    assert open(a, "rb").read() == open(b, "rb").read() == b"D" * 5000
+    assert os.stat(a).st_mtime == mtime          # each path keeps its own date
+    # a Hugging Face download whose bytes are already on the NAS is shared, not downloaded
+    c.post("/jobs/clear", data={"csrf": c.token})
+    src = os.path.join(M, "LM_Studio", "models", "acme", "model", "sub", "model-Q8_0.gguf")
+    assert os.path.exists(src)
+    served_ranges.clear()
+    c.post("/queue", data={"csrf": c.token, "repo": "acme/model", "target": "hf", "file": ["sub/model-Q8_0.gguf"]})
+    js = wait_jobs()
+    assert js[0]["status"] == "linked", js
+    assert open(os.path.join(M, "HuggingFace", "acme", "model", "sub", "model-Q8_0.gguf"), "rb").read() == b"q8" * 1000
+
+
+def test_search_as_you_type(c):
+    r = c.get("/api/search?q=kimi").get_json()["results"]
+    assert [m["id"] for m in r] == ["moonshotai/Kimi-K2-Instruct", "unsloth/Kimi-K2-Instruct-GGUF"]
+    assert r[0]["downloads"] == 120000 and r[0]["updated"] == "2026-11-02" and not r[0]["gguf"]
+    assert r[1]["gguf"] is True
+    assert "sort=downloads" in SEARCH_SEEN[-1] and "expand" in SEARCH_SEEN[-1]
+    r = c.get("/api/search?q=kimi&gguf=1").get_json()["results"]
+    assert [m["id"] for m in r] == ["unsloth/Kimi-K2-Instruct-GGUF"]
+    assert c.get("/api/search?q=llama").get_json()["results"][0]["gated"] is True
+    assert c.get("/api/search?q=k").get_json()["results"] == []          # too short
+    assert b"search.js" in c.get("/").data
+def test_pull_now_api_for_scripts(c):
+    cl = main.app.test_client()          # no login, no CSRF: token only
+    assert cl.post("/api/pull-now", data={"pc": "testpc"}).status_code == 401
+    assert cl.post("/api/pull-now", data={"pc": "testpc"}, headers={"Authorization": "Bearer nope"}).status_code == 401
+    h = {"Authorization": "Bearer tok123"}
+    assert cl.post("/api/pull-now", data={"pc": "NOPE"}, headers=h).status_code == 404
+    c.post("/pcs/save", data={"csrf": c.token, "old_name": "", "name": "APIPC", "enabled": "on",
+                              "src_lms": os.path.join(IMP, "apipc"), "src_ollama": "", "src_comfy": ""})
+    wait_for(lambda: not puller.status()["running"])
+    r = cl.post("/api/pull-now", json={"pc": "apipc"}, headers=h)
+    assert r.status_code == 202, r.data
+    wait_for(lambda: not puller.status()["running"])
+    d = cl.get("/api/pull-now?pc=APIPC", headers=h).get_json()
+    assert d["last"]["result"] and any("[APIPC]" in l for l in d["log"])
+
+
+def test_help_page(c):
+    r = c.get("/help")
+    assert r.status_code == 200
+    for b in (b'id="add-windows"', b'id="add-ubuntu"', b"Comfy-Desktop", b"share-models-for-nas.sh"):
+        assert b in r.data
+    assert b"<h2 id=\"part-7-ubuntu-machines-and-dual-boot\"" in r.data      # the guide itself, from docs/
+    assert b'href="/help"' in c.get("/pcs").data
+
+
+def test_pro_scientia_contact_on_every_page(c):
+    # Public app only: the contact line is in every page's footer, and Help has the full card with a QR code.
+    for page in ("/", "/pcs", "/library", "/help"):
+        d = c.get(page).data
+        for b in (b"info@proscientia.ai", b"+44 (0) 203 916 6151", b"https://proscientia.ai/"):
+            assert b in d, (page, b)
+    h = c.get("/help").data
+    assert b'id="contact"' in h and b"contact-qr.svg" in h and b"pro-scientia.vcf" in h
+    vcf = c.get("/static/pro-scientia.vcf")
+    assert vcf.status_code == 200 and b"EMAIL;TYPE=WORK:info@proscientia.ai" in vcf.data and b"TEL;TYPE=WORK,VOICE:+442039166151" in vcf.data
+    assert c.get("/static/contact-qr.svg").status_code == 200
+
+
+def test_cancel_deletes_partial_but_keeps_finished_files(c, monkeypatch):
+    monkeypatch.setattr(hub, "CHUNK", 64 * 1024)   # write as the bytes arrive, so there is a partial file
+
+    def slow():
+        return [j for j in jobs.listing() if j["repo"] == "acme/slow"]
+    c.post("/jobs/clear", data={"csrf": c.token})
+    base = os.path.join(M, "HuggingFace", "acme", "slow")
+    dest = os.path.join(base, "slow.gguf")
+    # 1) cancel while downloading: it stops, the .part goes, the entry leaves the queue
+    c.post("/queue", data={"csrf": c.token, "repo": "acme/slow", "target": "hf", "file": ["slow.gguf"]})
+    wait_for(lambda: any(j["status"] == "running" and j["done"] > 0 for j in slow()))
+    jid = slow()[0]["id"]
+    r = c.post(f"/jobs/{jid}/discard", data={"csrf": c.token}, follow_redirects=True)
+    assert b"Cancelling" in r.data
+    wait_for(lambda: not slow())
+    assert not os.path.exists(dest + ".part") and not os.path.exists(dest)
+    # 2) cancel a stopped job: its .part is deleted (and the freed size reported)
+    c.post("/queue", data={"csrf": c.token, "repo": "acme/slow", "target": "hf", "file": ["slow.gguf"]})
+    wait_for(lambda: any(j["status"] == "running" and j["done"] > 0 for j in slow()))
+    jid = slow()[0]["id"]
+    c.post(f"/jobs/{jid}/cancel", data={"csrf": c.token})          # Stop: keeps the .part
+    wait_for(lambda: slow()[0]["status"] == "cancelled")
+    assert os.path.exists(dest + ".part")
+    r = c.post(f"/jobs/{jid}/discard", data={"csrf": c.token}, follow_redirects=True)
+    assert b"removed from the queue" in r.data and b"partial download" in r.data
+    assert not os.path.exists(dest + ".part") and not slow()
+    # 3) a finished file is never deleted
+    c.post("/queue", data={"csrf": c.token, "repo": "acme/model", "target": "hf", "file": ["README.md"]})
+    j = wait_jobs()[0]
+    r = c.post(f"/jobs/{j['id']}/discard", data={"csrf": c.token}, follow_redirects=True)
+    assert b"was kept" in r.data
+    assert os.path.exists(os.path.join(M, "HuggingFace", "acme", "model", "README.md"))
+    # 4) a file that was already on the NAS survives cancelling a re-download of it
+    os.makedirs(base, exist_ok=True)
+    open(dest, "wb").write(b"older copy")
+    c.post("/jobs/clear", data={"csrf": c.token})
+    c.post("/queue", data={"csrf": c.token, "repo": "acme/slow", "target": "hf", "file": ["slow.gguf"]})
+    wait_for(lambda: any(j["status"] == "running" and j["done"] > 0 for j in slow()))
+    c.post(f"/jobs/{slow()[0]['id']}/discard", data={"csrf": c.token})
+    wait_for(lambda: not slow())
+    assert open(dest, "rb").read() == b"older copy" and not os.path.exists(dest + ".part")
+    c.post("/jobs/clear", data={"csrf": c.token})
+
+
+def test_comfy_auto_folder_from_repo_path(c):
+    c.post("/jobs/clear", data={"csrf": c.token})
+    r = c.post("/browse", data={"csrf": c.token, "repo": "Comfy-Org/comfy"})
+    assert b'value="auto" selected' in r.data and b'value="comfy" checked' in r.data
+    assert b'data-cf="diffusion_models"' in r.data and b'data-cf="vae"' in r.data
+    r = c.post("/queue", data={"csrf": c.token, "repo": "Comfy-Org/comfy", "target": "comfy", "comfy_folder": "auto",
+                               "file": list(COMFY)}, follow_redirects=True)
+    assert b"Queued 3 file(s)" in r.data and b"Left out (no ComfyUI folder in the path): README.md" in r.data
+    assert all(j["status"] == "done" for j in wait_jobs() if j["repo"] == "Comfy-Org/comfy")
+    cm = os.path.join(M, "ComfyUI", "models")
+    assert open(os.path.join(cm, "diffusion_models", "z.safetensors"), "rb").read() == COMFY["split_files/diffusion_models/z.safetensors"]
+    assert os.path.exists(os.path.join(cm, "text_encoders", "q.safetensors"))
+    assert os.path.exists(os.path.join(cm, "vae", "ae.safetensors"))
+    # an ordinary repo has no Auto option, and Auto with only folder-less files is refused
+    r = c.post("/browse", data={"csrf": c.token, "repo": "acme/model"})
+    assert b'value="auto"' not in r.data
+    r = c.post("/queue", data={"csrf": c.token, "repo": "Comfy-Org/comfy", "target": "comfy", "comfy_folder": "auto",
+                               "file": ["README.md"]}, follow_redirects=True)
+    assert b"Choose a folder instead of Auto" in r.data
+    # "Add to queue" answers in JSON so the page can stay on the file list
+    c.post("/jobs/clear", data={"csrf": c.token})
+    r = c.post("/queue", data={"csrf": c.token, "repo": "Comfy-Org/comfy", "target": "comfy", "comfy_folder": "vae",
+                               "file": ["README.md"], "stay": "1"})
+    assert r.status_code == 200 and r.json["ok"] and r.json["added"] == 1 and "Queued 1 file(s)" in r.json["message"]
+    r = c.post("/queue", data={"csrf": c.token, "repo": "Comfy-Org/comfy", "target": "comfy", "comfy_folder": "vae",
+                               "stay": "1"})
+    assert r.status_code == 400 and not r.json["ok"] and "Tick at least one" in r.json["error"]
+    wait_jobs()
+    assert main.comfy_folder_in("a/LoRAs/x.safetensors") == "loras" and main.comfy_folder_in("vae.safetensors") is None
+    c.post("/jobs/clear", data={"csrf": c.token})
+
+
+def test_completeness_finds_and_queues_missing_files(c):
+    import completeness
+    c.post("/jobs/clear", data={"csrf": c.token})
+    lm = os.path.join(M, "LM_Studio", "models")
+    # LM Studio: split GGUF with part 2 missing, and no mmproj though the repo has one
+    os.makedirs(os.path.join(lm, "acme", "split"), exist_ok=True)
+    open(os.path.join(lm, "acme", "split", "x-00001-of-00002.gguf"), "wb").write(EXTRA["acme/split"]["x-00001-of-00002.gguf"])
+    # LM Studio folder whose name is not a repo: found by searching for the file name (a guess)
+    # (split into two parts, part 2 missing, so there is something to fix)
+    os.makedirs(os.path.join(lm, "someone", "gone"), exist_ok=True)
+    open(os.path.join(lm, "someone", "gone", "split-Q8_0-00001-of-00002.gguf"), "wb").write(EXTRA["acme/split"]["Q8/split-Q8_0-00001-of-00002.gguf"])
+    # Hugging Face copy missing a shard and the tokenizer
+    hf = os.path.join(M, "HuggingFace", "acme", "shards")
+    os.makedirs(hf, exist_ok=True)
+    for n in ("model.safetensors.index.json", "model-00001-of-00002.safetensors", "config.json"):
+        open(os.path.join(hf, n), "wb").write(EXTRA["acme/shards"][n])
+    # ComfyUI: Z-Image without its text encoder and VAE
+    dm = os.path.join(M, "ComfyUI", "models", "diffusion_models")
+    os.makedirs(dm, exist_ok=True)
+    open(os.path.join(dm, "z_image_turbo_bf16.safetensors"), "wb").write(b"zi" * 10)
+    for leftover in ("vae/ae.safetensors", "text_encoders/qwen_3_4b.safetensors"):   # from earlier tests
+        if os.path.exists(os.path.join(M, "ComfyUI", "models", leftover)):
+            os.remove(os.path.join(M, "ComfyUI", "models", leftover))
+    # Ollama manifest with a missing blob
+    man = os.path.join(M, "Ollama", "models", "manifests", "registry.ollama.ai", "library", "ghost")
+    os.makedirs(man, exist_ok=True)
+    json.dump({"config": {"digest": "sha256:" + "1" * 64, "size": 5}, "layers": [{"digest": "sha256:" + "2" * 64, "size": 7}]},
+              open(os.path.join(man, "latest"), "w"))
+
+    r = c.post("/library/complete", data={"csrf": c.token}, follow_redirects=True)
+    assert r.status_code == 200
+    wait_for(lambda: not completeness.status()["running"], timeout=20)
+    st = completeness.status()
+    assert st["error"] is None, st["error"]
+    by = {f["model"]: f for f in st["findings"]}
+    sp = by["acme/split"]
+    assert any("x-00002-of-00002.gguf" in m for m in sp["missing"]) and any("mmproj-F16.gguf" in m for m in sp["missing"])
+    assert {i["path"] for i in sp["fix"]["items"]} == {"x-00002-of-00002.gguf", "mmproj-F16.gguf"} and not sp["fix"]["guessed"]
+    gs = by["someone/gone"]
+    assert gs["fix"]["guessed"] and gs["fix"]["repo"] == "acme/split"
+    assert [(i["path"], i["dest"]) for i in gs["fix"]["items"] if "Q8" in i["path"]] == [
+        ("Q8/split-Q8_0-00002-of-00002.gguf", "LM_Studio/models/someone/gone/split-Q8_0-00002-of-00002.gguf")]
+    assert b"guess: check it" in c.get("/library").data
+    sh = by["acme/shards"]
+    assert {i["path"] for i in sh["fix"]["items"]} == {"model-00002-of-00002.safetensors", "tokenizer.json"}
+    zi = next(f for f in st["findings"] if f["store"] == "comfy")
+    assert {i["dest"] for i in zi["fix"]["items"]} == {"ComfyUI/models/text_encoders/qwen_3_4b.safetensors", "ComfyUI/models/vae/ae.safetensors"}
+    gh = by["ghost:latest"]
+    assert gh["fix"] is None and len(gh["missing"]) == 2
+    page = c.get("/library").data
+    assert b"Queue missing files" in page and b"acme/split" in page
+
+    # queue one, then all the rest: files land next to the model they complete
+    c.post("/library/complete/queue", data={"csrf": c.token, "id": str(sp["id"])})
+    c.post("/library/complete/queue", data={"csrf": c.token, "id": "all"})
+    js = wait_jobs()
+    assert all(j["status"] in ("done", "skipped", "linked") for j in js if j["target"] == "fix"), js
+    assert open(os.path.join(lm, "acme", "split", "x-00002-of-00002.gguf"), "rb").read() == EXTRA["acme/split"]["x-00002-of-00002.gguf"]
+    assert os.path.exists(os.path.join(lm, "acme", "split", "mmproj-F16.gguf"))
+    assert os.path.exists(os.path.join(hf, "model-00002-of-00002.safetensors")) and os.path.exists(os.path.join(hf, "tokenizer.json"))
+    assert os.path.exists(os.path.join(M, "ComfyUI", "models", "vae", "ae.safetensors"))
+    # checking again finds those models complete
+    completeness.start()
+    wait_for(lambda: not completeness.status()["running"], timeout=20)
+    left = {f["model"] for f in completeness.status()["findings"]}
+    assert "acme/split" not in left and "acme/shards" not in left and not any("z_image" in m for m in left)
+
+
+def test_speed_and_parallel_downloads(c, monkeypatch):
+    monkeypatch.setattr(hub, "CHUNK", 64 * 1024)
+    monkeypatch.setattr(jobs, "SPEED_WINDOW", 8.0)
+    c.post("/jobs/clear", data={"csrf": c.token})
+    for leftover in ("slow.gguf", "slow2.gguf"):
+        for ext in ("", ".part"):
+            fp = os.path.join(M, "HuggingFace", "acme", "slow", leftover + ext)
+            if os.path.exists(fp):
+                os.remove(fp)
+    assert jobs.parallel() == 1
+    r = c.post("/downloads/parallel", data={"csrf": c.token, "n": "2"}, follow_redirects=True)
+    assert b"2 file(s) now download at the same time" in r.data and jobs.parallel() == 2
+    c.post("/queue", data={"csrf": c.token, "repo": "acme/slow", "target": "hf", "file": ["slow.gguf", "slow2.gguf"]})
+    wait_for(lambda: sum(j["status"] == "running" for j in jobs.listing()) == 2)       # both at once
+    wait_for(lambda: c.get("/api/jobs").json["speed"] > 0)
+    d = c.get("/api/jobs").json
+    assert d["parallel"] == 2 and d["left"] > 0 and any(j["speed"] > 0 for j in d["jobs"])
+    assert all(j["status"] == "done" for j in wait_jobs(30) if j["repo"] == "acme/slow")
+    jobs.set_parallel(1)
+    assert c.post("/downloads/parallel", data={"csrf": c.token, "n": "9"}).status_code == 302 and jobs.parallel() == 4
+    jobs.set_parallel(1)
+    c.post("/jobs/clear", data={"csrf": c.token})
+
+
+# ---------- send models from the NAS to a PC ----------
+import subprocess  # noqa: E402
+import sends  # noqa: E402
+
+SEND_BIG = os.urandom(2 * 1024 * 1024 + 77)
+
+
+def _send_fixture(c):
+    lm = os.path.join(M, "LM_Studio", "models", "acme", "sendme")
+    os.makedirs(lm, exist_ok=True)
+    open(os.path.join(lm, "sendme-Q4_K_M.gguf"), "wb").write(SEND_BIG)
+    open(os.path.join(lm, "HF_FILES.json"), "w").write("{}")          # NAS-side note, never sent
+    ob = os.path.join(M, "Ollama", "models")
+    blob = b"ollama-weights" * 500
+    dg = hashlib.sha256(blob).hexdigest()
+    os.makedirs(os.path.join(ob, "blobs"), exist_ok=True)
+    open(os.path.join(ob, "blobs", f"sha256-{dg}"), "wb").write(blob)
+    man = os.path.join(ob, "manifests", "registry.ollama.ai", "library", "tiny")
+    os.makedirs(man, exist_ok=True)
+    json.dump({"layers": [{"digest": f"sha256:{dg}"}]}, open(os.path.join(man, "1b"), "w"))
+    cv = os.path.join(M, "ComfyUI", "models", "loras")
+    os.makedirs(cv, exist_ok=True)
+    open(os.path.join(cv, "style.safetensors"), "wb").write(b"lora" * 300)
+    c.post("/pcs/save", data={"csrf": c.token, "old_name": "", "name": "SENDPC", "enabled": "",
+                              "src_lms": os.path.join(IMP, "sendpc"), "src_ollama": "", "src_comfy": ""})
+    return dg
+
+
+def test_send_to_pc_api(c, monkeypatch):
+    dg = _send_fixture(c)
+    cat = sends.catalog()
+    assert any(m["key"] == "acme/sendme" and m["files"] == 1 for m in cat["lms"])
+    assert any(m["name"] == "tiny:1b" for m in cat["ollama"])
+    assert any(m["key"] == "loras/style.safetensors" for m in cat["comfy"])
+    page = c.get("/pcs/SENDPC/send")
+    assert page.status_code == 200 and b"acme/sendme" in page.data and b"tiny:1b" in page.data
+    assert c.get("/pcs/NOPE/send").status_code == 404
+    r = c.post("/pcs/sendpc/send", data={"csrf": c.token, "m": ["lms|acme/sendme", "ollama|registry.ollama.ai/library/tiny/1b",
+                                                                 "comfy|loras/style.safetensors", "comfy|../../etc/passwd",
+                                                                 "lms|acme/sendme"]})
+    assert r.status_code == 302
+    items = sends.listing("SENDPC")
+    assert len(items) == 3                                                  # duplicate and bad path dropped
+    ol = next(s for s in items if s["kind"] == "ollama")
+    assert [f["dest"] for f in ol["files"]] == [f"blobs/sha256-{dg}", "manifests/registry.ollama.ai/library/tiny/1b"]
+
+    cl = main.app.test_client()                                             # the helper: token only
+    assert cl.get("/api/pc/SENDPC/sends").status_code == 401
+    assert cl.get("/api/pc/SENDPC/sends", headers={"Authorization": "Bearer nope"}).status_code == 401
+    h = {"Authorization": "Bearer tok123"}
+    assert cl.get("/api/pc/NOPE/sends", headers=h).status_code == 404
+    got = cl.get("/api/pc/sendpc/sends", headers=h).get_json()["items"]
+    assert sends.last_seen("SENDPC")
+    lm = next(s for s in got if s["kind"] == "lms")
+    assert lm["files"] == [{"i": 0, "dest": "acme/sendme/sendme-Q4_K_M.gguf", "size": len(SEND_BIG)}]
+    assert "src" not in json.dumps(got)                                    # NAS paths stay on the NAS
+    r = cl.get(f"/api/pc/SENDPC/sends/{lm['id']}/file/0", headers={**h, "Range": "bytes=1000-"})
+    assert r.status_code == 206 and r.data == SEND_BIG[1000:]
+    assert cl.get(f"/api/pc/SENDPC/sends/{lm['id']}/file/5", headers=h).status_code == 404
+    assert cl.get(f"/api/pc/OTHER/sends/{lm['id']}/file/0", headers=h).status_code == 404
+    r = cl.post(f"/api/pc/SENDPC/sends/{lm['id']}", json={"status": "fetching", "done": 500}, headers=h)
+    assert r.get_json() == {"ok": True, "cancelled": False}
+    assert sends.get("SENDPC", lm["id"])["done"] == 500
+    c.post(f"/pcs/SENDPC/send/{lm['id']}/cancel", data={"csrf": c.token})
+    r = cl.post(f"/api/pc/SENDPC/sends/{lm['id']}", json={"done": 900}, headers=h)
+    assert r.get_json()["cancelled"] is True
+    assert cl.get(f"/api/pc/SENDPC/sends/{lm['id']}/file/0", headers=h).status_code == 404   # cancelled: no more files
+    c.post(f"/pcs/SENDPC/send/{lm['id']}/retry", data={"csrf": c.token})
+    assert sends.get("SENDPC", lm["id"])["status"] == "waiting"
+    st = c.get("/api/pcs/SENDPC/sends").get_json()
+    assert st["seen"] and len(st["items"]) == 3
+    monkeypatch.setattr(main, "SEND_CHUNK", 64 * 1024)
+    # Pause everything: the helper sees nothing to fetch, a file request gets 503 + Retry-After,
+    # and a transfer already streaming stops part-way (the PC resumes it with Range after the pause)
+    r = cl.get(f"/api/pc/SENDPC/sends/{lm['id']}/file/0", headers=h)
+    assert r.status_code == 200 and r.data == SEND_BIG and r.headers["Accept-Ranges"] == "bytes"
+    it = cl.get(f"/api/pc/SENDPC/sends/{lm['id']}/file/0", headers=h, buffered=False)
+    stream = iter(it.response)
+    first = next(stream)
+    storage.pause()
+    try:
+        assert b"".join(stream) == b"" and len(first) < len(SEND_BIG)
+        assert cl.get("/api/pc/SENDPC/sends", headers=h).get_json() == {
+            "items": [], "paused": True, "reason": storage.reason()}
+        r = cl.get(f"/api/pc/SENDPC/sends/{lm['id']}/file/0", headers=h)
+        assert r.status_code == 503 and r.headers["Retry-After"] and r.get_json()["paused"] is True
+    finally:
+        it.close()
+        storage.resume()
+    assert len(cl.get("/api/pc/SENDPC/sends", headers=h).get_json()["items"]) == 3
+
+
+def test_send_page_fit_labels(c, monkeypatch):
+    import servers
+    _send_fixture(c)
+    had = os.path.exists(servers.PATH)
+    assert servers.find([{"name": "Send-PC"}], "SENDPC")["name"] == "Send-PC"      # case, dashes, spaces don't matter
+    assert servers.find([{"name": "OTHER"}], "SENDPC") is None
+    page = c.get("/pcs/SENDPC/send").data.decode()
+    assert "isn't on the" in page and "Add a server named SENDPC" in page and 'id="fitshow"' not in page
+    c.post("/servers/save", data={"csrf": c.token, "name": "SendPC", "ram_gb": "0"})
+    page = c.get("/pcs/SENDPC/send").data.decode()
+    assert "has no GPU or RAM yet" in page and "Fit on SENDPC" not in page
+    c.post("/servers/save", data={"csrf": c.token, "old_name": "SendPC", "name": "SendPC", "gpus": "RTX 3090, 24", "ram_gb": "64"})
+    page = c.get("/pcs/SENDPC/send").data.decode()
+    assert "Fit labels use SendPC" in page and "RTX 3090 24 GB" in page and 'id="fitshow"' in page
+    row = re.search(r'<tr data-p="acme/sendme" data-rank="(\d)">.*?</tr>', page, re.S)
+    assert row and row.group(1) == "3" and "best fit · GPU · Q4_K_M" in row.group(0)
+    assert re.search(r"LM Studio <span[^>]*>\d+ of \d+ best fit on SENDPC", page)
+    assert 'data-p="tiny:1b" data-rank="3"' in page and 'data-p="loras/style.safetensors" data-rank="3"' in page
+    # too big for the PC: orange label, and a warning before sending
+    real = servers.fit
+    monkeypatch.setattr(servers, "fit", lambda size, s: 0 if size == len(SEND_BIG) else real(size, s))
+    page = c.get("/pcs/SENDPC/send").data.decode()
+    row = re.search(r'<tr data-p="acme/sendme" data-rank="0">.*?</tr>', page, re.S)
+    assert row and 'data-toobig="acme/sendme"' in row.group(0) and ">too big</span>" in row.group(0)
+    c.post("/servers/delete", data={"csrf": c.token, "name": "SendPC"})
+    if not had:
+        os.remove(servers.PATH)                                             # later tests expect the seeded list
+
+
+def _live_app(port):
+    s = make_server("127.0.0.1", port, main.app, threaded=True)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    return s
+
+
+def _check_pc(root):
+    assert open(os.path.join(root, "lms", "acme", "sendme", "sendme-Q4_K_M.gguf"), "rb").read() == SEND_BIG
+    assert not os.path.exists(os.path.join(root, "lms", "acme", "sendme", "HF_FILES.json"))
+    assert os.path.isfile(os.path.join(root, "ollama", "manifests", "registry.ollama.ai", "library", "tiny", "1b"))
+    assert os.path.getsize(os.path.join(root, "comfy", "loras", "style.safetensors")) == 1200
+    assert not [n for _d, _s, ns in os.walk(root) for n in ns if n.endswith(".part")]
+    assert all(s["status"] == "done" and s["done"] == s["total"] for s in sends.listing("SENDPC"))
+
+
+def _queue_all(c):
+    for s in sends.listing("SENDPC"):
+        sends.cancel("SENDPC", s["id"])
+    sends.clear("SENDPC")
+    c.post("/pcs/SENDPC/send", data={"csrf": c.token, "m": ["lms|acme/sendme", "ollama|registry.ollama.ai/library/tiny/1b",
+                                                             "comfy|loras/style.safetensors"]})
+    assert len(sends.listing("SENDPC")) == 3
+
+
+def test_linux_helper_fetches_and_resumes(c):
+    _send_fixture(c)
+    _queue_all(c)
+    srv = _live_app(18767)
+    try:
+        home = tempfile.mkdtemp()
+        pc = os.path.join(home, "pc")
+        os.makedirs(os.path.join(home, ".config"))
+        open(os.path.join(home, ".config", "ai-models-nas-sync.conf"), "w").write(
+            f"NAS_URL=http://127.0.0.1:18767\nPC=sendpc\nTOKEN=tok123\n"
+            f"LMS_DIR={pc}/lms\nOLLAMA_DIR={pc}/ollama\nCOMFY_DIR={pc}/comfy\n")
+        # half a file already there from an earlier, interrupted run
+        part = os.path.join(pc, "lms", "acme", "sendme", "sendme-Q4_K_M.gguf.part")
+        os.makedirs(os.path.dirname(part))
+        open(part, "wb").write(SEND_BIG[:1024 * 1024])
+        script = os.path.join(os.path.dirname(__file__), "..", "..", "linux", "nas-fetch.sh")
+        env = {"HOME": home, "PATH": os.environ["PATH"], "XDG_RUNTIME_DIR": home}
+        r = subprocess.run(["bash", script], env=env, capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "Done: acme/sendme" in r.stdout and "Done: tiny:1b" in r.stdout
+        _check_pc(pc)
+    finally:
+        srv.shutdown()
+
+
+@pytest.mark.skipif(not os.path.exists(os.environ.get("PWSH", "/tmp/pwsh/pwsh")), reason="PowerShell not installed")
+def test_windows_helper_fetches(c):
+    _send_fixture(c)
+    _queue_all(c)
+    srv = _live_app(18768)
+    try:
+        home = tempfile.mkdtemp()
+        pc = os.path.join(home, "pc")
+        d = os.path.join(home, "AppData", "ai-models-nas-sync")
+        os.makedirs(d)
+        json.dump({"nas": "http://127.0.0.1:18768", "pc": "sendpc", "token": "tok123", "lms": f"{pc}/lms",
+                   "ollama": f"{pc}/ollama", "comfy": f"{pc}/comfy"}, open(os.path.join(d, "fetch.json"), "w"))
+        script = os.path.join(os.path.dirname(__file__), "..", "..", "Get-Models-From-NAS.ps1")
+        env = {"HOME": home, "PATH": os.environ["PATH"], "APPDATA": os.path.join(home, "AppData")}
+        r = subprocess.run([os.environ.get("PWSH", "/tmp/pwsh/pwsh"), "-NoProfile", "-File", script, "-Once"],
+                           env=env, capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "Done: acme/sendme" in r.stdout, r.stdout + r.stderr
+        _check_pc(pc)
+    finally:
+        srv.shutdown()
+
+
+def test_folder_with_only_mmproj_is_flagged(c):
+    """Gemma 3 QAT case: the NAS kept only the vision projector. The check must ask for the model file,
+    and Send to PC must warn."""
+    import completeness
+    _send_fixture(c)
+    EXTRA["acme/gemma-qat-GGUF"] = {"gemma-3-27B-it-QAT-Q4_0.gguf": b"g4" * 60, "gemma-3-27B-it-QAT-Q8_0.gguf": b"g8" * 90,
+                                    "mmproj-model-f16.gguf": b"mm" * 20}
+    d = os.path.join(M, "LM_Studio", "models", "acme", "gemma-qat-GGUF")
+    os.makedirs(d, exist_ok=True)
+    open(os.path.join(d, "mmproj-model-f16.gguf"), "wb").write(EXTRA["acme/gemma-qat-GGUF"]["mmproj-model-f16.gguf"])
+    completeness.start(online=True)
+    wait_for(lambda: not completeness.status()["running"], 20)
+    f = next(x for x in completeness.status()["findings"] if x["model"] == "acme/gemma-qat-GGUF")
+    assert any("only the vision projector" in m for m in f["missing"])
+    assert f["fix"]["repo"] == "acme/gemma-qat-GGUF" and not f["fix"]["guessed"]
+    assert [i["path"] for i in f["fix"]["items"]] == ["gemma-3-27B-it-QAT-Q4_0.gguf"]   # preferred quant, mmproj already there
+    assert f["fix"]["items"][0]["dest"] == "LM_Studio/models/acme/gemma-qat-GGUF/gemma-3-27B-it-QAT-Q4_0.gguf"
+    cat = {m["key"]: m for m in sends.catalog()["lms"]}
+    assert cat["acme/gemma-qat-GGUF"]["incomplete"] is True and cat["acme/sendme"]["incomplete"] is False
+    assert b"no model file on the NAS" in c.get("/pcs/SENDPC/send").data
+    assert completeness._pick_main(["a-Q8_0.gguf", "b-Q4_K_M-00002-of-00002.gguf", "b-Q4_K_M-00001-of-00002.gguf",
+                                    "mmproj-f16.gguf"]) == ["b-Q4_K_M-00001-of-00002.gguf", "b-Q4_K_M-00002-of-00002.gguf"]
+
+
+def test_missing_files_knows_what_is_already_queued(c, monkeypatch):
+    """A file queued from Downloads (other dest, same repo and name) or from here counts as queued:
+    no second offer, Queue all skips it, and the row shows its progress."""
+    import completeness
+    def fx():
+        return {"id": 901, "store": "lms", "model": "acme/laguna-GGUF", "missing": ["x-00002-of-00002.gguf (part of a split GGUF)"], "notes": [],
+                "fix": {"repo": "acme/laguna-GGUF", "guessed": False, "bytes": 30,
+                        "items": [{"path": "Q4/x-00002-of-00002.gguf", "dest": "LM_Studio/models/acme/laguna-GGUF/x-00002-of-00002.gguf",
+                                   "size": 20, "sha256": "0" * 64},
+                                  {"path": "mmproj-F16.gguf", "dest": "LM_Studio/models/acme/laguna-GGUF/mmproj-F16.gguf",
+                                   "size": 10, "sha256": "1" * 64}]}}
+    queued = [{"id": 1, "repo": "acme/laguna-GGUF", "path": "Q4/x-00002-of-00002.gguf",
+               "dest": os.path.join(M, "LM_Studio", "models", "acme", "laguna-GGUF", "Q4", "x-00002-of-00002.gguf"),
+               "size": 20, "done": 5, "status": "running"}]
+    monkeypatch.setattr(jobs, "active", lambda: list(queued))
+    f = fx()
+    main.queue_state([f])
+    assert f["inq"]["files"] == 1 and f["inq"]["of"] == 2 and f["inq"]["running"] and f["todo"] == 1 and f["todo_bytes"] == 10
+    rest = main._without_queued(f["fix"])
+    assert [i["path"] for i in rest["items"]] == ["mmproj-F16.gguf"]
+
+    st = {"running": False, "done": 0, "todo": 0, "findings": [f], "at": time.time(), "error": None, "checked": 1}
+    monkeypatch.setattr(completeness, "status", lambda: st)
+    page = c.get("/library").data
+    assert b"downloading (1 of 2)" in page and b"Queue the other 1 file(s)" in page
+    # everything queued: no button at all, Queue all offers nothing
+    queued.append({"id": 2, "repo": "acme/laguna-GGUF", "path": "mmproj-F16.gguf",
+                   "dest": os.path.join(M, "LM_Studio", "models", "acme", "laguna-GGUF", "mmproj-F16.gguf"),
+                   "size": 10, "done": 0, "status": "queued"})
+    f2 = fx()
+    st["findings"] = [f2]
+    page = c.get("/library").data
+    assert b"downloading (2 of 2)" in page and b"Queue missing files" not in page and b"Queue the other" not in page
+    assert main._without_queued(f2["fix"]) is None
+    added = []
+    monkeypatch.setattr(main, "queue_fix", lambda fix: added.append(fix) or 1)
+    monkeypatch.setattr(completeness, "finding", lambda i: f2)
+    c.post("/library/complete/queue", data={"csrf": c.token, "id": "901"})
+    c.post("/library/complete/queue", data={"csrf": c.token, "id": "all"})
+    assert added == []
+
+
+def test_installers_keep_every_version(c, monkeypatch):
+    import installers
+    inst = Flask("fakevendors")
+    state = {"tag": "v0.13.0", "lms": "0.4.13-1"}
+    blobs, hits = {}, []
+
+    def blob(name):
+        return blobs.setdefault((name, state["tag"], state["lms"]), os.urandom(3000))
+
+    @inst.get("/repos/ollama/ollama/releases/latest")
+    def gh_latest():
+        d = state.get("digest")
+        return {"tag_name": state["tag"], "assets": [
+            {"name": "OllamaSetup.exe", "browser_download_url": "http://127.0.0.1:18769/dl/OllamaSetup.exe",
+             **({"digest": "sha256:" + d} if d else {})},
+            {"name": "ollama-linux-amd64.tar.zst", "browser_download_url": "http://127.0.0.1:18769/dl/ollama-linux-amd64.tar.zst"}]}
+
+    @inst.get("/repos/comfyanonymous/ComfyUI/releases/latest")
+    def gh_comfy():
+        return {"tag_name": "v0.4.0", "assets": [], "tarball_url": "http://127.0.0.1:18769/dl/src.tar.gz"}
+
+    @inst.get("/repos/Comfy-Org/desktop/releases/latest")
+    def gh_gone():
+        abort(500)
+
+    @inst.get("/dl/<name>")
+    def dl(name):
+        hits.append(name)
+        return Response(blob(name), headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    @inst.get("/lms/latest")
+    def lms_latest():      # like lmstudio.ai/download/latest: redirects to the versioned file
+        from flask import redirect as rd
+        return rd(f"/lms/files/LM-Studio-{state['lms']}-x64.exe")
+
+    @inst.get("/lms/files/<name>")
+    def lms_file(name):
+        return Response(blob(name))
+
+    srv = make_server("127.0.0.1", 18769, inst, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(installers, "GITHUB_API", "http://127.0.0.1:18769")
+        srcs = [dict(s) for s in installers.SOURCES]
+        for s in srcs:
+            if s["id"] == "lmstudio-win":
+                s["url"] = "http://127.0.0.1:18769/lms/latest"
+            if s["id"] == "comfy-desktop-win":
+                s["fallback"] = "http://127.0.0.1:18769/dl/ComfyUI%20Setup.exe"
+        monkeypatch.setattr(installers, "SOURCES", [s for s in srcs if s["id"] in
+                                                    ("lmstudio-win", "ollama-win", "ollama-linux", "comfy-desktop-win", "comfy-linux")])
+        assert b"None kept yet" in c.get("/installers").data
+        c.post("/installers/check", data={"csrf": c.token})
+        wait_for(lambda: not installers.status()["running"], 20)
+        idx = installers.index()
+        assert idx["lmstudio-win"][0]["version"] == "0.4.13-1"
+        assert idx["ollama-win"][0]["version"] == "v0.13.0"
+        assert [f["name"] for f in idx["ollama-linux"][0]["files"]] == ["ollama-linux-amd64.tar.zst"]
+        assert idx["comfy-linux"][0]["files"][0]["name"] == "ComfyUI-v0.4.0.tar.gz"
+        assert idx["comfy-desktop-win"][0]["files"][0]["name"] == "ComfyUI_Setup.exe"      # GitHub failed: fallback link
+        f0 = idx["ollama-win"][0]["files"][0]
+        fp = os.path.join(M, "installers", f0["rel"])
+        assert open(fp, "rb").read() == blobs[("OllamaSetup.exe", "v0.13.0", "0.4.13-1")]
+        assert open(fp + ".sha256").read().startswith(f0["sha256"])
+
+        # nothing new: nothing added; new releases: added next to the old ones (rollback)
+        c.post("/installers/check", data={"csrf": c.token})
+        wait_for(lambda: not installers.status()["running"], 20)
+        assert len(installers.index()["ollama-win"]) == 1 and len(installers.index()["comfy-desktop-win"]) == 1
+        assert "lmstudio-win: 0.4.13-1 already kept" in "\n".join(installers.status()["log"]).replace("LM Studio Windows", "lmstudio-win")
+        state.update(tag="v0.14.0", lms="0.4.14-2")
+        c.post("/installers/check", data={"csrf": c.token})
+        wait_for(lambda: not installers.status()["running"], 20)
+        idx = installers.index()
+        assert [v["version"] for v in idx["ollama-win"]] == ["v0.14.0", "v0.13.0"]
+        assert [v["version"] for v in idx["lmstudio-win"]] == ["0.4.14-2", "0.4.13-1"]
+        assert os.path.isfile(fp)                                       # old version still there
+        # GitHub down, the fallback file has no version and changed today: a new folder, the old one untouched
+        cd = idx["comfy-desktop-win"]
+        assert len(cd) == 2 and cd[0]["version"] == cd[1]["version"] + "-2"
+        assert cd[0]["files"][0]["sha256"] != cd[1]["files"][0]["sha256"]
+        assert open(os.path.join(M, "installers", cd[1]["files"][0]["rel"]), "rb").read() == blobs[("ComfyUI Setup.exe", "v0.13.0", "0.4.13-1")]
+        page = c.get("/installers").data
+        assert b"v0.13.0" in page and b"v0.14.0" in page and b"latest" in page
+        r = c.get("/installers/file/" + f0["rel"])
+        assert r.status_code == 200 and r.data == blobs[("OllamaSetup.exe", "v0.13.0", "0.4.13-1")]
+        assert c.get("/installers/file/../../etc/passwd").status_code == 404
+        assert main.app.test_client().get("/installers/file/" + f0["rel"]).status_code in (302, 401)   # login needed
+        # settings: turn one source off
+        c.post("/installers/settings", data={"csrf": c.token, "auto": "on", "on_ollama-win": "on"})
+        assert set(installers.settings()["off"]) == {"lmstudio-win", "ollama-linux", "comfy-desktop-win", "comfy-linux"}
+        assert not [x for x in os.listdir(os.path.join(M, "installers", "Ollama", "Windows")) if x == ".incoming"]
+
+        # a new tag whose files GitHub says are the same bytes: not downloaded again, nothing added
+        state.update(tag="v0.14.1", digest=idx["ollama-win"][0]["files"][0]["sha256"])
+        hits.clear()
+        assert "same files as v0.14.0" in installers.check_one(next(s for s in installers.SOURCES if s["id"] == "ollama-win"))
+        assert hits == [] and len(installers.index()["ollama-win"]) == 2
+
+        # a download that breaks half way leaves no partial file
+        class Boom:
+            headers, url = {}, "http://x/LM-Studio-9.9.9-x64.exe"
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def raise_for_status(self): pass
+            def iter_content(self, n):
+                yield b"half"
+                raise OSError("connection reset")
+        class H:
+            def get(self, *a, **k): return Boom()
+        inc = os.path.join(M, "installers", "tmpinc")
+        with pytest.raises(OSError):
+            installers._download(H(), "http://x", inc)
+        assert os.listdir(inc) == []
+    finally:
+        srv.shutdown()
+
+
+def test_installer_version_follows_the_file_really_downloaded(monkeypatch):
+    # HEAD named 0.4.13-1, but a new release came out before GET: index it as what was downloaded
+    import installers
+
+    class R:
+        def __init__(self, name, body=b""):
+            self.headers = {"Content-Disposition": f'attachment; filename="{name}"'}
+            self.url, self.body = "http://x/lms/latest", body
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def raise_for_status(self): pass
+        def iter_content(self, n): yield self.body
+
+    class H:
+        def head(self, *a, **k): return R("LM-Studio-0.4.13-1-x64.exe")
+        def get(self, *a, **k): return R("LM-Studio-0.4.14-2-x64.exe", os.urandom(100))
+
+    src = {"id": "race-test", "app": "Race Test", "os": "Windows", "kind": "url", "url": "http://x/lms/latest"}
+    assert "0.4.14-2" in installers.check_one(src, H())
+    assert installers.index()["race-test"][0]["version"] == "0.4.14-2"
+
+
+def test_installer_daily_check_and_settings_safety(monkeypatch):
+    import installers
+    started = []
+    monkeypatch.setattr(installers, "_run", lambda ids: (started.append(ids), installers._state.update(running=False)))
+    monkeypatch.setattr(installers.threading, "Thread", lambda target, args, daemon: type("T", (), {"start": lambda self: target(*args)})())
+    installers.update_settings(lambda s: s.update(auto=True, last_auto=0, off=[]))
+    # a manual check is running: the daily check doesn't start and stays due
+    installers._state["running"] = True
+    assert installers.start(auto=True) is False and installers.settings()["last_auto"] == 0
+    installers._state["running"] = False
+    assert installers.start(auto=True) is True and installers.settings()["last_auto"] > 0
+    assert installers.start(auto=True) is False          # not due again yet
+    installers.update_settings(lambda s: s.update(auto=False, last_auto=0))
+    assert installers.start(auto=True) is False          # turned off: never starts
+    # a settings file that can't be read is never replaced by the defaults
+    open(installers._settings_path(), "w").write("{broken")
+    with pytest.raises(ValueError):
+        installers.update_settings(lambda s: s.update(last_auto=1))
+    assert open(installers._settings_path()).read() == "{broken"
+    installers.save_settings({"auto": True, "last_auto": 0, "off": []})
+
+
+def test_installer_github_digest_mismatch_is_not_kept(monkeypatch):
+    import installers
+
+    class R:
+        headers, url = {}, "http://x/OllamaSetup.exe"
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def raise_for_status(self): pass
+        def iter_content(self, n): yield b"tampered"
+
+    class H:
+        def get(self, *a, **k): return R()
+
+    monkeypatch.setattr(installers, "_latest", lambda src, http: ("v9.9.9", [("OllamaSetup.exe", "http://x/OllamaSetup.exe")], ["0" * 64]))
+    src = {"id": "digest-test", "app": "Digest Test", "os": "Windows", "kind": "github"}
+    with pytest.raises(RuntimeError, match="SHA-256"):
+        installers.check_one(src, H())
+    assert "digest-test" not in installers.index()
+    assert not os.path.exists(os.path.join(M, "installers", "Digest_Test", "Windows", "v9.9.9"))
+
+
+def test_installer_archive_safety(c, monkeypatch):
+    import installers
+
+    class R:
+        def __init__(self, body=b"x" * 50, length=None):
+            self.headers = {"Content-Disposition": 'attachment; filename="Tool-1.2.3.exe"'}
+            if length:
+                self.headers["Content-Length"] = str(length)
+            self.url, self.body = "http://x/tool", body
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def raise_for_status(self): pass
+        def iter_content(self, n): yield self.body
+
+    class H:
+        def __init__(self, r): self.r = r
+        def head(self, *a, **k): return self.r
+        def get(self, *a, **k): return self.r
+
+    src = {"id": "safety-test", "app": "Safety Test", "os": "Windows", "kind": "url", "url": "http://x/tool"}
+    # not enough free space: refused, nothing kept
+    monkeypatch.setattr(installers, "MIN_FREE", 10 ** 18)
+    with pytest.raises(RuntimeError, match="free space"):
+        installers.check_one(src, H(R()))
+    assert "safety-test" not in installers.index()
+    monkeypatch.setattr(installers, "MIN_FREE", 0)
+    # staging files and files not in the index are never served
+    stage = os.path.join(M, "installers", "Safety_Test", "Windows", ".incoming")
+    os.makedirs(stage, exist_ok=True)
+    open(os.path.join(stage, "Tool.exe.part"), "wb").write(b"half")
+    assert c.get("/installers/file/Safety_Test/Windows/.incoming/Tool.exe.part").status_code == 404
+    os.remove(os.path.join(stage, "Tool.exe.part"))
+    assert "kept new version 1.2.3" in installers.check_one(src, H(R()))
+    rel = installers.index()["safety-test"][0]["files"][0]["rel"]
+    assert c.get("/installers/file/" + rel).status_code == 200
+    assert not os.path.exists(stage)                         # staging cleaned up after publishing
+    # an index that can't be read is never overwritten by a new version
+    idxp = installers._index_path()
+    good = open(idxp).read()
+    open(idxp, "w").write("{broken")
+    with pytest.raises(ValueError):
+        installers.check_one(src, H(R(b"y" * 50)))
+    assert open(idxp).read() == "{broken"
+    open(idxp, "w").write(good)
+
+
+def test_installer_deleted_folder_is_fetched_again():
+    import installers
+
+    class R:
+        headers, url = {"Content-Disposition": 'attachment; filename="Again-2.0.0.exe"'}, "http://x/again"
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def raise_for_status(self): pass
+        def iter_content(self, n): yield b"again"
+
+    class H:
+        def head(self, *a, **k): return R()
+        def get(self, *a, **k): return R()
+
+    src = {"id": "again-test", "app": "Again Test", "os": "Windows", "kind": "url", "url": "http://x/again"}
+    assert "kept new version 2.0.0" in installers.check_one(src, H())
+    assert "already kept" in installers.check_one(src, H())
+    import shutil as sh
+    sh.rmtree(os.path.join(M, "installers", "Again_Test", "Windows", "2.0.0"))
+    assert "kept new version 2.0.0" in installers.check_one(src, H())
+    assert [v["version"] for v in installers.index()["again-test"]] == ["2.0.0"]
+
+
+def test_installer_partial_delete_and_unreadable_settings(c):
+    import installers
+    body = {"v": b"a1"}
+
+    class R:
+        def __init__(self, name):
+            self.headers = {"Content-Disposition": f'attachment; filename="{name}"'}
+            self.url = "http://x/" + name
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def raise_for_status(self): pass
+        def iter_content(self, n): yield body["v"] + self.url.encode()
+
+    class H:
+        def get(self, url, **k): return R(url.rsplit("/", 1)[1])
+
+    src = {"id": "two-files", "app": "Two Files", "os": "Linux", "kind": "github"}
+    import pytest as _pt
+    mp = _pt.MonkeyPatch()
+    try:
+        mp.setattr(installers, "_latest", lambda s, h: ("v1", [("a.tgz", "http://x/a.tgz"), ("b.tgz", "http://x/b.tgz")], [None, None]))
+        installers.check_one(src, H())
+        os.remove(os.path.join(M, "installers", "Two_Files", "Linux", "v1", "b.tgz"))
+        body["v"] = b"a2"
+        mp.setattr(installers, "_latest", lambda s, h: ("v2", [("a.tgz", "http://x/a.tgz"), ("b.tgz", "http://x/b.tgz")], [None, None]))
+        installers.check_one(src, H())
+        v1 = [v for v in installers.index()["two-files"] if v["version"] == "v1"][0]
+        assert [f["name"] for f in v1["files"]] == ["a.tgz"]          # the surviving file stays listed
+        assert c.get("/installers/file/" + v1["files"][0]["rel"]).status_code == 200
+        assert v1["partial"]
+        # upstream goes back to v1: the partial copy doesn't count as kept, so it is fetched whole again
+        mp.setattr(installers, "_latest", lambda s, h: ("v1", [("a.tgz", "http://x/a.tgz"), ("b.tgz", "http://x/b.tgz")], [None, None]))
+        body["v"] = b"a1"
+        assert "kept new version" in installers.check_one(src, H())
+    finally:
+        mp.undo()
+    # unreadable settings: the bulk check refuses, the page warns
+    saved = open(installers._settings_path()).read() if os.path.exists(installers._settings_path()) else None
+    open(installers._settings_path(), "w").write("{broken")
+    try:
+        r = c.post("/installers/check", data={"csrf": c.token}, follow_redirects=True)
+        assert b"couldn" in r.data and not installers.status()["running"]
+    finally:
+        if saved is None:
+            os.remove(installers._settings_path())
+        else:
+            open(installers._settings_path(), "w").write(saved)
+
+
+def test_installers_bionic_cline_opencode():
+    import installers
+    srv_app = Flask("fakevendors2")
+    blobs = {}
+
+    def blob(name):
+        return blobs.setdefault(name, os.urandom(500))
+
+    @srv_app.get("/repos/cline/cline/releases")
+    def cline_releases():
+        u = "http://127.0.0.1:18770/dl/"
+        return [{"tag_name": "desktop-v0.0.49", "assets": [
+                    {"name": "Cline_0.0.49_x64-setup.exe", "browser_download_url": u + "Cline_0.0.49_x64-setup.exe"},
+                    {"name": "Cline_0.0.49_amd64.deb", "browser_download_url": u + "Cline_0.0.49_amd64.deb"}]},
+                {"tag_name": "cli-v3.0.74", "assets": []},
+                {"tag_name": "v4.2.0-rc1", "prerelease": True, "assets": [
+                    {"name": "cline-4.2.0.vsix", "browser_download_url": u + "cline-4.2.0.vsix"}]},
+                {"tag_name": "v4.1.26", "assets": [
+                    {"name": "cline-4.1.26.vsix", "browser_download_url": u + "cline-4.1.26.vsix"}]}]
+
+    @srv_app.get("/repos/anomalyco/opencode/releases/latest")
+    def oc():
+        u = "http://127.0.0.1:18770/dl/"
+        names = ["opencode-windows-x64.zip", "opencode-windows-x64-baseline.zip", "opencode-linux-x64.tar.gz",
+                 "opencode-linux-x64-musl.tar.gz", "opencode-desktop-win-x64.exe", "opencode-desktop-win-x64.exe.blockmap",
+                 "opencode-desktop-linux-x86_64.AppImage", "opencode-desktop-linux-amd64.deb"]
+        return {"tag_name": "v1.19.4", "assets": [{"name": n, "browser_download_url": u + n} for n in names]}
+
+    @srv_app.get("/npm/cline/latest")
+    def npm():
+        return {"version": "3.0.74", "dist": {"tarball": "http://127.0.0.1:18770/dl/cline-3.0.74.tgz"}}
+
+    @srv_app.get("/dl/<name>")
+    def dl(name):
+        return Response(blob(name), headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    @srv_app.get("/bionic")
+    def bionic():
+        from flask import redirect as rd
+        return rd("/bionic/files/LM-Studio-Bionic-1.0.3-x64.exe")
+
+    @srv_app.get("/bionic/files/<name>")
+    def bionic_file(name):
+        return Response(blob(name))
+
+    srv = make_server("127.0.0.1", 18770, srv_app, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(installers, "GITHUB_API", "http://127.0.0.1:18770")
+        mp.setattr(installers, "NPM_REGISTRY", "http://127.0.0.1:18770/npm")
+        by = {s["id"]: dict(s) for s in installers.SOURCES}
+        by["bionic-win"]["url"] = "http://127.0.0.1:18770/bionic"
+        got = {}
+        for sid in ("bionic-win", "cline-vscode", "cline-desktop-win", "cline-desktop-linux", "cline-cli",
+                    "opencode-win", "opencode-linux", "opencode-desktop-win", "opencode-desktop-linux"):
+            installers.check_one(by[sid])
+            v = installers.index()[sid][0]
+            got[sid] = (v["version"], [f["name"] for f in v["files"]], v["files"][0]["rel"])
+        assert got["bionic-win"][:2] == ("1.0.3", ["LM-Studio-Bionic-1.0.3-x64.exe"])
+        assert got["bionic-win"][2].startswith("LM_Studio_Bionic/Windows/")
+        assert got["cline-vscode"][:2] == ("4.1.26", ["cline-4.1.26.vsix"])        # pre-release and other products skipped
+        assert got["cline-vscode"][2].startswith("Cline/VS_Code/")
+        assert got["cline-desktop-win"][:2] == ("0.0.49", ["Cline_0.0.49_x64-setup.exe"])
+        assert got["cline-desktop-linux"][1] == ["Cline_0.0.49_amd64.deb"]
+        assert got["cline-cli"][:2] == ("3.0.74", ["cline-3.0.74.tgz"])
+        assert got["opencode-win"][1] == ["opencode-windows-x64.zip"]
+        assert got["opencode-linux"][1] == ["opencode-linux-x64.tar.gz"]
+        assert got["opencode-desktop-win"][1] == ["opencode-desktop-win-x64.exe"]
+        assert got["opencode-desktop-linux"][1] == ["opencode-desktop-linux-x86_64.AppImage", "opencode-desktop-linux-amd64.deb"]
+        assert "already kept" in installers.check_one(by["cline-vscode"])
+    finally:
+        mp.undo()
+        srv.shutdown()
+
+
+def _fake_pe(ver=None, pad=b""):
+    """A tiny Windows .exe with (or without) a version resource."""
+    import struct as st
+    pe = 0x80
+    head = bytearray(0x200)
+    head[0:2] = b"MZ"
+    st.pack_into("<I", head, 0x3C, pe)
+    head[pe:pe + 4] = b"PE\0\0"
+    st.pack_into("<H", head, pe + 6, 1)        # one section
+    st.pack_into("<H", head, pe + 20, 0)       # no optional header
+    rsrc = bytearray(b"\0" * 64)
+    if ver:
+        a, b, c, d = ver
+        rsrc += st.pack("<6I", 0xFEEF04BD, 0x10000, (a << 16) | b, (c << 16) | d, (a << 16) | b, (c << 16) | d)
+    rsrc += pad
+    st.pack_into("<8sIIII", head, pe + 24, b".rsrc", len(rsrc), 0x1000, len(rsrc), len(head))
+    return bytes(head) + bytes(rsrc)
+
+
+def test_installers_folder_migration_and_import(c, monkeypatch):
+    import installers
+    old = os.path.join(M, "Installers")
+    new = os.path.join(M, "installers")
+    # v5.5 layout: the NAS app's own folder with a capital I
+    os.makedirs(os.path.join(old, "Old_App", "Windows", "1.0"), exist_ok=True)
+    open(os.path.join(old, "Old_App", "Windows", "1.0", "old.exe"), "wb").write(b"old")
+    os.makedirs(new, exist_ok=True)
+    open(os.path.join(old, "clash.txt"), "w").write("a")
+    open(os.path.join(new, "clash.txt"), "w").write("b")
+    left = installers.migrate_old_root()
+    assert left == ["Installers/clash.txt"]                       # name taken: left where it was
+    assert open(os.path.join(new, "Old_App", "Windows", "1.0", "old.exe"), "rb").read() == b"old"
+    assert open(os.path.join(old, "clash.txt")).read() == "a" and open(os.path.join(new, "clash.txt")).read() == "b"
+    os.remove(os.path.join(old, "clash.txt")); os.remove(os.path.join(new, "clash.txt"))
+    assert installers.migrate_old_root() == [] and not os.path.exists(old)
+
+    # the PC app's flat files in installers/
+    files = {
+        "LM-Studio-0.4.20-1-x64.exe": os.urandom(300),
+        "OllamaSetup.exe": _fake_pe((0, 40, 22, 0), os.urandom(50)),
+        "OllamaSetup (2026-07-03).exe": _fake_pe(None, os.urandom(50)),
+        "kimi_3.1.5.exe": os.urandom(100),
+        "Bionic-1.2.0-2-x64.exe": os.urandom(100),
+        "Cline_0.0.48_x64-setup.exe": os.urandom(100),
+        "OpenCode Desktop Installer.exe": _fake_pe((1, 19, 4, 0)),
+        "NVIDIA_app_v11.exe": os.urandom(80),
+        "notes.txt": b"not an installer",
+    }
+    for n, b in files.items():
+        open(os.path.join(new, n), "wb").write(b)
+    os.utime(os.path.join(new, "OllamaSetup (2026-07-03).exe"), (1783036800, 1783036800))   # 3 Jul 2026
+    open(os.path.join(new, "copy of kimi.exe"), "wb").write(files["kimi_3.1.5.exe"])           # same bytes twice
+    assert installers.import_folder() == 8
+    idx = installers.index()
+    ver = lambda sid: sorted(v["version"] for v in idx[sid] if v.get("imported"))
+    assert ver("lmstudio-win") == ["0.4.20-1"]
+    assert ver("ollama-win") == ["0.40.22", "2026-07-03"]          # from the exe's version info, else the file date
+    assert ver("kimi-win") == ["3.1.5"]                            # the copy with the same bytes isn't listed twice
+    assert ver("bionic-win") == ["1.2.0-2"]
+    assert ver("cline-desktop-win") == ["0.0.48"]
+    assert ver("opencode-desktop-win") == ["1.19.4"]
+    assert [f["name"] for v in idx["other"] for f in v["files"]] == ["NVIDIA_app_v11.exe"]
+    for n in files:                                                 # nothing moved or copied
+        assert os.path.isfile(os.path.join(new, n))
+    assert installers.import_folder() == 0                         # already looked at
+    r = c.get("/installers/file/OllamaSetup.exe")
+    assert r.status_code == 200 and r.data == files["OllamaSetup.exe"]
+    page = c.get("/installers").data
+    assert b"(installers folder)" in page and b"Kimi" in page and b"NVIDIA_app_v11.exe" in page
+
+    # an online check whose tag is v0.40.22 finds it already kept
+    src = next(s for s in installers.SOURCES if s["id"] == "ollama-win")
+    monkeypatch.setattr(installers, "_latest", lambda s, h: ("v0.40.22", [("OllamaSetup.exe", "http://x/o")], [None]))
+    assert "already kept" in installers.check_one(src)
+    # local-only apps are never checked online
+    monkeypatch.setattr(installers, "_run", lambda ids: (installers._state.update(running=False), seen.append(ids)))
+    seen = []
+    installers.start()
+    assert "kimi-win" not in seen[0] and "other" not in seen[0] and "claude-code-win" in seen[0]
+
+
+def test_installers_claude_code_and_chatgpt():
+    import installers
+    app2 = Flask("fakevendors3")
+    exe = os.urandom(400)
+
+    @app2.get("/cc/latest")
+    def cc_latest():
+        return "2.1.400\n"
+
+    @app2.get("/cc/2.1.400/manifest.json")
+    def cc_manifest():
+        return {"version": "2.1.400", "platforms": {"win32-x64": {"checksum": hashlib.sha256(exe).hexdigest()},
+                                                     "linux-x64": {"checksum": "0" * 64}}}
+
+    @app2.get("/cc/2.1.400/<plat>/<name>")
+    def cc_bin(plat, name):
+        return Response(exe)
+
+    @app2.get("/oai/<name>")
+    def oai(name):
+        return Response(name.encode() * 10)
+
+    srv = make_server("127.0.0.1", 18771, app2, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(installers, "CLAUDE_CODE_RELEASES", "http://127.0.0.1:18771/cc")
+        by = {s["id"]: dict(s) for s in installers.SOURCES}
+        assert "kept new version 2.1.400 (claude.exe)" in installers.check_one(by["claude-code-win"])
+        with pytest.raises(RuntimeError, match="SHA-256"):                 # bytes not matching the manifest are refused
+            installers.check_one(by["claude-code-linux"])
+        by["chatgpt-win"]["urls"] = ["http://127.0.0.1:18771/oai/ChatGPT-x64.msix", "http://127.0.0.1:18771/oai/ChatGPT-License.xml"]
+        installers.check_one(by["chatgpt-win"])
+        v = installers.index()["chatgpt-win"][0]
+        assert [f["name"] for f in v["files"]] == ["ChatGPT-x64.msix", "ChatGPT-License.xml"]
+        assert "already kept" in installers.check_one(by["chatgpt-win"])
+    finally:
+        mp.undo()
+        srv.shutdown()
+
+
+def test_installers_hermes_and_regroup(c):
+    import installers
+    base = os.path.join(M, "installers")
+    os.makedirs(base, exist_ok=True)
+    setup = _fake_pe((0, 0, 1, 0), pad=b"hermes")
+    open(os.path.join(base, "Hermes-Setup.exe"), "wb").write(setup)
+    open(os.path.join(base, "AI-Models-NAS-Sync-GUI (1).zip"), "wb").write(b"pc app zip")
+    # as v5.6 listed them: under Other installers
+    mp = pytest.MonkeyPatch()
+    mp.setattr(installers, "IMPORT_RULES", [r for r in installers.IMPORT_RULES if r[1] == "other"])
+    installers.import_folder()
+    mp.undo()
+    names = lambda sid: [f["name"] for v in installers.index().get(sid, []) for f in v["files"]]
+    assert "Hermes-Setup.exe" in names("other") and "AI-Models-NAS-Sync-GUI (1).zip" in names("other")
+    installers.import_folder()                                      # v5.7: moved to their own apps
+    assert "Hermes-Setup.exe" not in names("other") and "AI-Models-NAS-Sync-GUI (1).zip" not in names("other")
+    assert names("hermes-setup-win") == ["Hermes-Setup.exe"] and names("nas-sync-pc") == ["AI-Models-NAS-Sync-GUI (1).zip"]
+    assert installers.index()["hermes-setup-win"][0]["version"].startswith("0.0.1")
+    assert os.path.isfile(os.path.join(base, "Hermes-Setup.exe"))   # the file itself stays put
+    assert installers.import_folder() == 0
+
+    app2 = Flask("fakevendors4")
+    bundle = os.urandom(300)
+
+    @app2.get("/Hermes-Setup.exe")
+    def h_setup():
+        return Response(setup)
+
+    @app2.get("/stable.appinstaller")
+    def h_feed():
+        return Response('<?xml version="1.0" encoding="utf-8"?>'
+                        '<AppInstaller xmlns="http://schemas.microsoft.com/appx/appinstaller/2018" Version="2026.8192.2543.0"'
+                        ' Uri="http://127.0.0.1:18772/stable.appinstaller">'
+                        '<MainBundle Name="NousResearch.Hermes" Publisher="CN=x" Version="2026.8192.2543.0"'
+                        ' Uri="http://127.0.0.1:18772/HermesBundled-2026.8192.2543.0-win.msixbundle"/></AppInstaller>',
+                        mimetype="application/xml")
+
+    @app2.get("/bad.appinstaller")
+    def h_bad():
+        return Response('<AppInstaller><MainBundle Version="1.0.0.0" Uri="file:///etc/passwd"/></AppInstaller>')
+
+    @app2.get("/HermesBundled-2026.8192.2543.0-win.msixbundle")
+    def h_bundle():
+        return Response(bundle)
+
+    srv = make_server("127.0.0.1", 18772, app2, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        by = {s["id"]: dict(s) for s in installers.SOURCES}
+        by["hermes-setup-win"]["url"] = "http://127.0.0.1:18772/Hermes-Setup.exe"
+        assert "already kept" in installers.check_one(by["hermes-setup-win"])   # same bytes as the one in the folder
+        by["hermes-desktop-win"]["url"] = "http://127.0.0.1:18772/stable.appinstaller"
+        r = installers.check_one(by["hermes-desktop-win"])
+        assert "kept new version 2026.8192.2543.0 (HermesBundled-2026.8192.2543.0-win.msixbundle)" in r
+        assert os.path.isfile(os.path.join(base, "Hermes_Desktop", "Windows", "2026.8192.2543.0",
+                                           "HermesBundled-2026.8192.2543.0-win.msixbundle"))
+        assert "already kept" in installers.check_one(by["hermes-desktop-win"])
+        by["hermes-desktop-win"]["url"] = "http://127.0.0.1:18772/bad.appinstaller"
+        with pytest.raises(RuntimeError, match="appinstaller"):
+            installers.check_one(by["hermes-desktop-win"])
+        tabs = installers.tabs(installers.listing())
+        names = [t["name"] for t in tabs]
+        assert names[:3] == ["LM Studio", "Ollama", "ComfyUI"] and "Hermes" in names and "NAS Sync PC app" in names
+        h = next(t for t in tabs if t["name"] == "Hermes")
+        assert [i["id"] for i in h["items"]] == ["hermes-desktop-win", "hermes-setup-win", "hermes-agent-src"]
+        assert h["slug"] == "tab-hermes"
+        page = c.get("/installers").data
+        assert b'href="#tab-hermes"' in page and b'<section class="tabpane" id="tab-hermes">' in page
+        assert b'id="tab-kimi"' in page or not installers.index().get("kimi-win")
+        lib = c.get("/library").data
+        for pane in (b"tab-lms", b"tab-ollama", b"tab-comfy", b"tab-hf", b"complete", b"duplicates"):
+            assert b'<section class="tabpane" id="' + pane + b'">' in lib and b'data-tab="' + pane + b'"' in lib
+    finally:
+        srv.shutdown()
+
+
+def test_queue_lists_every_waiting_job(c, monkeypatch, tmp_path):
+    """A long queue: every queued file is listed (in download order) and counted, not only the newest 200."""
+    import jobs
+    monkeypatch.setattr(jobs, "DB_PATH", str(tmp_path / "q.db"))
+    monkeypatch.setattr(jobs._wake, "set", lambda: None)            # keep the workers away from this queue
+    jobs.init()
+    big = lambda repo, n: [{"path": f"model-{i:05d}.safetensors", "dest": f"/models/x/{repo}/{i}", "size": 10,
+                            "sha256": None} for i in range(1, n + 1)]
+    with jobs._db() as con:                                         # one finished job, older than the rest
+        con.execute("INSERT INTO jobs (batch, repo, revision, path, dest, target, size, created, updated, status, done)"
+                    " VALUES ('b','old/one','main','a','/models/x/old/a','lms',5,0,0,'done',5)")
+    assert jobs.add("b1", "moonshotai/Kimi", "main", big("kimi", 96), "lms") == 96
+    assert jobs.add("b2", "deepseek-ai/DeepSeek", "main", big("ds", 92), "lms") == 92
+    assert jobs.add("b3", "zai-org/GLM", "main", big("glm", 141), "lms") == 141
+    js = jobs.listing()
+    queued = [j for j in js if j["status"] == "queued"]
+    assert len(queued) == 329 and queued[0]["repo"] == "moonshotai/Kimi" and queued[-1]["repo"] == "zai-org/GLM"
+    assert js[-1]["status"] == "done"                               # finished jobs come after the queue
+    d = c.get("/api/jobs").get_json()
+    assert d["left"] == 3290
+    assert [(m["repo"], m["files"]) for m in d["models"]] == [("moonshotai/Kimi", 96), ("deepseek-ai/DeepSeek", 92), ("zai-org/GLM", 141)]
+
+
+def test_colibri_test_folder_and_installer(c):
+    """Colibri test: files go to Colibri_test/owner/name, apart from the archive, and show in their own Library tab."""
+    import installers
+    c.post("/jobs/clear", data={"csrf": c.token})
+    c.post("/queue", data={"csrf": c.token, "repo": "acme/model", "target": "colibri", "file": ["config.json"]})
+    js = wait_jobs()
+    assert js[0]["status"] in ("done", "linked", "skipped"), js
+    assert os.path.isfile(os.path.join(M, "Colibri_test", "acme", "model", "config.json"))
+    lib = c.get("/library?refresh=1").data
+    assert b'id="tab-colibri"' in lib and b"justvugg.github.io/colibri" in lib
+    page = c.post("/browse", data={"csrf": c.token, "repo": "acme/model"}).data
+    assert b'value="colibri"' in page and b'id="colibrinote"' in page
+    by = {s["id"]: s for s in installers.SOURCES}
+    assert by["colibri-win"]["repo"] == "JustVugg/colibri" and by["colibri-linux"]["kind"] == "github"
+    rules = [(re.compile(p, re.I), sid) for p, sid in installers.IMPORT_RULES]
+    pick = lambda n: next(sid for rx, sid in rules if rx.search(n))
+    assert pick("colibri-v2.4.0-windows-x86_64-cuda.zip") == "colibri-win"
+    assert pick("colibri-v2.4.0-linux-x86_64.tar.gz") == "colibri-linux"
+    assert "Colibri" in [t["name"] for t in installers.tabs(installers.listing())]
+
+
+def test_colibri_release_needs_its_archive_and_imports_dont_block(monkeypatch):
+    import installers
+    app2 = Flask("fakegh5")
+    state = {"assets": ["SHA256SUMS.txt"]}
+    blob = {"colibri-v9.9.0-linux-x86_64.tar.gz": os.urandom(200), "SHA256SUMS.txt": b"sums"}
+
+    @app2.get("/repos/JustVugg/colibri/releases/latest")
+    def latest():
+        return {"tag_name": "v9.9.0", "assets": [{"name": n, "browser_download_url": f"http://127.0.0.1:18773/dl/{n}",
+                                                  "digest": "sha256:" + hashlib.sha256(blob[n]).hexdigest()}
+                                                 for n in state["assets"]]}
+
+    @app2.get("/dl/<name>")
+    def dl(name):
+        return Response(blob[name])
+
+    srv = make_server("127.0.0.1", 18773, app2, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(installers, "GITHUB_API", "http://127.0.0.1:18773")
+        src = next(s for s in installers.SOURCES if s["id"] == "colibri-linux")
+        with pytest.raises(RuntimeError, match="no file matching"):        # checksum file only: nothing kept
+            installers.check_one(src)
+        assert not installers.index().get("colibri-linux")
+        # one archive of the release already in the installers folder
+        base = os.path.join(M, "installers")
+        os.makedirs(base, exist_ok=True)
+        open(os.path.join(base, "colibri-v9.9.0-linux-x86_64.tar.gz"), "wb").write(b"local copy")
+        installers.import_folder()
+        assert [v["version"] for v in installers.index()["colibri-linux"]] == ["9.9.0"]
+        state["assets"] = ["colibri-v9.9.0-linux-x86_64.tar.gz", "SHA256SUMS.txt"]
+        r = installers.check_one(src)
+        assert "kept new version" in r, r                               # the imported file doesn't stand in for the release
+        v = installers.index()["colibri-linux"][0]
+        assert sorted(f["name"] for f in v["files"]) == ["SHA256SUMS.txt", "colibri-v9.9.0-linux-x86_64.tar.gz"]
+        assert "already kept" in installers.check_one(src)
+    finally:
+        srv.shutdown()
+
+
+def _damage(path, at=0):
+    """Flip one byte but keep the file's size and date, as a disk error would."""
+    st = os.stat(path)
+    with open(path, "r+b") as f:
+        f.seek(at)
+        b = f.read(1)
+        f.seek(at)
+        f.write(bytes([b[0] ^ 0xFF]))
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+
+def _verify(c, action="all"):
+    c.post("/library/verify", data={"csrf": c.token, "action": action})
+    wait_for(lambda: not integrity.status()["running"], timeout=20)
+    return integrity.status()
+
+
+def test_checksums_find_damage_and_download_again(c):
+    c.post("/jobs/clear", data={"csrf": c.token})
+    c.post("/queue", data={"csrf": c.token, "repo": "acme/model", "target": "hf", "file": ["model-Q4_K_M.gguf"]})
+    wait_jobs()
+    rel = "HuggingFace/acme/model/model-Q4_K_M.gguf"
+    full = os.path.join(M, *rel.split("/"))
+    r = integrity.problem(rel) or dict(integrity._db().execute("SELECT * FROM files WHERE path=?", (rel,)).fetchone())
+    assert r["kind"] == "sha256" and r["status"] == "ok" and r["expect"] == hashlib.sha256(BIG).hexdigest()
+    # a PC copy: its first check becomes the reference; a rewrite (new date) is fine; damage is caught
+    pc = os.path.join(M, "LM_Studio", "models", "pcmodel", "x", "w.gguf")
+    os.makedirs(os.path.dirname(pc), exist_ok=True)
+    open(pc, "wb").write(b"P" * 3000)
+    blob = os.path.join(M, "Ollama", "models", "blobs", "sha256-" + hashlib.sha256(b"blob").hexdigest())
+    os.makedirs(os.path.dirname(blob), exist_ok=True)
+    open(blob, "wb").write(b"blob")
+    mine = {rel, "LM_Studio/models/pcmodel/x/w.gguf", "Ollama/models/blobs/" + os.path.basename(blob)}
+    others = lambda st: {p["path"] for p in st["problems"]} - mine   # fake files other tests left behind
+    s = _verify(c)
+    before = others(s)
+    assert not {p["path"] for p in s["problems"]} & mine, s["problems"]
+    assert s["counts"].get("ok", 0) >= 3
+    open(pc, "wb").write(b"Q" * 3000)
+    os.utime(pc, (time.time() + 5, time.time() + 5))
+    s = _verify(c)
+    assert not {p["path"] for p in s["problems"]} & mine and s["result"]["counts"].get("changed") == 1
+    _damage(pc)
+    _damage(full, at=12345)
+    open(blob, "wb").write(b"BLOB")
+    s = _verify(c)
+    probs = {p["path"]: p for p in s["problems"]}
+    assert probs["LM_Studio/models/pcmodel/x/w.gguf"]["status"] == "bad"
+    assert probs[rel]["status"] == "bad" and probs[rel]["repo"] == "acme/model"
+    assert probs[_rel_blob := "Ollama/models/blobs/" + os.path.basename(blob)]["status"] in ("bad", "mismatch")
+    # "what's due" skips files checked recently, but problems stay listed
+    s = _verify(c, "due")
+    assert s["result"]["counts"] == {} and {p["path"] for p in s["problems"]} - before == mine
+    page = c.get("/library").data
+    assert b"Checksums" in page and b"1 failed" in page and b"Download again" in page
+    assert b"failed the checksum check" in page
+    # download again: the damaged copy is kept under a new name, and the new copy is verified
+    c.post("/library/verify/redownload", data={"csrf": c.token, "path": rel})
+    wait_jobs()
+    kept = [n for n in os.listdir(os.path.dirname(full)) if n.startswith("model-Q4_K_M.gguf.damaged-")]
+    assert len(kept) == 1
+    assert open(full, "rb").read() == BIG
+    assert integrity.problem(rel) is None
+    s = _verify(c)
+    assert rel not in {p["path"] for p in s["problems"]}
+    # files without a Hugging Face source can't be downloaded again
+    c.post("/library/verify/redownload", data={"csrf": c.token, "path": "LM_Studio/models/pcmodel/x/w.gguf"})
+    assert open(pc, "rb").read() != b"Q" * 3000            # untouched
+    # nothing outside Local_AI_models
+    assert c.post("/library/verify/redownload", data={"csrf": c.token, "path": "../etc/passwd"}).status_code in (302, 400)
+
+
+def test_checksums_use_hf_files_json_and_schedule(c):
+    base = os.path.join(M, "LM_Studio", "models", "old", "dl")
+    os.makedirs(base, exist_ok=True)
+    good, bad = b"G" * 2000, b"B" * 2000
+    open(os.path.join(base, "good.gguf"), "wb").write(good)
+    open(os.path.join(base, "bad.gguf"), "wb").write(bad)
+    json.dump([lfs_entry("good.gguf", good), lfs_entry("bad.gguf", b"X" * 2000), {"type": "directory", "path": "d"}],
+              open(os.path.join(base, "HF_FILES.json"), "w"))
+    s = _verify(c)
+    probs = {p["path"]: p for p in s["problems"]}
+    assert probs["LM_Studio/models/old/dl/bad.gguf"]["status"] == "mismatch"
+    assert "LM_Studio/models/old/dl/good.gguf" not in probs
+    assert "HF_FILES.json" in probs["LM_Studio/models/old/dl/bad.gguf"]["source"]
+    page = c.get("/library").data.decode()
+    assert "old/dl" in page and "1 failed" in page
+    c.post("/library/verify/settings", data={"csrf": c.token, "auto": "1", "days": "14", "at": "9:05"})
+    assert integrity.settings()["days"] == 14 and integrity.settings()["at"] == "09:05" and integrity.settings()["auto"]
+    c.post("/library/verify/settings", data={"csrf": c.token, "days": "30", "at": "25:00"})
+    assert integrity.settings()["at"] == "09:05"           # bad time: not saved
+    c.post("/library/verify/settings", data={"csrf": c.token, "days": "30", "at": "10:00"})
+    assert integrity.settings()["auto"] is False
+    assert c.get("/api/verify").get_json()["running"] is False
+
+
+def test_checksum_review_fixes(c, monkeypatch):
+    c.post("/jobs/clear", data={"csrf": c.token})
+    c.post("/queue", data={"csrf": c.token, "repo": "acme/model", "target": "hf", "file": ["model-Q4_K_M.gguf"]})
+    wait_jobs()
+    rel = "HuggingFace/acme/model/model-Q4_K_M.gguf"
+    full = os.path.join(M, *rel.split("/"))
+    twin = os.path.join(M, "LM_Studio", "models", "acme", "twin", "model-Q4_K_M.gguf")
+    os.makedirs(os.path.dirname(twin), exist_ok=True)
+    open(twin, "wb").write(BIG)
+    dedup.sha256_of(twin)                                  # dedup has the good checksum cached
+    _verify(c)
+    # the same damage on both copies (as after Store once, where they share data)
+    _damage(full, at=999)
+    _damage(twin, at=999)
+    s = _verify(c)
+    assert {rel, "LM_Studio/models/acme/twin/model-Q4_K_M.gguf"} <= {p["path"] for p in s["problems"]}
+    # Download again must fetch from Hugging Face, not reflink the damaged twin back by its cached checksum
+    monkeypatch.setattr(dedup, "_ficlone", lambda a, b: __import__("shutil").copyfile(a, b))
+    monkeypatch.setitem(dedup._supported, "value", True)
+    dedup.invalidate()
+    c.post("/library/verify/redownload", data={"csrf": c.token, "path": rel})
+    js = wait_jobs()
+    assert [j for j in js if j["dest"] == full][0]["status"] == "done"
+    assert open(full, "rb").read() == BIG
+    # a download that reused a copy on the NAS ("linked") isn't recorded as checked
+    c.post("/jobs/clear", data={"csrf": c.token})
+    open(twin, "wb").write(BIG)
+    dedup.invalidate()
+    c.post("/queue", data={"csrf": c.token, "repo": "acme/model", "target": "colibri", "file": ["model-Q4_K_M.gguf"]})
+    js = wait_jobs()
+    assert js[0]["status"] == "linked", js
+    r = dict(integrity._db().execute("SELECT * FROM files WHERE path=?",
+                                     ("Colibri_test/acme/model/model-Q4_K_M.gguf",)).fetchone())
+    assert r["status"] is None and r["checked"] is None and r["kind"] == "sha256"
+    # Download again when the file is already queued: nothing renamed
+    _damage(full, at=5)
+    _verify(c)
+    monkeypatch.setattr(jobs, "busy", lambda d: True)
+    r = c.post("/library/verify/redownload", data={"csrf": c.token, "path": rel}, follow_redirects=True)
+    assert b"already in the download queue" in r.data and os.path.exists(full)
+    # ... or when queueing adds nothing: the file is put back
+    monkeypatch.setattr(jobs, "busy", lambda d: False)
+    monkeypatch.setattr(jobs, "add", lambda *a, **k: 0)
+    before = set(os.listdir(os.path.dirname(full)))
+    r = c.post("/library/verify/redownload", data={"csrf": c.token, "path": rel}, follow_redirects=True)
+    assert b"left as it was" in r.data and os.path.exists(full)
+    assert integrity.problem(rel)["status"] == "bad"
+    assert set(os.listdir(os.path.dirname(full))) == before
+    # an empty or unmounted share doesn't wipe the records
+    n = integrity._db().execute("SELECT COUNT(*) FROM files").fetchone()[0]
+    empty = tempfile.mkdtemp()
+    monkeypatch.setattr(integrity, "MODELS_ROOT", empty)
+    s = _verify(c)
+    assert "is the share mounted" in (s["error"] or "")
+    assert integrity._db().execute("SELECT COUNT(*) FROM files").fetchone()[0] == n
+
+
+def test_checksum_problem_file_deleted_by_hand(c, monkeypatch):
+    c.post("/jobs/clear", data={"csrf": c.token})
+    c.post("/queue", data={"csrf": c.token, "repo": "acme/model", "target": "hf", "file": ["sub/model-Q8_0.gguf"]})
+    wait_jobs()
+    rel = "HuggingFace/acme/model/sub/model-Q8_0.gguf"
+    full = os.path.join(M, *rel.split("/"))
+    _damage(full)
+    _verify(c)
+    assert integrity.problem(rel)["status"] == "bad"
+    # put back keeps the finding and the size/date it was found with
+    monkeypatch.setattr(jobs, "add", lambda *a, **k: 0)
+    c.post("/library/verify/redownload", data={"csrf": c.token, "path": rel})
+    p = integrity.problem(rel)
+    assert p["status"] == "bad" and p["mtime"] == os.stat(full).st_mtime
+    monkeypatch.undo()
+    # deleted by hand: listed as gone, can be dismissed, and Download again doesn't crash
+    os.remove(full)
+    _verify(c)
+    assert "no longer on the NAS" in integrity.problem(rel)["note"]
+    assert b"Dismiss" in c.get("/library").data
+    r = c.post("/library/verify/redownload", data={"csrf": c.token, "path": rel}, follow_redirects=True)
+    assert r.status_code == 200 and b"Queued" in r.data
+    wait_jobs()
+    assert os.path.exists(full)
+    _damage(full)
+    _verify(c)
+    os.remove(full)
+    c.post("/library/verify/dismiss", data={"csrf": c.token, "path": rel})
+    assert integrity.problem(rel) is None
+
+
+def test_nvidia_drivers_and_nvdriver_archive(monkeypatch, c):
+    import installers
+    app2 = Flask("fakenv")
+    run = os.urandom(300)
+    exe = os.urandom(400)
+    tar = os.urandom(150)
+    state = {"url": "http://127.0.0.1:18774/Windows/581.80/581.80-desktop-win10-win11-64bit-international-dch-whql.exe"}
+
+    @app2.get("/XFree86/Linux-x86_64/latest.txt")
+    def latest_txt():
+        return "580.105.08 580.105.08/NVIDIA-Linux-x86_64-580.105.08.run\n"
+
+    @app2.get("/XFree86/Linux-x86_64/580.105.08/NVIDIA-Linux-x86_64-580.105.08.run")
+    def run_file():
+        return Response(run)
+
+    @app2.get("/lookup")
+    def lookup():
+        return {"Success": "1", "IDS": [{"downloadInfo": {"Success": "1", "Version": "581.80",
+                                                          "DownloadURL": state["url"].replace("/", "%2F")}}]}
+
+    @app2.get("/Windows/581.80/<name>")
+    def win(name):
+        return Response(exe)
+
+    @app2.get("/repos/nvdriver/nvdriver/releases/latest")
+    def nvd():
+        return {"tag_name": "v0.2.0", "assets": [], "tarball_url": "http://127.0.0.1:18774/tar/v0.2.0"}
+
+    @app2.get("/tar/v0.2.0")
+    def nvd_tar():
+        return Response(tar)
+
+    srv = make_server("127.0.0.1", 18774, app2, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(installers, "NVIDIA_LINUX", "http://127.0.0.1:18774/XFree86/Linux-x86_64")
+        monkeypatch.setattr(installers, "NVIDIA_WIN_LOOKUP", "http://127.0.0.1:18774/lookup?func=DriverManualLookup")
+        monkeypatch.setattr(installers, "GITHUB_API", "http://127.0.0.1:18774")
+        src = {s["id"]: s for s in installers.SOURCES}
+        assert "kept new version" in installers.check_one(src["nvidia-linux"])
+        assert "kept new version" in installers.check_one(src["nvidia-win"])
+        assert "kept new version" in installers.check_one(src["nvdriver-linux"])
+        idx = installers.index()
+        assert idx["nvidia-linux"][0]["version"] == "580.105.08"
+        assert idx["nvidia-linux"][0]["files"][0]["name"] == "NVIDIA-Linux-x86_64-580.105.08.run"
+        assert idx["nvidia-win"][0]["version"] == "581.80"
+        assert idx["nvidia-win"][0]["files"][0]["sha256"] == hashlib.sha256(exe).hexdigest()
+        assert idx["nvdriver-linux"][0]["files"][0]["name"] == "nvdriver-v0.2.0.tar.gz"
+        assert "already kept" in installers.check_one(src["nvidia-win"])
+        # a lookup that points anywhere but NVIDIA (or an odd file) is refused
+        state["url"] = "https://evil.example.com/581.81.exe"
+        with pytest.raises(RuntimeError, match="NVIDIA"):
+            installers.check_one(src["nvidia-win"])
+        names = [t["name"] for t in installers.tabs(installers.listing())]
+        assert "NVIDIA driver" in names and "nvdriver (experimental)" in names
+        page = c.get("/installers").data
+        assert b"Experimental." in page and b"nothing in this app or its scripts installs it" in page
+        rule = lambda n: next(sid for pat, sid in installers.IMPORT_RULES if re.search(pat, n))
+        assert rule("581.80-desktop-win10-win11-64bit-international-dch-whql.exe") == "nvidia-win"
+        assert rule("NVIDIA-Linux-x86_64-580.105.08.run") == "nvidia-linux"
+    finally:
+        srv.shutdown()
+
+
+def test_servers_and_fits_on(c):
+    import servers
+    # seeded with the examples until something is saved
+    names = [s["name"] for s in servers.load()]
+    assert names == ["GPU-SERVER", "DESKTOP"]
+    data = next(s for s in servers.load() if s["name"] == "GPU-SERVER")
+    G = servers.GIB
+    assert servers.fit(18 * G, data) == 3                         # one 3090
+    assert servers.label(3, 30 * G, data) == "GPU (split over 2)"  # both 3090s
+    assert servers.fit(120 * G, data) == 2                        # 48 GB VRAM + 96 GB of RAM
+    assert servers.fit(800 * G, data) == 1                        # Colibri from the 5 TB SSD
+    assert servers.fit(6000 * G, data) == 0
+    assert servers.fit(1 * G, {"name": "x", "gpus": [], "ram_gb": 0}) is None   # no specs yet
+    # quants: split parts add up, mmproj is left out, safetensors shards are one variant
+    v = dict(servers.variants([("m-Q4_K_M-00001-of-00002.gguf", 10 * G), ("m-Q4_K_M-00002-of-00002.gguf", 10 * G),
+                               ("m-Q8_0.gguf", 40 * G), ("mmproj-F16.gguf", G),
+                               ("model-00001-of-00002.safetensors", 60 * G), ("model-00002-of-00002.safetensors", 60 * G)]))
+    assert v == {"Q4_K_M": 20 * G, "Q8_0": 40 * G, "weights": 120 * G}
+    b = servers.best(list(v.items()), data)
+    assert b[0] == 3 and b[1] == "Q8_0"                           # the biggest quant that still runs on the GPUs
+    # Servers page: edit, add, validation, remove
+    page = c.get("/servers").data.decode()
+    assert "examples" in page and "DESKTOP" in page
+    r = c.post("/servers/save", data={"csrf": c.token, "old_name": "DESKTOP", "name": "DESKTOP", "gpus": "RTX 4090, 24",
+                                      "ram_gb": "64", "ssd_gb": "2000"}, follow_redirects=True)
+    assert b"Saved DESKTOP" in r.data
+    roc = next(s for s in servers.load() if s["name"] == "DESKTOP")
+    assert roc["gpus"] == [{"name": "RTX 4090", "vram_gb": 24}] and roc["ram_gb"] == 64
+    r = c.post("/servers/save", data={"csrf": c.token, "name": "Tiny", "gpus": "Arc A380 6GB\nbad line", "ram_gb": "16"},
+               follow_redirects=True)
+    assert b"Not saved" in r.data and "Tiny" not in [s["name"] for s in servers.load()]
+    c.post("/servers/save", data={"csrf": c.token, "name": "Tiny", "gpus": "Arc A380 6GB", "ram_gb": "16"})
+    assert next(s for s in servers.load() if s["name"] == "Tiny")["gpus"][0]["vram_gb"] == 6
+    r = c.post("/servers/save", data={"csrf": c.token, "name": "gpu-server", "ram_gb": "1"}, follow_redirects=True)
+    assert b"already a server" in r.data
+    c.post("/servers/delete", data={"csrf": c.token, "name": "Tiny"})
+    assert "Tiny" not in [s["name"] for s in servers.load()]
+    # Library: each model says where it fits
+    d = os.path.join(M, "LM_Studio", "models", "fit", "m")
+    os.makedirs(d, exist_ok=True)
+    open(os.path.join(d, "m-Q4_K_M.gguf"), "wb").write(b"x" * 1000)
+    library.invalidate()
+    page = c.get("/library").data.decode()
+    assert "Fits on" in page and 'id="fitserver"' in page and "fits.js" in page
+    assert re.search(r'data-fit="[^"]*GPU-SERVER:3[^"]*"><td class="mono">fit/m</td>', page)
+    # the Hugging Face file list too, per quant (all its parts)
+    r = c.post("/browse", data={"csrf": c.token, "repo": "acme/model"})
+    page = r.data.decode()
+    assert "Fits on (whole quant)" in page and re.search(r'data-p="model-q4_k_m.gguf" data-fit="[^"]*DESKTOP:3', page)
+    assert 'data-p="readme.md" data-nofit="1"' in page
+
+
+def test_review_fixes_servers_json_and_weight_formats(c):
+    import servers
+    G = servers.GIB
+    # .safetensors and pytorch_model*.bin in one folder are two copies, not one bigger model
+    v = dict(servers.variants([("model-00001-of-00002.safetensors", 10 * G), ("model-00002-of-00002.safetensors", 10 * G),
+                               ("pytorch_model-00001-of-00002.bin", 10 * G), ("pytorch_model-00002-of-00002.bin", 10 * G)]))
+    assert v == {"weights": 20 * G, "weights (.bin)": 20 * G}
+    # a servers.json that can't be read is kept aside, an error shows, and the specs aren't silently replaced
+    c.post("/servers/save", data={"csrf": c.token, "old_name": "DESKTOP", "name": "DESKTOP", "gpus": "RTX 5060 Ti, 16", "ram_gb": "48"})
+    good = open(servers.PATH).read()
+    open(servers.PATH, "w").write(good[:-5])            # truncated by hand
+    page = c.get("/servers").data.decode()
+    assert "couldn" in page and "servers.json.bad-" in page
+    assert "couldn" in c.get("/servers").data.decode()      # still shown on the next visit, until a save
+    assert any(n.startswith("servers.json.bad-") for n in os.listdir(os.path.dirname(servers.PATH)))
+    # one bad entry is skipped, the others are kept
+    data = json.loads(good)
+    data[0]["ram_gb"] = -5
+    json.dump(data, open(servers.PATH, "w"))
+    items = servers.load()
+    assert data[0]["name"] not in [s["name"] for s in items] and len(items) == len(data) - 1
+    assert "Skipped" in servers.error()
+    json.dump(json.loads(good), open(servers.PATH, "w"))
+    assert servers.error() == "" or servers.load() and servers.error() == ""
+    # nvdriver: source only, no prebuilt drivers
+    import installers
+    for s in installers.SOURCES:
+        if s["id"].startswith("nvdriver"):
+            assert s["assets"] == [] and s["source_tarball"]
+
+
+def test_fits_quant_labels_and_draft_heads():
+    import servers
+    G = servers.GIB
+    q = servers._quant
+    assert q("Model-i1-IQ2_XXS.gguf") == "IQ2_XXS" and q("x-UD-q4_k_xl.gguf") == "UD-Q4_K_XL"
+    assert q("x-Q4_0_4_8.gguf") == "Q4_0_4_8" and q("y.TQ1_0.gguf") == "TQ1_0" and q("QwQ-32B-Q8_0.gguf") == "Q8_0"
+    assert q("gpt-oss-120b-MXFP4_MOE.gguf") == "MXFP4_MOE" and q("Qwen3-8B.gguf") == ""
+    srv = [{"name": "GPU-SERVER", "gpus": [{"name": "RTX 5060 Ti", "vram_gb": 16}], "ram_gb": 32, "ssd_gb": 1000}]
+    # no quant tag: a short "?" label, the full name kept for the tooltip
+    s = servers.summary(servers.variants([("Qwen3-8B.gguf", 5 * G)]), srv)["GPU-SERVER"]
+    assert s["variant"] == "?" and s["full"] == "Qwen3-8B" and s["rank"] == 3
+    # an MTP head far smaller than its 27B model: draft/aux only, never "fits"
+    name = "Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-FastMTP-32K.gguf"
+    s = servers.summary(servers.variants([(name, int(0.86 * G))]), srv)["GPU-SERVER"]
+    assert s["aux"] and s["rank"] == 0 and s["full"] == name[:-5]
+    assert servers.attr({"GPU-SERVER": s}) == "GPU-SERVER:0"
+    assert servers.summary(servers.variants([("tiny-EAGLE3-Q8_0.gguf", 40 * G)]), srv)["GPU-SERVER"]["aux"]
+    # draft *models* are complete small models, not heads
+    assert not servers._aux("Qwen3-0.6B-Draft-Q8_0.gguf", G // 2)
+    assert not servers._aux("qwen2.5-coder-0.5b-instruct-draft-q4_k_m.gguf", G // 2)
+    # a full GGUF that keeps its MTP layers is still the model; a head next to the full model doesn't hide it
+    assert not servers.summary(servers.variants([("GLM-5-355B-MTP-Q4_K_M.gguf", 200 * G)]), srv)["GPU-SERVER"].get("aux")
+    s = servers.summary(servers.variants([("m-27B-MTP.gguf", int(0.8 * G)), ("m-27B-Q4_K_M.gguf", 16 * G)]), srv)["GPU-SERVER"]
+    assert s["variant"] == "Q4_K_M" and not s.get("aux")
+    # the Library shows the short chip
+    import os, library
+    from flask import render_template_string
+    import main
+    with main.app.test_request_context():
+        html = render_template_string('{% set fits = f %}{% include "_fitcell.html" %}',
+                                      f=servers.summary(servers.variants([(name, int(0.86 * G))]), srv))
+    assert "draft/aux only" in html and "FastMTP-32K" in html and "GPU-SERVER GPU" not in html
+
+
+def test_missing_files_flags_draft_only_folder(c):
+    import completeness, sends, servers, library
+    d = os.path.join(M, "LM_Studio", "models", "HauhauCS", "Qwen3.8-27B-MTP-GGUF")
+    os.makedirs(d, exist_ok=True)
+    head = os.path.join(d, "Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-FastMTP-32K.gguf")
+    with open(head, "wb") as f:
+        f.truncate(900 * 1024 * 1024)          # sparse: 0.9 GB for a 27B model
+    assert not completeness.is_main_gguf(head, os.path.getsize(head))
+    assert completeness.is_main_gguf("GLM-5-355B-MTP-Q4_K_M-00001-of-00009.gguf", 50 * servers.GIB)  # a part of a big file
+    r = completeness._check_weights_folder("lms", "HauhauCS/Qwen3.8-27B-MTP-GGUF", d, None, {}, set(), False)
+    assert r and "no main weights" in r["missing"][0] and "draft or MTP head" in r["missing"][0]
+    cat = sends.catalog()["lms"]
+    assert next(m for m in cat if m["key"] == "HauhauCS/Qwen3.8-27B-MTP-GGUF")["incomplete"]
+    library.invalidate()
+    page = c.get("/library").data.decode()
+    assert "GPU</span> fits in GPU memory" in page and "+RAM</span> needs GPU and system RAM" in page
+    os.remove(head)
+
+
+def test_pause_all_and_resume_all(c, monkeypatch):
+    monkeypatch.setattr(hub, "CHUNK", 64 * 1024)
+    c.post("/jobs/clear", data={"csrf": c.token})
+    base = os.path.join(M, "HuggingFace", "acme", "slow")
+    for leftover in ("slow.gguf", "slow2.gguf"):
+        for ext in ("", ".part"):
+            if os.path.exists(os.path.join(base, leftover + ext)):
+                os.remove(os.path.join(base, leftover + ext))
+
+    def slow():
+        return {j["path"]: j for j in jobs.listing() if j["repo"] == "acme/slow"}
+    c.post("/queue", data={"csrf": c.token, "repo": "acme/slow", "target": "hf", "file": ["slow.gguf", "slow2.gguf"]})
+    wait_for(lambda: any(j["status"] == "running" and j["done"] > 0 for j in slow().values()))
+    assert b"Pause all" in c.get("/").data
+    r = c.post("/downloads/pause", data={"csrf": c.token, "action": "pause"}, follow_redirects=True)
+    assert b"All downloads paused" in r.data and b"Resume all" in r.data and jobs.paused()
+    # the running file goes back to the queue with its partial file; nothing else starts
+    wait_for(lambda: all(j["status"] == "queued" for j in slow().values()))
+    assert os.path.exists(os.path.join(base, "slow.gguf.part"))
+    assert c.get("/api/jobs").json["paused"] is True
+    time.sleep(1.5)
+    assert all(j["status"] == "queued" for j in slow().values())
+    # a file stopped by hand while paused is restarted by Resume all too
+    jid = slow()["slow2.gguf"]["id"]
+    with jobs._db() as con:
+        con.execute("UPDATE jobs SET status='cancelled' WHERE id=?", (jid,))
+    r = c.post("/downloads/pause", data={"csrf": c.token, "action": "resume"}, follow_redirects=True)
+    assert b"Downloads resumed, including 1 file(s)" in r.data and not jobs.paused()
+    assert all(j["status"] == "done" for j in wait_jobs(30) if j["repo"] == "acme/slow")
+    with open(os.path.join(base, "slow.gguf"), "rb") as f:
+        assert f.read() == SLOW
+    c.post("/jobs/clear", data={"csrf": c.token})
+
+
+def test_finished_tab_per_model_and_clear(c):
+    wait_jobs()
+    with jobs._db() as con:
+        con.execute("DELETE FROM jobs")     # earlier tests leave failed jobs behind
+        now = time.time()
+        for repo, path, st in [("acme/a", "a1.gguf", "done"), ("acme/a", "a2.gguf", "linked"), ("acme/b", "b1.gguf", "done"),
+                               ("acme/b", "b2.gguf", "failed"), ("acme/c", "c1.gguf", "cancelled")]:
+            con.execute("""INSERT INTO jobs (batch, repo, revision, path, dest, target, size, status, done, created, updated)
+                VALUES ('t', ?, 'main', ?, ?, 'hf', 10, ?, 10, ?, ?)""", (repo, path, "/nowhere/" + path, st, now, now))
+    d = c.get("/api/jobs").json
+    fin = {m["repo"]: m for m in d["finished"]}
+    assert set(fin) == {"acme/a", "acme/b"}
+    assert fin["acme/a"]["files"] == 2 and fin["acme/a"]["size"] == 20 and fin["acme/a"]["pending"] == 0
+    assert fin["acme/b"]["files"] == 1 and fin["acme/b"]["pending"] == 1     # b2 failed: not complete
+    page = c.get("/").data
+    assert b'data-view="finished"' in page and b'id="donetable"' in page
+    # clearing one model only drops that model's finished files; its failed file stays in the queue
+    r = c.post("/jobs/clear", data={"csrf": c.token, "repo": "acme/b", "tab": "finished"})
+    assert r.headers["Location"].endswith("#finished")
+    left = {(j["repo"], j["path"]) for j in jobs.listing()}
+    assert left == {("acme/a", "a1.gguf"), ("acme/a", "a2.gguf"), ("acme/b", "b2.gguf"), ("acme/c", "c1.gguf")}
+    # Clear finished with no model works as before (finished and stopped)
+    c.post("/jobs/clear", data={"csrf": c.token})
+    assert {j["path"] for j in jobs.listing()} == {"b2.gguf"}
+    c.post("/jobs/clear", data={"csrf": c.token})
+    with jobs._db() as con:
+        con.execute("DELETE FROM jobs")
+
+
+def test_last_speed_kept_between_files(c):
+    main._last_rate.update(speed=0.0, at=0.0)
+    assert c.get("/api/jobs").json["last_speed"] == 0
+    main._last_rate.update(speed=5e6, at=time.time() - 60)      # measured a minute ago, nothing moving now
+    assert c.get("/api/jobs").json["last_speed"] == 5e6
+    main._last_rate.update(at=time.time() - main.LAST_RATE_KEEP - 1)
+    assert c.get("/api/jobs").json["last_speed"] == 0
+    assert b"at the last speed" in c.get("/").data
+
+
+# ---------- GitHub repositories ----------
+def _g(*args, cwd=None):
+    import subprocess
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t",
+               GIT_COMMITTER_EMAIL="t@example.com", GIT_CONFIG_NOSYSTEM="1", HOME=TMP)
+    return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout
+
+
+def _upstream(slug):
+    """A bare 'GitHub' repo under REPOS_GIT_BASE and a work folder that pushes to it."""
+    bare = os.path.join(TMP, "gh", slug + ".git")
+    work = os.path.join(TMP, "ghwork", slug)
+    os.makedirs(os.path.dirname(bare), exist_ok=True)
+    _g("init", "--bare", "-q", "-b", "main", bare)
+    _g("init", "-q", "-b", "main", work)
+    _g("remote", "add", "origin", bare, cwd=work)
+    return bare, work
+
+
+def _commit(work, name, text):
+    with open(os.path.join(work, name), "w") as f:
+        f.write(text)
+    _g("add", name, cwd=work)
+    _g("commit", "-q", "-m", f"add {name}", cwd=work)
+    return _g("rev-parse", "HEAD", cwd=work).strip()
+
+
+def test_repos_parse():
+    import installers, repos
+    assert repos.parse("ggml-org/llama.cpp") == "ggml-org/llama.cpp"
+    assert repos.parse("https://github.com/ggml-org/llama.cpp.git") == "ggml-org/llama.cpp"
+    assert repos.parse("https://github.com/comfyanonymous/ComfyUI/tree/master/comfy") == "comfyanonymous/ComfyUI"
+    assert repos.parse("git@github.com:acme/tool.git") == "acme/tool"
+    assert repos.parse(" github.com/acme/tool?tab=readme ") == "acme/tool"
+    for bad in ("", "acme", "https://gitlab.com/acme/tool", "acme/..", "-acme/tool", "acme/to ol", "file:///etc/x/y"):
+        with pytest.raises(repos.RepoError):
+            repos.parse(bad)
+
+
+def test_repos_copy_update_keep_history(c, monkeypatch):
+    import zipfile, io
+    import installers, repos
+    monkeypatch.setattr(repos, "GITHUB_API", "http://127.0.0.1:9")      # no GitHub API in tests
+    bare, work = _upstream("acme/tool")
+    first = _commit(work, "README.md", "v1\n")
+    _g("tag", "v1", cwd=work)
+    _g("checkout", "-q", "-b", "feature", cwd=work)
+    feat = _commit(work, "feature.txt", "f\n")
+    _g("checkout", "-q", "main", cwd=work)
+    _g("push", "-q", "origin", "main", "feature", "v1", cwd=work)
+
+    assert b"No repositories yet" in c.get("/repos").data
+    r = c.post("/repos/add", data={"csrf": c.token, "repo": "https://github.com/acme/tool"}, follow_redirects=True)
+    assert b"Added acme/tool" in r.data
+    wait_for(lambda: not repos.status()["running"], 30)
+    dest = os.path.join(M, "GitHub", "acme", "tool.git")
+    assert os.path.isdir(dest) and not [n for n in os.listdir(os.path.dirname(dest)) if "partial" in n]
+    item = repos.find("acme/tool")
+    assert item["ok"] and item["result"].startswith("Copied") and item["branches"] == 2 and item["tags"] == 1
+    assert item["head"] == first and item["changed"]
+    assert _g("symbolic-ref", "HEAD", cwd=dest).strip() == "refs/heads/main"
+    page = c.get("/repos").data.decode()
+    assert "acme/tool" in page and "Download .zip" in page
+    assert 'id="rfilter"' in page and 'data-find="acme/tool' in page
+
+    # upstream rewrites main, deletes a branch and adds a tag: the old commits are kept
+    _g("reset", "-q", "--hard", first, cwd=work)
+    _g("commit", "-q", "--amend", "-m", "rewritten", cwd=work)
+    _g("tag", "v2", cwd=work)
+    _g("push", "-q", "-f", "origin", "main", "v2", cwd=work)
+    _g("push", "-q", "origin", ":feature", cwd=work)
+    c.post("/repos/check", data={"csrf": c.token, "slug": "acme/tool"})
+    wait_for(lambda: not repos.status()["running"], 30)
+    item = repos.find("acme/tool")
+    assert item["ok"] and item["result"].startswith("Updated"), item["result"]
+    assert "2 old version(s) kept" in item["result"]
+    archived = _g("for-each-ref", "--format=%(refname) %(objectname)", "refs/archived", cwd=dest)
+    assert f"/heads/main {first}" in archived and f"/heads/feature {feat}" in archived
+    assert item["tags"] == 2 and item["branches"] == 1
+    changed_at = item["changed"]
+
+    # nothing new: up to date, and "last change" stays
+    time.sleep(1.1)
+    assert repos.start(["acme/tool"])
+    wait_for(lambda: not repos.status()["running"], 30)
+    item = repos.find("acme/tool")
+    assert item["result"] == "Up to date" and item["changed"] == changed_at and item["checked"] > changed_at
+
+    z = c.get("/repos/zip/acme/tool")
+    assert z.status_code == 200 and z.headers["Content-Disposition"].endswith(".zip")
+    names = zipfile.ZipFile(io.BytesIO(z.data)).namelist()
+    assert "tool/README.md" in names and "tool/feature.txt" not in names
+    assert c.get("/repos/zip/acme/nope").status_code == 404
+
+    # duplicates and bad names are refused; the log mentions the repo
+    assert b"already on the list" in c.post("/repos/add", data={"csrf": c.token, "repo": "ACME/tool"}, follow_redirects=True).data
+    assert b"Only GitHub" in c.post("/repos/add", data={"csrf": c.token, "repo": "https://gitlab.com/a/b"}, follow_redirects=True).data
+    assert "acme/tool" in c.get("/log.txt").data.decode()
+
+    # turned off: not in Check all; removing keeps the copy
+    c.post("/repos/options", data={"csrf": c.token, "slug": "acme/tool"})
+    assert repos.find("acme/tool")["enabled"] is False and repos.start() is False
+    # the page saves the boxes in place: JSON back, no redirect, so the page doesn't jump to the top
+    r = c.post("/repos/options", data={"csrf": c.token, "slug": "acme/tool", "enabled": "on"},
+               headers={"X-Requested-With": "fetch"})
+    assert r.status_code == 200 and r.json == {"ok": True, "message": "Saved.", "started": False}
+    assert repos.find("acme/tool")["enabled"] is True
+    assert 'class="ropts"' in c.get("/repos").data.decode() and "this.form.submit()" not in c.get("/repos").data.decode()
+    c.post("/repos/options", data={"csrf": c.token, "slug": "acme/tool"}, headers={"X-Requested-With": "fetch"})
+    c.post("/repos/remove", data={"csrf": c.token, "slug": "acme/tool"})
+    assert repos.find("acme/tool") is None and os.path.isdir(dest)
+
+
+def test_repos_missing_and_schedule(c, monkeypatch):
+    import installers, repos
+    monkeypatch.setattr(repos, "GITHUB_API", "http://127.0.0.1:9")
+    c.post("/repos/add", data={"csrf": c.token, "repo": "acme/missing"})
+    wait_for(lambda: not repos.status()["running"], 30)
+    item = repos.find("acme/missing")
+    assert item["ok"] is False and "Not found" in item["result"]
+    parent = os.path.join(M, "GitHub", "acme")
+    assert not os.path.exists(os.path.join(parent, "missing.git"))
+    assert not [n for n in os.listdir(parent) if n.startswith(".missing")]      # no half copy left behind
+    c.post("/repos/remove", data={"csrf": c.token, "slug": "acme/missing"})
+
+    _bare, work = _upstream("acme/sched")
+    _commit(work, "a.txt", "a")
+    _g("push", "-q", "origin", "main", cwd=work)
+    repos.add("acme/sched")
+    assert b"Not saved" in c.post("/repos/settings", data={"csrf": c.token, "auto": "on", "every_hours": "0"},
+                                  follow_redirects=True).data
+    c.post("/repos/settings", data={"csrf": c.token, "auto": "on", "every_hours": "6"})
+    assert repos.load()["every_hours"] == 6
+    repos.update(lambda x: x.update(last_auto=time.time() - 3600))
+    assert repos.start(auto=True) is False                   # not due yet
+    repos.update(lambda x: x.update(last_auto=time.time() - 7 * 3600))
+    assert repos.start(auto=True) is True
+    wait_for(lambda: not repos.status()["running"], 30)
+    assert repos.find("acme/sched")["ok"] and time.time() - repos.load()["last_auto"] < 60
+    c.post("/repos/settings", data={"csrf": c.token, "every_hours": "6"})          # auto off
+    repos.update(lambda x: x.update(last_auto=0))
+    assert repos.start(auto=True) is False
+    repos.remove("acme/sched")
+
+
+def test_repos_failure_midway_loses_nothing(monkeypatch):
+    import installers, repos
+    monkeypatch.setattr(repos, "GITHUB_API", "http://127.0.0.1:9")
+    _bare, work = _upstream("acme/crash")
+    first = _commit(work, "a.txt", "a")
+    _g("push", "-q", "origin", "main", cwd=work)
+    repos.sync_one("acme/crash")
+    _g("commit", "-q", "--amend", "-m", "rewritten", cwd=work)
+    _g("push", "-q", "-f", "origin", "main", cwd=work)
+    dest = repos.path_of("acme/crash")
+
+    def boom(*a):
+        raise repos.RepoError("simulated crash")
+    monkeypatch.setattr(repos, "_is_ancestor", boom)
+    with pytest.raises(repos.RepoError):
+        repos.sync_one("acme/crash")
+    assert _g("rev-parse", "refs/heads/main", cwd=dest).strip() == first        # untouched by the failed run
+    monkeypatch.undo()
+    monkeypatch.setattr(repos, "GITHUB_API", "http://127.0.0.1:9")
+    changed, summary, _info = repos.sync_one("acme/crash")
+    assert changed and "1 old version(s) kept" in summary
+    assert first in _g("for-each-ref", "refs/archived", cwd=dest)
+
+
+def test_repos_stale_lock_and_low_space(monkeypatch):
+    import installers, repos
+    monkeypatch.setattr(repos, "GITHUB_API", "http://127.0.0.1:9")
+    _bare, work = _upstream("acme/locky")
+    _commit(work, "a.txt", "a")
+    _g("push", "-q", "origin", "main", cwd=work)
+    repos.sync_one("acme/locky")
+    dest = repos.path_of("acme/locky")
+    os.makedirs(os.path.join(dest, "refs", "incoming", "heads"), exist_ok=True)
+    old_lock = os.path.join(dest, "refs", "incoming", "heads", "main.lock")
+    open(old_lock, "w").close()
+    os.utime(old_lock, (time.time() - 7200, time.time() - 7200))
+    _commit(work, "b.txt", "b")
+    _g("push", "-q", "origin", "main", cwd=work)
+    changed, summary, _ = repos.sync_one("acme/locky")         # would fail with "cannot lock ref" if the lock stayed
+    assert changed and not os.path.exists(old_lock)
+    # the fetch is stopped when free space drops below the floor while it runs
+    monkeypatch.setattr(repos, "_low_space", lambda: True)
+    monkeypatch.setattr(repos.subprocess.Popen, "communicate",
+                        lambda self, timeout=None, _orig=repos.subprocess.Popen.communicate: (
+                            _orig(self, timeout=timeout) if self.poll() is not None else
+                            (_ for _ in ()).throw(repos.subprocess.TimeoutExpired("git", timeout))))
+    with pytest.raises(repos.RepoError, match="free space fell below"):
+        # a git that is still running when the check comes (a local fetch can finish before it, so use a sleep)
+        repos.git(["-c", "alias.slp=!sleep 30", "slp"], cwd=dest, guard_space=True)
+
+
+def test_repos_releases_kept(c, monkeypatch):
+    import installers, repos
+    blobs = {"tool-1.2-win.exe": os.urandom(300), "tool-1.2-linux.tar.gz": os.urandom(200),
+             "tool-1.1-win.exe": os.urandom(100), "tool-1.0-win.exe": os.urandom(50)}
+
+    def asset(i, n, bad=False):
+        return {"id": i, "name": n, "size": len(blobs[n]), "browser_download_url": f"http://127.0.0.1:18777/dl/{n}",
+                "digest": "sha256:" + ("0" * 64 if bad else hashlib.sha256(blobs[n]).hexdigest())}
+    state = {"rels": [
+        {"id": 3, "tag_name": "v1.2", "name": "Tool 1.2", "body": "Faster.", "published_at": "2026-12-01T00:00:00Z",
+         "assets": [asset(31, "tool-1.2-win.exe"), asset(32, "tool-1.2-linux.tar.gz")]},
+        {"id": 2, "tag_name": "v1.1", "name": "Tool 1.1", "body": "Fixes.", "published_at": "2026-11-01T00:00:00Z",
+         "prerelease": True, "assets": [asset(21, "tool-1.1-win.exe")]},
+        {"id": 1, "tag_name": "release/1.0", "name": "", "body": "", "published_at": "2026-10-01T00:00:00Z",
+         "assets": [asset(11, "tool-1.0-win.exe")]},
+        {"id": 9, "tag_name": "v2.0", "draft": True, "assets": []}]}
+    app2 = Flask("fakeghrel")
+
+    @app2.get("/repos/acme/reltool/releases")
+    def rels():
+        page = int(request.args.get("page", "1"))
+        return Response(json.dumps(state["rels"] if page == 1 else []), mimetype="application/json")
+
+    @app2.get("/repos/acme/reltool")
+    def meta():
+        return {"description": "A tool", "size": 1, "archived": False}
+
+    @app2.get("/dl/<name>")
+    def dl(name):
+        return Response(blobs[name])
+
+    srv = make_server("127.0.0.1", 18777, app2, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(repos, "GITHUB_API", "http://127.0.0.1:18777")
+        _bare, work = _upstream("acme/reltool")
+        _commit(work, "a.txt", "a")
+        _g("push", "-q", "origin", "main", cwd=work)
+        c.post("/repos/settings", data={"csrf": c.token, "auto": "on", "every_hours": "24", "release_files": "2"})
+        assert repos.load()["release_files"] == 2
+        c.post("/repos/add", data={"csrf": c.token, "repo": "acme/reltool", "releases": "on"})
+        wait_for(lambda: not repos.status()["running"], 30)
+        item = repos.find("acme/reltool")
+        assert item["ok"] and item["releases"] is True and item["releases_count"] == 3, item["result"]
+        base = repos.releases_dir("acme/reltool")
+        # notes for all three (not the draft), files only for the newest two
+        assert sorted(os.listdir(base)) == ["release_1.0", "releases-rank.json", "releases.json", "v1.1", "v1.2"]
+        assert open(os.path.join(base, "v1.2", "tool-1.2-win.exe"), "rb").read() == blobs["tool-1.2-win.exe"]
+        assert os.path.exists(os.path.join(base, "v1.2", "tool-1.2-linux.tar.gz.sha256"))
+        assert "Pre-release" in open(os.path.join(base, "v1.1", "RELEASE.md")).read()
+        assert os.listdir(os.path.join(base, "release_1.0")) == ["RELEASE.md"]
+        assert "3 release(s)" in item["result"] and "3 file(s) downloaded" in item["result"]
+        page = c.get("/repos").data.decode()
+        assert "· releases " in page and "All repos on the NAS:" in page
+
+        # second check: nothing new; edited notes keep the old text; a bad checksum is refused and retried later
+        state["rels"][0]["body"] = "Faster. Edited."
+        blobs["tool-1.3-win.exe"] = os.urandom(70)
+        state["rels"].insert(0, {"id": 4, "tag_name": "v1.3", "name": "Tool 1.3", "body": "New",
+                                 "published_at": "2026-12-10T00:00:00Z", "assets": [asset(41, "tool-1.3-win.exe", bad=True)]})
+        changed, summary, info = repos.sync_releases("acme/reltool", 2)
+        assert changed and "1 file(s) failed" in summary and info["releases_count"] == 4
+        assert not os.path.exists(os.path.join(base, "v1.3", "tool-1.3-win.exe"))
+        assert not [n for n in os.listdir(os.path.join(base, "v1.3")) if ".part" in n]
+        assert any(n.startswith("RELEASE.before-") for n in os.listdir(os.path.join(base, "v1.2")))
+        assert "Edited" in open(os.path.join(base, "v1.2", "RELEASE.md")).read()
+        assert os.path.exists(os.path.join(base, "v1.1", "tool-1.1-win.exe"))       # files kept, never deleted
+        state["rels"][0]["assets"] = [asset(41, "tool-1.3-win.exe")]
+        changed, summary, _ = repos.sync_releases("acme/reltool", 2)
+        assert "1 file(s) downloaded" in summary and "failed" not in summary
+
+        # releases.json lost: files already here are recognised (same size and SHA-256), not downloaded again
+        os.remove(os.path.join(base, "releases.json"))
+        calls = []
+        real_get = repos._get_asset
+        monkeypatch.setattr(repos, "_get_asset", lambda a, d: calls.append(a["name"]) or real_get(a, d))
+        repos.sync_releases("acme/reltool", 2)
+        assert calls == []
+        # a rebuilt asset with the same name and size but new bytes is fetched again; the old one is kept beside it
+        blobs["tool-1.3-win.exe"] = os.urandom(70)
+        state["rels"][0]["assets"] = [asset(41, "tool-1.3-win.exe")]
+        repos.sync_releases("acme/reltool", 2)
+        assert calls == ["tool-1.3-win.exe"]
+        assert any(n.startswith("tool-1.3-win.exe.before-") for n in os.listdir(os.path.join(base, "v1.3")))
+        monkeypatch.setattr(repos, "_get_asset", real_get)
+        # a replacement that fails its checksum leaves the kept file where it is
+        kept = open(os.path.join(base, "v1.3", "tool-1.3-win.exe"), "rb").read()
+        blobs["tool-1.3-win.exe"] = os.urandom(70)
+        state["rels"][0]["assets"] = [dict(asset(41, "tool-1.3-win.exe"), digest="sha256:" + "1" * 64)]
+        repos.sync_releases("acme/reltool", 2)
+        assert open(os.path.join(base, "v1.3", "tool-1.3-win.exe"), "rb").read() == kept
+        assert len([n for n in os.listdir(os.path.join(base, "v1.3")) if ".before-" in n]) == 1
+        state["rels"][0]["assets"] = [asset(41, "tool-1.3-win.exe")]
+        # Release files raised to 0 (all) later: the oldest release gets its files too
+        repos.sync_releases("acme/reltool", 0)
+        assert os.path.exists(os.path.join(base, "release_1.0", "tool-1.0-win.exe"))
+
+        # ticking Releases later on a repo already copied fetches them straight away, without a new clone
+        repos.set_options("acme/reltool", True, False, False)
+        shutil.rmtree(base)
+        before = _g("rev-parse", "HEAD", cwd=repos.path_of("acme/reltool"))
+        r = c.post("/repos/options", data={"csrf": c.token, "slug": "acme/reltool", "enabled": "on", "releases": "on"},
+                   follow_redirects=True)
+        assert b"Fetching its releases now" in r.data
+        wait_for(lambda: not repos.status()["running"], 30)
+        assert os.path.exists(os.path.join(base, "v1.3", "tool-1.3-win.exe"))
+        assert _g("rev-parse", "HEAD", cwd=repos.path_of("acme/reltool")) == before
+        assert b"Fetching" not in c.post("/repos/options", data={"csrf": c.token, "slug": "acme/reltool", "enabled": "on",
+                                                                 "releases": "on"}, follow_redirects=True).data
+
+        # API limit: the code copy still updates, the status says releases weren't checked
+        monkeypatch.setattr(repos, "GITHUB_API", "http://127.0.0.1:9")
+        assert repos.start(["acme/reltool"])
+        wait_for(lambda: not repos.status()["running"], 30)
+        item = repos.find("acme/reltool")
+        assert item["ok"] is False and "releases not checked" in item["result"] and item["result"].startswith("Up to date")
+        repos.remove("acme/reltool")
+    finally:
+        srv.shutdown()
+
+def test_installers_git_keeps_recent_versions(monkeypatch):
+    import installers
+    blobs = {}
+
+    def asset(name):
+        blobs.setdefault(name, os.urandom(64))
+        return {"name": name, "browser_download_url": f"http://127.0.0.1:18776/dl/{name}",
+                "digest": "sha256:" + hashlib.sha256(blobs[name]).hexdigest()}
+
+    def rel(ver, n=1, pre=False, files=True):
+        a = [asset(f"Git-{ver}-64-bit.exe"), asset(f"PortableGit-{ver}-64-bit.7z.exe"),
+             asset(f"Git-{ver}-arm64.exe")] if files else [asset("notes.txt")]
+        return {"tag_name": f"v{ver}.windows.{n}", "prerelease": pre, "draft": False, "assets": a}
+    state = {"win": [rel("2.48.0", pre=True), rel("2.47.1", 2), rel("2.47.1"), rel("2.47.0", files=False),
+                     rel("2.46.2"), rel("2.46.1"), rel("2.46.0")]}
+    sums = "".join(f"{hashlib.sha256(blobs.setdefault(f'git-{v}.tar.xz', os.urandom(80))).hexdigest()}  git-{v}.tar.xz\n"
+                   for v in ("2.9.5", "2.46.0", "2.47.1", "2.47.0", "2.46.2", "2.10.0"))
+    sums += "0" * 64 + "  git-2.48.0.rc1.tar.xz\n"
+    app2 = Flask("fakegit")
+
+    @app2.get("/repos/git-for-windows/git/releases")
+    def win():
+        return Response(json.dumps(state["win"]), mimetype="application/json")
+
+    @app2.get("/kernel/sha256sums.asc")
+    def kernel():
+        return sums
+
+    @app2.get("/kernel/<name>")
+    @app2.get("/dl/<name>")
+    def dl(name):
+        return Response(blobs[name])
+
+    srv = make_server("127.0.0.1", 18776, app2, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(installers, "GITHUB_API", "http://127.0.0.1:18776")
+        monkeypatch.setattr(installers, "GIT_KERNEL", "http://127.0.0.1:18776/kernel")
+        win_src = next(s for s in installers.SOURCES if s["id"] == "git-win")
+        out = installers.check_one(win_src)
+        assert out.count("kept new version") == 4, out
+        vers = installers.index()["git-win"]
+        # newest first; no pre-release, no release without the installer; .windows.N kept apart
+        assert [v["version"] for v in vers] == ["2.47.1.windows.2", "2.47.1.windows.1", "2.46.2.windows.1", "2.46.1.windows.1"]
+        assert sorted(f["name"] for f in vers[0]["files"]) == ["Git-2.47.1-64-bit.exe", "PortableGit-2.47.1-64-bit.7z.exe"]
+        assert installers.check_one(win_src).count("already kept") == 4
+        state["win"].insert(0, rel("2.48.0"))
+        out = installers.check_one(win_src)
+        assert out.count("kept new version") == 1 and out.count("already kept") == 3
+        assert len(installers.index()["git-win"]) == 5                  # older versions are never deleted
+
+        lin = next(s for s in installers.SOURCES if s["id"] == "git-linux")
+        out = installers.check_one(lin)
+        assert [v["version"] for v in installers.index()["git-linux"]] == ["2.47.1", "2.47.0", "2.46.2", "2.46.0"], out
+        blobs["git-2.47.1.tar.xz"] = b"tampered"                       # a file that doesn't match kernel.org's list
+        shutil.rmtree(os.path.join(installers.root(), "Git", "Linux", "2.47.1"))
+        out = installers.check_one(lin)
+        assert "doesn't match" in out and "2.47.1" in out
+        assert {t["name"] for t in installers.tabs(installers.listing())} >= {"Git"}
+    finally:
+        srv.shutdown()
+
+
+# ---------- running on a PC or laptop: archive drive, this computer's folders, Settings ----------
+import standalone, storage  # noqa: E402
+
+
+def test_archive_unplugged_pauses_everything(c):
+    """An unplugged drive (Linux/macOS: an empty mount folder without the marker) pauses work; adopt brings it back."""
+    marker = storage.marker_path()
+    with open(marker, encoding="utf-8") as f:
+        saved = f.read()
+    try:
+        os.remove(marker)
+        assert storage.refresh() is False
+        r = main.app.test_client().get("/healthz")
+        assert r.status_code == 503 and b"marker" in r.data
+        assert "Archive not connected" in c.get("/library").get_data(as_text=True)
+        assert jobs._next() is None                      # nothing starts
+        assert integrity.start() is False and dedup.start() is False
+        r = c.post("/pcs/pull", data={"csrf": c.token}, follow_redirects=True)
+        assert "Not started" in r.get_data(as_text=True)
+        # a different drive under the same path is not taken for the archive
+        with open(marker, "w", encoding="utf-8") as f:
+            json.dump({"id": "someone-else"}, f)
+        assert storage.refresh() is False and "different archive" in storage.reason()
+    finally:
+        with open(marker, "w", encoding="utf-8") as f:
+            f.write(saved)
+    assert storage.refresh() is True
+    assert main.app.test_client().get("/healthz").data == b"ok"
+
+
+def test_adopt_rewrites_a_deleted_marker(c):
+    marker = storage.marker_path()
+    with open(marker, encoding="utf-8") as f:
+        aid = json.load(f)["id"]
+    os.remove(marker)
+    storage.refresh()
+    r = c.post("/archive/adopt", data={"csrf": c.token}, follow_redirects=True)
+    assert "is the archive again" in r.get_data(as_text=True)
+    with open(marker, encoding="utf-8") as f:
+        assert json.load(f)["id"] == aid                # same archive id as before
+    assert storage.ok(max_age=0)
+
+
+def test_pull_stops_when_the_drive_goes(monkeypatch):
+    src = os.path.join(IMP, "gone-pc")
+    os.makedirs(os.path.join(src, "a"), exist_ok=True)
+    for i in range(3):
+        with open(os.path.join(src, "a", f"f{i}.gguf"), "wb") as f:
+            f.write(b"x" * 100)
+    calls = {"n": 0}
+
+    def fake_ok(max_age=5):
+        calls["n"] += 1
+        return calls["n"] < 3          # the drive "goes" after the first file
+    monkeypatch.setattr(storage, "ok", fake_ok)
+    with pytest.raises(storage.Offline):
+        puller.pull_source("GONE", "lms", src)
+    assert not os.path.exists(os.path.join(M, "LM_Studio", "models", "a", "f2.gguf"))
+
+
+def test_this_computers_folders_are_allowed_only_on_a_pc(monkeypatch, tmp_path):
+    with pytest.raises(PermissionError):
+        puller.check_local_source(str(tmp_path))       # NAS: only under IMPORT_ROOT
+    monkeypatch.setattr(puller, "ALLOW_LOCAL", True)
+    assert puller.check_local_source(str(tmp_path)) == os.path.realpath(str(tmp_path))
+    for bad in (M, os.path.join(M, "LM_Studio"), os.path.dirname(M), os.environ["DATA_DIR"]):
+        with pytest.raises(PermissionError):
+            puller.check_local_source(bad)             # never the archive, the app's data, or a folder holding them
+
+
+def test_detect_model_folders(tmp_path):
+    home = tmp_path / "home"
+    (home / ".lmstudio" / "models").mkdir(parents=True)
+    (home / ".ollama" / "models").mkdir(parents=True)
+    (home / "ComfyUI" / "models").mkdir(parents=True)
+    f = standalone.detect_model_folders(str(home), env={})
+    assert f == {"lms": str(home / ".lmstudio" / "models"), "ollama": str(home / ".ollama" / "models"),
+                 "comfy": str(home / "ComfyUI" / "models")}
+    # LM Studio moved its folder: the pointer and settings.json win; OLLAMA_MODELS wins for Ollama
+    other = tmp_path / "big" / "lms"
+    (other / "models").mkdir(parents=True)
+    (home / ".lmstudio-home-pointer").write_text(str(other))
+    dl = tmp_path / "dl"
+    dl.mkdir()
+    (other / "settings.json").write_text(json.dumps({"downloadsFolder": str(dl)}))
+    om = tmp_path / "om"
+    om.mkdir()
+    f = standalone.detect_model_folders(str(home), env={"OLLAMA_MODELS": str(om)})
+    assert f["lms"] == str(dl) and f["ollama"] == str(om)
+    assert standalone.detect_model_folders(str(tmp_path / "empty"), env={})["lms"] == ""
+
+
+def test_check_archive(monkeypatch, tmp_path):
+    monkeypatch.setenv("APP_HOME", str(tmp_path / "cfg"))
+    for bad, msg in (("", "Pick a folder"), ("relative/dir", "full path"), (str(tmp_path / "cfg" / "x"), "settings folder")):
+        with pytest.raises(ValueError, match=msg):
+            standalone.check_archive(bad)
+    p, warnings = standalone.check_archive(str(tmp_path / "usb" / "AI Models Archive"))
+    assert os.path.isdir(p) and not os.listdir(p)      # created, write test cleaned up
+    monkeypatch.setattr(standalone, "fs_type", lambda p: "vfat")
+    _p, warnings = standalone.check_archive(p)
+    assert any("4 GB" in w for w in warnings)
+    if os.name != "nt":
+        with pytest.raises(ValueError, match="mounted drive"):
+            standalone.check_archive("/media/nobody-here/USB/AI Models Archive")
+
+
+def test_env_and_reserve(monkeypatch, tmp_path):
+    monkeypatch.setenv("APP_HOME", str(tmp_path))
+    e = standalone.env_for({**standalone.DEFAULTS})
+    assert e["SETUP_NEEDED"] == "1" and e["BIND_HOST"] == "127.0.0.1" and e["STANDALONE"] == "1"
+    e = standalone.env_for({**standalone.DEFAULTS, "archive": str(tmp_path), "listen": "network", "reserve_gb": 7})
+    assert "SETUP_NEEDED" not in e and e["BIND_HOST"] == "0.0.0.0" and e["MODELS_ROOT"] == str(tmp_path)
+    assert e["DOWNLOADS_MIN_FREE_GB"] == e["REPOS_MIN_FREE_GB"] == e["INSTALLERS_MIN_FREE_GB"] == "7"
+    assert 5 <= standalone.default_reserve_gb(str(tmp_path)) <= 50
+
+
+def test_downloads_keep_the_reserve_free(monkeypatch):
+    monkeypatch.setattr(jobs, "MIN_FREE", 10 ** 18)
+    with pytest.raises(hub.HubError, match="Not enough free space"):
+        jobs._check_space({"size": 10, "done": 0})
+    monkeypatch.setattr(jobs, "MIN_FREE", 0)
+    jobs._check_space({"size": 10 ** 18, "done": 0})   # 0 = no reserve (a NAS volume)
+
+
+def test_not_enough_space_message_shows_mb_for_small_files(monkeypatch):
+    gb = 1024 ** 3
+    monkeypatch.setattr(jobs, "MIN_FREE", 5 * gb)
+    monkeypatch.setattr(jobs.shutil, "disk_usage", lambda p: shutil._ntuple_diskusage(10 * gb, 8 * gb, int(1.8 * gb)))
+    with pytest.raises(hub.HubError) as e:
+        jobs._check_space({"size": 40 * 1024 ** 2, "done": 0})
+    assert "needs 40 MB more, 1.8 GB is free and 5.0 GB is kept free" in str(e.value)
+    assert jobs._amount(0) == "0 MB" and jobs._amount(1000) == "1 MB" and jobs._amount(3 * gb) == "3.0 GB"
+
+
+def test_pull_log_says_archive_on_a_pc(monkeypatch):
+    monkeypatch.delenv("STANDALONE", raising=False)
+    assert puller._where() == "on the NAS"
+    monkeypatch.setenv("STANDALONE", "1")
+    assert puller._where() == "in the archive"
+
+
+def test_library_and_downloads_hints(c, monkeypatch):
+    inv = os.path.join(os.environ["MODELS_ROOT"], "inventory.csv")
+    assert not os.path.exists(inv)
+    page = c.get("/library").get_data(as_text=True)
+    assert "inventory.csv" not in page and "PC app" not in page and "Missing files</b> tab checks" in page
+    open(inv, "w").close()
+    try:
+        assert "old PowerShell PC app" in c.get("/library").get_data(as_text=True)
+    finally:
+        os.remove(inv)
+    monkeypatch.setattr(main.hub, "token", lambda *a, **k: "")
+    page = c.get("/").get_data(as_text=True)
+    assert "No Hugging Face token set" in page and "DEPLOY-NAS.md" not in page and "HF_TOKEN=" in page
+    monkeypatch.setattr(main, "STANDALONE", True)
+    page = c.get("/").get_data(as_text=True)
+    assert 'href="/setup"' in page and "HF_TOKEN=" not in page
+
+
+def test_reflinks_off_without_fcntl(monkeypatch, tmp_path):
+    monkeypatch.setattr(dedup, "fcntl", None)          # Windows
+    a = tmp_path / "a"
+    a.write_bytes(b"x")
+    with pytest.raises(OSError):
+        dedup._ficlone(str(a), str(tmp_path / "b"))
+
+
+def test_settings_page(c, monkeypatch, tmp_path):
+    assert c.get("/setup").status_code == 404          # NAS: no Settings page
+    monkeypatch.setattr(main, "STANDALONE", True)
+    monkeypatch.setattr(puller, "ALLOW_LOCAL", True)
+    monkeypatch.setenv("APP_HOME", str(tmp_path / "cfg"))
+    home = tmp_path / "home"
+    (home / ".lmstudio" / "models").mkdir(parents=True)
+    monkeypatch.setattr(standalone, "detect_model_folders",
+                        lambda *a, **k: {"lms": str(home / ".lmstudio" / "models"), "ollama": "", "comfy": ""})
+    page = c.get("/setup").get_data(as_text=True)
+    assert str(home / ".lmstudio" / "models") in page and "Settings" in page
+    arch = tmp_path / "usb" / "AI Models Archive"
+    r = c.post("/setup", data={"csrf": c.token, "archive": str(arch), "listen": "network", "port": "3104"},
+               follow_redirects=True)
+    assert "password of at least 8" in r.get_data(as_text=True)
+    rec = open(storage.RECORD, encoding="utf-8").read()
+    pcs_before = open(puller.CFG_PATH, encoding="utf-8").read()
+    try:
+        r = c.post("/setup", data={"csrf": c.token, "archive": str(arch), "listen": "local", "port": "3105",
+                                   "local_lms": "on", "hf_token": "hf_abc", "reserve_gb": "12"})
+        assert r.status_code == 200 and b"Restarting" in r.data
+        cfg = standalone.load()
+        assert cfg["archive"] == str(arch) and cfg["port"] == 3105 and cfg["hf_token"] == "hf_abc" and cfg["reserve_gb"] == 12
+        # 0 = keep no space free (not "automatic"), and empty = automatic again
+        c.post("/setup", data={"csrf": c.token, "archive": str(arch), "listen": "local", "port": "3105",
+                               "local_lms": "on", "reserve_gb": "0"})
+        assert standalone.load()["reserve_gb"] == 0
+        assert standalone.env_for(standalone.load())["DOWNLOADS_MIN_FREE_GB"] == "0"
+        c.post("/setup", data={"csrf": c.token, "archive": str(arch), "listen": "local", "port": "3105",
+                               "local_lms": "on", "reserve_gb": ""})
+        assert standalone.load()["reserve_gb"] is None
+        if os.name != "nt":
+            assert oct(os.stat(standalone.config_path()).st_mode & 0o777) == "0o600"
+        pc = next(p for p in puller.load_cfg()["pcs"] if p["name"] == standalone.pc_name())
+        assert pc["sources"]["lms"] == str(home / ".lmstudio" / "models")
+        # the archive can't sit inside a model folder
+        r = c.post("/setup", data={"csrf": c.token, "archive": str(home / ".lmstudio" / "models" / "arch"),
+                                   "listen": "local", "port": "3104", "local_lms": "on"}, follow_redirects=True)
+        assert "be inside the LM Studio models folder" in r.get_data(as_text=True)
+        assert not (home / ".lmstudio" / "models" / "arch").exists()
+    finally:
+        with open(storage.RECORD, "w", encoding="utf-8") as f:
+            f.write(rec)
+        with open(puller.CFG_PATH, "w", encoding="utf-8") as f:
+            f.write(pcs_before)
+    storage.refresh()
+
+
+def test_autostart_file(monkeypatch, tmp_path):
+    if os.name == "nt" or sys.platform == "darwin":
+        pytest.skip("checks the Linux autostart entry")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    start = tmp_path / "start linux.sh"
+    start.write_text("#!/bin/bash\n")
+    assert not standalone.autostart_on()
+    with pytest.raises(ValueError):
+        standalone.set_autostart(True, "")
+    standalone.set_autostart(True, str(start))
+    body = (tmp_path / "autostart" / "ai-models-nas-sync.desktop").read_text()
+    assert f'Exec=bash "{start}" --no-browser --background' in body and standalone.autostart_on()
+    standalone.set_autostart(False, "")
+    assert not standalone.autostart_on()
+
+
+def test_only_localhost_names_when_local(monkeypatch):
+    monkeypatch.setenv("BIND_HOST", "127.0.0.1")
+    cl = main.app.test_client()
+    assert cl.get("/healthz", headers={"Host": "evil.example:3104"}).status_code == 403    # DNS rebinding
+    for h in ("localhost:3104", "127.0.0.1:3104", "[::1]:3104", "localhost"):
+        assert cl.get("/healthz", headers={"Host": h}).status_code == 200, h
+    monkeypatch.delenv("BIND_HOST")
+    assert cl.get("/healthz", headers={"Host": "nas.lan:3104"}).status_code == 200          # NAS: any name
+
+
+def test_second_app_on_the_same_archive_pauses():
+    hb = os.path.join(M, storage.HEARTBEAT)
+    try:
+        with open(hb, "w", encoding="utf-8") as f:
+            json.dump({"instance": "other-app", "host": "OTHER-PC", "seen": time.time()}, f)
+        assert storage.refresh() is False and "OTHER-PC" in storage.reason()
+        assert jobs._next() is None
+        with open(hb, "w", encoding="utf-8") as f:        # a leftover from another computer, long stopped: taken over
+            json.dump({"instance": "old-app", "host": "OLD-PC", "seen": time.time() - storage.HEARTBEAT_STALE - 5}, f)
+        assert storage.refresh() is True
+        storage.beat()
+        with open(hb, encoding="utf-8") as f:
+            assert json.load(f)["instance"] == storage._instance()
+        assert storage.refresh() is True                    # its own heartbeat never pauses it
+    finally:
+        storage.beat()
+        storage.refresh()
+
+
+def test_settings_save_while_drive_unplugged(c, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "STANDALONE", True)
+    monkeypatch.setenv("APP_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setattr(standalone, "detect_model_folders", lambda *a, **k: {"lms": "", "ollama": "", "comfy": ""})
+    gone = str(tmp_path / "unplugged" / "AI Models Archive")
+    standalone.save({**standalone.DEFAULTS, "archive": gone})
+    monkeypatch.setattr(standalone, "check_archive", lambda p: (_ for _ in ()).throw(ValueError("Drive isn't there")))
+    r = c.post("/setup", data={"csrf": c.token, "archive": gone, "listen": "local", "port": "3110"})
+    assert r.status_code == 200 and b"Restarting" in r.data
+    assert standalone.load()["port"] == 3110 and standalone.load()["archive"] == gone
+    assert not os.path.exists(gone)
+
+
+def test_check_archive_warns_about_an_existing_archive(monkeypatch, tmp_path):
+    monkeypatch.setenv("APP_HOME", str(tmp_path / "cfg"))
+    d = tmp_path / "shared"
+    d.mkdir()
+    (d / ".model-archive.json").write_text('{"id": "x"}')
+    _p, warnings = standalone.check_archive(str(d))
+    assert any("already an archive" in w for w in warnings)
+
+
+def test_adopt_confirm_text_is_safe_in_the_attribute(c, monkeypatch):
+    monkeypatch.setattr(storage, "status", lambda: {"ok": False, "known": True, "marker": storage.MARKER,
+                                                     "root": "E:\\new models\\O'Brien \"x\"",
+                                                     "reason": "its archive marker is missing"})
+    page = c.get("/library").get_data(as_text=True)
+    btn = re.search(r'<button onclick="([^"]*)">This folder is my archive', page)
+    assert btn and "O\\u0027Brien" in btn.group(1) and "\\\\new models" in btn.group(1)
+
+
+def test_heartbeat_is_judged_by_this_apps_clock():
+    S = storage.HEARTBEAT_STALE
+    t = 1_000_000.0
+    ahead = {"instance": "skew-ahead", "seen": t + 3600}          # other clock an hour fast, then it stops
+    assert storage.other_alive(ahead, now=t)
+    assert storage.other_alive(ahead, now=t + S - 1)
+    assert not storage.other_alive(ahead, now=t + S + 1)          # stood still long enough by our clock
+    behind = {"instance": "skew-behind", "seen": t - 3600}        # other clock an hour slow, but beating
+    assert not storage.other_alive(behind, now=t)                 # first sight looks old...
+    assert storage.other_alive({"instance": "skew-behind", "seen": t - 3540}, now=t + 60)   # ...it moved: alive
+    assert storage.other_alive({"instance": "skew-behind", "seen": t - 3540}, now=t + 60 + S - 1)
+    assert not storage.other_alive({"instance": "skew-behind", "seen": t - 3540}, now=t + 60 + S + 1)
+
+
+def test_idle_app_leaves_the_disks_alone(monkeypatch):
+    """NAS: nothing looks at or writes to the archive while idle, so hard drives can spin down."""
+    import installers, repos
+    probes = []
+    real = storage._check
+    monkeypatch.setattr(storage, "_check", lambda: probes.append(1) or real())
+    wait_jobs()
+    cur = installers.settings()                    # both scheduled checks ran just now, so neither is due
+    cur["last_auto"] = time.time()
+    installers.save_settings(cur)
+    repos.update(lambda c: c.update(last_auto=time.time()))
+    storage._state["at"] = 0                       # no cached answer to hide a probe
+    assert jobs._next() is None and probes == []   # empty queue: the archive isn't touched
+    assert installers.start(auto=True) is False and probes == []    # not due (or off): not touched
+    assert repos.start(auto=True) is False and probes == []
+    hb = os.path.join(M, storage.HEARTBEAT)
+    before = os.path.getmtime(hb) if os.path.exists(hb) else None
+    storage.set_busy(lambda: False)
+    assert storage.beat_if_busy() is False and probes == []
+    assert (os.path.getmtime(hb) if os.path.exists(hb) else None) == before      # no write while idle
+    assert main.app.test_client().get("/healthz").data == b"ok" and probes == []   # health check: cached state
+    storage.set_busy(lambda: True)
+    try:
+        assert storage.beat_if_busy() is True and os.path.exists(hb)             # working: heartbeat
+    finally:
+        storage.set_busy(lambda: False)
+
+
+def test_settings_smb_and_helper_token(c, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "STANDALONE", True)
+    monkeypatch.setenv("APP_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setattr(standalone, "detect_model_folders", lambda *a, **k: {"lms": "", "ollama": "", "comfy": ""})
+    arch = str(tmp_path / "arch")
+    standalone.save({**standalone.DEFAULTS, "archive": arch})
+    monkeypatch.setattr(standalone, "check_archive", lambda p: (p, []))
+    r = c.post("/setup", data={"csrf": c.token, "archive": arch, "listen": "local", "port": "3104",
+                               "smb_username": "nasbackup", "smb_password": "s3cret", "new_pull_token": "on"})
+    assert b"Restarting" in r.data and b"helpers can" in r.data          # token set but local only: warned
+    cfg = standalone.load()
+    assert cfg["smb_username"] == "nasbackup" and cfg["smb_password"] == "s3cret" and len(cfg["pull_token"]) == 64
+    e = standalone.env_for(cfg)
+    assert e["SMB_USERNAME"] == "nasbackup" and e["SMB_PASSWORD"] == "s3cret" and e["PULL_TOKEN"] == cfg["pull_token"]
+    page = c.get("/setup").get_data(as_text=True)
+    assert "s3cret" not in page and cfg["pull_token"] in page            # password never shown; token shown to copy
+    c.post("/setup", data={"csrf": c.token, "archive": arch, "listen": "local", "port": "3104",
+                           "smb_username": "nasbackup", "clear_smb_password": "on", "clear_pull_token": "on"})
+    cfg = standalone.load()
+    assert cfg["smb_password"] == "" and cfg["pull_token"] == ""
+
+
+def test_unwritable_models_folder_message(monkeypatch):
+    monkeypatch.setattr(storage, "_record", lambda: {})
+    monkeypatch.setattr(storage, "_read_json", lambda p: None)
+    monkeypatch.setattr(os, "access", lambda p, m: False)
+    ok, why = storage._check()
+    assert not ok and "can't be written by the app" in why
+
+
+def test_logs_survive_a_restart_and_rotate(tmp_path, monkeypatch):
+    import applog
+    log = applog.Log(str(tmp_path / "logs" / "x.log"), keep=3)
+    for i in range(5):
+        log.add(f"line {i}")
+    assert [l.split("  ", 1)[1] for l in log.lines()] == ["line 2", "line 3", "line 4"]
+    again = applog.Log(str(tmp_path / "logs" / "x.log"), keep=3)          # a new start reads the file back
+    assert [l.split("  ", 1)[1] for l in again.lines()] == ["line 2", "line 3", "line 4"]
+    assert "line 0" in again.text()
+    monkeypatch.setattr(applog, "MAX_BYTES", 50)
+    for i in range(10):
+        again.add(f"more {i}")
+    assert os.path.exists(str(tmp_path / "logs" / "x.log.1"))
+    assert os.path.getsize(str(tmp_path / "logs" / "x.log")) < 200
+    assert "more 9" in again.text()
+
+
+def test_app_logs_are_kept_in_data_dir(c):
+    import jobs, puller, repos, installers, integrity
+    data = os.environ["DATA_DIR"]
+    for lg in (jobs.LOG, puller.LOG, repos.LOG, installers.LOG, integrity.LOG):
+        assert lg.path.startswith(data)
+    jobs.LOG.add("test download entry")
+    assert "test download entry" in c.get("/").get_data(as_text=True)
+    text = c.get("/log.txt").get_data(as_text=True)
+    for head in ("== Downloads log ==", "== Checksums log ==", "== Installers log ==", "== Repos log ==", "== Pull log =="):
+        assert head in text
+    assert "test download entry" in text
+
+
+def test_repos_releases_past_list_limit(c, monkeypatch):
+    """GitHub's releases list stops at 1,000 (422 past it): that's the end of the list, not an error, and
+    older releases are looked up by the copy's tags, a limited number per check."""
+    import repos
+    calls = []
+    newest = [{"id": 1000 + i, "tag_name": f"r{i:03d}", "name": f"R{i}", "body": "", "assets": [],
+               "published_at": f"2026-12-01T00:{i // 60:02d}:{i % 60:02d}Z"} for i in range(100)]
+    older = {"old1": {"id": 1, "tag_name": "old1", "body": "first", "published_at": "2020-01-01T00:00:00Z", "assets": []},
+             "old2": {"id": 2, "tag_name": "old2", "body": "second", "published_at": "2020-02-01T00:00:00Z", "assets": []}}
+    app2 = Flask("fakeghcap")
+
+    @app2.get("/repos/acme/bigrel/releases")
+    def rels():
+        calls.append("list")
+        if request.args.get("page", "1") != "1":
+            return Response('{"message":"Only the first 1000 results are available."}', status=422)
+        return Response(json.dumps(newest), mimetype="application/json")
+
+    @app2.get("/repos/acme/bigrel/releases/tags/<tag>")
+    def by_tag(tag):
+        calls.append(tag)
+        return older[tag] if tag in older else Response("{}", status=404)
+
+    @app2.get("/repos/acme/bigrel")
+    def meta():
+        return {"description": "", "size": 1, "archived": False}
+    srv = make_server("127.0.0.1", 18778, app2, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(repos, "GITHUB_API", "http://127.0.0.1:18778")
+        monkeypatch.setattr(repos, "TAG_LOOKUPS", 2)
+        monkeypatch.setattr(repos, "token", lambda: "")
+        _bare, work = _upstream("acme/bigrel")
+        _commit(work, "a.txt", "a")
+        for t in ["old1", "notarelease", "old2"] + [f"r{i:03d}" for i in range(100)]:
+            _g("tag", t, cwd=work)
+        _g("push", "-q", "origin", "main", "--tags", cwd=work)
+        repos.add("acme/bigrel", releases=True)
+        assert repos.start(["acme/bigrel"])
+        wait_for(lambda: not repos.status()["running"], 30)
+        item = repos.find("acme/bigrel")
+        assert item["ok"], item["result"]                        # the 422 is the end of the list, not an error
+        assert "not checked" not in item["result"] and "1 older tag(s) still to look up" in item["result"]
+        assert "add a GitHub token" in item["result"]            # no token: the backlog is slow, say how to speed it up
+        assert item["releases_count"] == 101 or item["releases_count"] == 102
+        first = item["releases_count"]
+        # next check: the rest of the tags; tags without a release are remembered and not asked again
+        calls.clear()
+        changed, summary, info = repos.sync_releases("acme/bigrel", 5)
+        assert info["releases_count"] == 102 and "still to look up" not in summary and first < 102
+        base = repos.releases_dir("acme/bigrel")
+        assert "first" in open(os.path.join(base, "old1", "RELEASE.md")).read()
+        assert "second" in open(os.path.join(base, "old2", "RELEASE.md")).read()
+        assert not os.path.exists(os.path.join(base, "notarelease"))
+        calls.clear()
+        repos.sync_releases("acme/bigrel", 5)
+        assert [x for x in calls if x != "list"] == []           # nothing left to look up
+        # nothing changed: releases.json is not written again
+        idx_file = os.path.join(base, "releases.json")
+        os.utime(idx_file, (1, 1))
+        repos.sync_releases("acme/bigrel", 5)
+        assert os.path.getmtime(idx_file) == 1
+        # tags without a release are asked again after a while, in case a release was added later
+        older["notarelease"] = {"id": 3, "tag_name": "notarelease", "body": "late", "published_at": "2019-01-01T00:00:00Z",
+                                "assets": []}
+        monkeypatch.setattr(repos, "NO_RELEASE_RECHECK", 0)
+        calls.clear()
+        _c, summary, info = repos.sync_releases("acme/bigrel", 5)
+        assert "notarelease" in calls and info["releases_count"] == 103
+        assert "late" in open(os.path.join(base, "notarelease", "RELEASE.md")).read()
+    finally:
+        srv.shutdown()
+
+
+def test_pause_everything_holds_all_work_and_survives_restart(c, monkeypatch):
+    monkeypatch.setattr(hub, "CHUNK", 64 * 1024)
+    c.post("/jobs/clear", data={"csrf": c.token})
+    base = os.path.join(M, "HuggingFace", "acme", "slow")
+    for ext in ("", ".part"):
+        if os.path.exists(os.path.join(base, "slow.gguf" + ext)):
+            os.remove(os.path.join(base, "slow.gguf" + ext))
+
+    def slow():
+        return [j for j in jobs.listing() if j["repo"] == "acme/slow"]
+    c.post("/queue", data={"csrf": c.token, "repo": "acme/slow", "target": "hf", "file": ["slow.gguf"]})
+    wait_for(lambda: any(j["status"] == "running" and j["done"] > 0 for j in slow()))
+    assert "Pause everything" in c.get("/").get_data(as_text=True)
+    r = c.post("/pause", data={"csrf": c.token, "for": ""}, follow_redirects=True)
+    page = r.get_data(as_text=True)
+    assert "Paused: everything is on hold" in page and "Resume everything" in page and storage.is_paused()
+    assert "Archive not connected" not in page                # a pause is not a missing drive
+    # the running download goes back to the queue with its partial file, and nothing else starts
+    wait_for(lambda: all(j["status"] == "queued" for j in slow()))
+    assert os.path.exists(os.path.join(base, "slow.gguf.part"))
+    assert jobs._next() is None
+    assert integrity.start() is False and dedup.start() is False
+    assert "Not started" in c.post("/pcs/pull", data={"csrf": c.token}, follow_redirects=True).get_data(as_text=True)
+    assert main.app.test_client().get("/healthz").data == b"ok"     # paused is healthy
+    # kept in DATA_DIR, so a restart (or an update) stays paused
+    assert os.path.exists(storage.PAUSE_FILE)
+    storage._pause["loaded"] = False
+    assert storage.is_paused()
+    r = c.post("/resume", data={"csrf": c.token}, follow_redirects=True)
+    assert "Resumed" in r.get_data(as_text=True) and not storage.is_paused()
+    assert not os.path.exists(storage.PAUSE_FILE)
+    assert all(j["status"] == "done" for j in wait_jobs(30) if j["repo"] == "acme/slow")
+    with open(os.path.join(base, "slow.gguf"), "rb") as f:
+        assert f.read() == SLOW
+    c.post("/jobs/clear", data={"csrf": c.token})
+
+
+def test_timed_pause_ends_by_itself(c):
+    c.post("/pause", data={"csrf": c.token, "for": "1h"})
+    p = storage.paused()
+    assert p and 3500 < p["until"] - time.time() <= 3600
+    storage.pause(until=time.time() - 1)          # its time has passed
+    assert storage.paused() is None and storage.ok()
+    c.post("/pause", data={"csrf": c.token, "for": "morning"})
+    until = datetime.fromtimestamp(storage.paused()["until"])
+    assert (until.hour, until.minute) == (8, 0) and 0 < until.timestamp() - time.time() <= 86400
+    c.post("/resume", data={"csrf": c.token})
+    assert not storage.is_paused()
+
+
+def test_scheduled_pull_cut_short_by_a_pause_runs_again(c, monkeypatch):
+    with puller.edit_cfg() as cfg:
+        if not cfg["pcs"]:
+            cfg["pcs"].append({"name": "SCHEDPC", "sources": {}, "enabled": True})
+        cfg["last_auto"] = "2000-01-01"
+        cfg["daily_time"] = "00:00"
+        cfg["enabled"] = True
+
+    calls = []
+
+    def fake_run():
+        calls.append(1)
+        if len(calls) == 1:
+            storage.pause()             # Pause everything pressed during the (first) scheduled pull
+        _release()
+    _release = lambda: puller._state.update(running=None)
+    monkeypatch.setattr(puller, "_run_acquired", fake_run)
+    try:
+        puller._wake.set()
+        wait_for(lambda: storage.is_paused(), 40)
+        time.sleep(0.5)
+        assert puller.load_cfg()["last_auto"] == "2000-01-01"      # not marked done: runs again after Resume
+        storage.resume()
+        wait_for(lambda: len(calls) == 2, 40)                       # ...and it does
+        wait_for(lambda: puller.load_cfg()["last_auto"] == time.strftime("%Y-%m-%d"))
+        assert not storage.is_paused()
+    finally:
+        storage.resume()
+        wait_for(lambda: not puller._state["running"])
+
+
+def test_repos_release_files_per_repo_and_trim(c, monkeypatch):
+    """Each repo can keep files for its own newest N releases; Trim deletes older files only when asked,
+    after showing what it frees, and keeps every release's notes."""
+    import repos
+    blobs = {f"tool-{v}.zip": os.urandom(100 * v) for v in range(1, 6)}
+    rels = [{"id": v, "tag_name": f"v{v}", "name": f"Tool {v}", "body": f"notes {v}",
+             "published_at": f"2026-0{v}-01T00:00:00Z",
+             "assets": [{"id": 10 + v, "name": f"tool-{v}.zip", "size": len(blobs[f"tool-{v}.zip"]),
+                         "browser_download_url": f"http://127.0.0.1:18779/dl/tool-{v}.zip",
+                         "digest": "sha256:" + hashlib.sha256(blobs[f"tool-{v}.zip"]).hexdigest()}]}
+            for v in range(5, 0, -1)]
+    app2 = Flask("fakeghtrim")
+
+    @app2.get("/repos/acme/trimtool/releases")
+    def lst():
+        return Response(json.dumps(rels if request.args.get("page", "1") == "1" else []), mimetype="application/json")
+
+    @app2.get("/repos/acme/trimtool")
+    def meta():
+        return {"description": "", "size": 1, "archived": False}
+
+    @app2.get("/dl/<name>")
+    def dl(name):
+        return Response(blobs[name])
+    srv = make_server("127.0.0.1", 18779, app2, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(repos, "GITHUB_API", "http://127.0.0.1:18779")
+        _bare, work = _upstream("acme/trimtool")
+        _commit(work, "a.txt", "a")
+        _g("push", "-q", "origin", "main", cwd=work)
+        c.post("/repos/settings", data={"csrf": c.token, "auto": "on", "every_hours": "24", "release_files": "5"})
+        c.post("/repos/add", data={"csrf": c.token, "repo": "acme/trimtool", "releases": "on"})
+        wait_for(lambda: not repos.status()["running"], 30)
+        base = repos.releases_dir("acme/trimtool")
+        files = lambda: sorted(n for v in range(1, 6) for n in os.listdir(os.path.join(base, f"v{v}")) if n.endswith(".zip"))
+        assert len(files()) == 5
+
+        # per-repo number, saved in place; bad values are refused
+        page = c.get("/repos").data.decode()
+        assert 'name="release_files"' in page and "Trim release files" in page
+        h = {"X-Requested-With": "fetch"}
+        r = c.post("/repos/options", data={"csrf": c.token, "slug": "acme/trimtool", "enabled": "on", "releases": "on",
+                                           "release_files": "2"}, headers=h)
+        assert r.json["ok"] and "until you press Trim" in r.json["message"]
+        assert repos.find("acme/trimtool")["release_files"] == 2 and repos.files_kept(repos.find("acme/trimtool")) == 2
+        r = c.post("/repos/options", data={"csrf": c.token, "slug": "acme/trimtool", "enabled": "on", "releases": "on",
+                                           "release_files": "abc"}, headers=h)
+        assert r.status_code == 400 and not r.json["ok"] and repos.find("acme/trimtool")["release_files"] == 2
+        # the old form (no number field) leaves the repo's number alone
+        c.post("/repos/options", data={"csrf": c.token, "slug": "acme/trimtool", "enabled": "on", "releases": "on"}, headers=h)
+        assert repos.find("acme/trimtool")["release_files"] == 2
+        assert len(files()) == 5                                  # lowering N deletes nothing by itself
+
+        # preview says what Trim would free; Trim deletes files of the older 3 only, notes stay
+        p = c.get("/repos/trim?slug=acme/trimtool").json
+        older = sum(len(blobs[f"tool-{v}.zip"]) for v in (1, 2, 3))
+        older += sum(os.path.getsize(os.path.join(base, f"v{v}", f"tool-{v}.zip.sha256")) for v in (1, 2, 3))
+        assert p["files"] == 3 and p["releases"] == 3 and p["bytes"] == older and "can't be undone" in p["message"]
+        assert len(files()) == 5                                  # the preview deletes nothing
+        # confirming with a different keep or count than the preview showed is refused
+        d = c.post("/repos/trim", data={"csrf": c.token, "slug": "acme/trimtool", "keep": "1", "files": "4"}, headers=h).json
+        assert not d["ok"] and "changed since the preview" in d["message"] and len(files()) == 5
+        # a release folder that is a link is never followed (its target is outside the archive's releases)
+        outside = os.path.join(TMP, "outside-models")
+        os.makedirs(outside, exist_ok=True)
+        with open(os.path.join(outside, "w.gguf"), "wb") as f:
+            f.write(b"model")
+        idx_file = os.path.join(base, "releases.json")
+        idx = json.load(open(idx_file))
+        idx["99"] = {"tag": "v0", "folder": "v0", "published": "2020-01-01T00:00:00Z", "files": {}}
+        json.dump(idx, open(idx_file, "w"))
+        os.symlink(outside, os.path.join(base, "v0"))
+        d = c.post("/repos/trim", data={"csrf": c.token, "slug": "acme/trimtool", "keep": "2", "files": "3"}, headers=h).json
+        assert os.path.exists(os.path.join(outside, "w.gguf"))
+        assert d["ok"] and "Deleted 3 file(s)" in d["message"]
+        assert files() == ["tool-4.zip", "tool-5.zip"]
+        for v in range(1, 6):
+            assert f"notes {v}" in open(os.path.join(base, f"v{v}", "RELEASE.md")).read()
+        idx = json.load(open(os.path.join(base, "releases.json")))
+        assert "tool-1.zip" in idx["1"]["trimmed"] and "tool-1.zip" not in idx["1"]["files"]
+        assert c.get("/repos/trim?slug=acme/trimtool").json["files"] == 0
+
+        # the next check doesn't fetch the trimmed files again
+        repos.sync_releases("acme/trimtool", repos.files_kept(repos.find("acme/trimtool")))
+        assert files() == ["tool-4.zip", "tool-5.zip"]
+        # empty = back to the page's number; raising it fetches the newer releases' files again
+        r = c.post("/repos/options", data={"csrf": c.token, "slug": "acme/trimtool", "enabled": "on", "releases": "on",
+                                           "release_files": ""}, headers=h)
+        assert repos.find("acme/trimtool")["release_files"] is None and r.json["started"]
+        wait_for(lambda: not repos.status()["running"], 30)
+        assert len(files()) == 5
+        # 0 = all: nothing to trim
+        repos.set_options("acme/trimtool", True, False, True, "0")
+        assert repos.trim_preview("acme/trimtool")["files"] == 0
+    finally:
+        srv.shutdown()
+
+
+def test_repos_token_logs_and_progress(c, monkeypatch):
+    """A GitHub token can be saved from the Repos page (checked with GitHub, kept 0600, never shown);
+    each log has a Copy log source; a long fetch logs its progress and one that stops growing is ended."""
+    import repos
+    state = {"code": 401}
+    app2 = Flask("fakeghtok")
+
+    @app2.get("/rate_limit")
+    def rl():
+        return Response("{}", status=state["code"], mimetype="application/json")
+    srv = make_server("127.0.0.1", 18780, app2, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(repos, "GITHUB_API", "http://127.0.0.1:18780")
+        monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+        repos.clear_token()
+        page = c.get("/repos").data.decode()
+        assert "not set" in page and 'id="token"' in page and ">Set token<" in page and 'href="#token"' in page
+        good = "github_pat_" + "A1b2C3d4" * 6
+        r = c.post("/repos/token", data={"csrf": c.token, "action": "save", "token": "hello"}, follow_redirects=True)
+        assert b"look like a GitHub token" in r.data and repos.token() == ""
+        r = c.post("/repos/token", data={"csrf": c.token, "action": "save", "token": good}, follow_redirects=True)
+        assert b"accept this token" in r.data and repos.token() == ""          # GitHub said 401: nothing saved
+        state["code"] = 200
+        r = c.post("/repos/token", data={"csrf": c.token, "action": "save", "token": good}, follow_redirects=True)
+        page = r.data.decode()
+        assert "GitHub accepted it" in page and repos.token() == good
+        assert good not in page and "ends …" + good[-4:] in page               # only the last 4 characters shown
+        assert oct(os.stat(repos.TOKEN_FILE).st_mode & 0o777) == "0o600"
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp_" + "Z" * 36)                 # the saved one wins over .env
+        assert repos.token() == good and repos.token_info() == {"source": "saved", "tail": good[-4:], "env_too": True}
+        assert "used instead of the one in" in c.get("/repos").data.decode()
+        r = c.post("/repos/token", data={"csrf": c.token, "action": "clear"}, follow_redirects=True)
+        assert b"in .env is used again" in r.data and not os.path.exists(repos.TOKEN_FILE)
+        assert repos.token().startswith("ghp_") and repos.token_info()["source"] == "env"
+        page = c.get("/repos").data.decode()
+        assert "in use from" in page and "ZZZZ" in page and "Save token" in page   # the box can still replace it
+        monkeypatch.delenv("GITHUB_TOKEN")
+        assert repos.token() == "" and repos.token_info()["source"] is None
+    finally:
+        srv.shutdown()
+
+    # Copy log: each activity log as plain text; unknown names are 404
+    repos.LOG.add("a line for the copy button")
+    r = c.get("/logs/repos.txt")
+    assert r.status_code == 200 and "a line for the copy button" in r.data.decode() and r.mimetype == "text/plain"
+    assert c.get("/logs/nope.txt").status_code == 404
+    for page in ("/repos", "/installers"):
+        assert "copylog" in c.get(page).data.decode()
+
+    # a long fetch logs its size, and one whose folder stops growing is stopped
+    monkeypatch.setattr(repos, "PROGRESS_EVERY", 0)
+    monkeypatch.setattr(repos, "STALL", 0)
+    d = tempfile.mkdtemp()
+    t0 = time.time()
+    with pytest.raises(repos.RepoError, match="hadn't grown"):
+        repos.git(["-c", "alias.slp=!sleep 60", "slp"], cwd=d, guard_space=True)
+    assert time.time() - t0 < 30
+    assert "still running git -c" in repos.LOG.text()
+
+
+def test_repos_release_file_filter(c, monkeypatch):
+    """A per-repo file filter decides which release files are downloaded; Trim removes kept files it now
+    leaves out (after the preview), even in the newest releases. Notes always stay."""
+    import repos
+    names = ["tool-darwin.zip", "tool-linux-amd64.tgz", "tool-linux-amd64-rocm.tgz", "tool-linux-arm64.tgz",
+             "ToolSetup.exe", "tool-windows-arm64.zip"]
+    blobs = {n: os.urandom(64 + i) for i, n in enumerate(names)}
+    rel = {"id": 1, "tag_name": "v1", "name": "v1", "body": "notes", "published_at": "2026-12-01T00:00:00Z",
+           "assets": [{"id": 10 + i, "name": n, "size": len(blobs[n]),
+                       "browser_download_url": f"http://127.0.0.1:18781/dl/{n}",
+                       "digest": "sha256:" + hashlib.sha256(blobs[n]).hexdigest()} for i, n in enumerate(names)]}
+    app2 = Flask("fakeghflt")
+
+    @app2.get("/repos/acme/flt/releases")
+    def lst():
+        return Response(json.dumps([rel] if request.args.get("page", "1") == "1" else []), mimetype="application/json")
+
+    @app2.get("/dl/<name>")
+    def dl(name):
+        return Response(blobs[name])
+    srv = make_server("127.0.0.1", 18781, app2, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(repos, "GITHUB_API", "http://127.0.0.1:18781")
+        assert repos.wanted("Ollama-darwin.zip", "!*darwin*") is False
+        assert repos.wanted("ollama-linux-amd64-rocm.tgz", "!*darwin* !*arm64*") is True
+        assert repos.wanted("x.exe", "*.exe *.zip") and not repos.wanted("x.tgz", "*.exe *.zip")
+        with pytest.raises(repos.RepoError):
+            repos._filter_value("rm -rf /;")
+        repos.add("acme/flt", releases=True)
+        h = {"X-Requested-With": "fetch"}
+        r = c.post("/repos/options", data={"csrf": c.token, "slug": "acme/flt", "enabled": "on", "releases": "on",
+                                           "release_files": "", "release_filter": "!*darwin*, !*arm64*"}, headers=h)
+        assert r.json["ok"] and repos.find("acme/flt")["release_filter"] == "!*darwin* !*arm64*"
+        r = c.post("/repos/options", data={"csrf": c.token, "slug": "acme/flt", "enabled": "on", "releases": "on",
+                                           "release_files": "", "release_filter": "bad;name"}, headers=h)
+        assert r.status_code == 400 and repos.find("acme/flt")["release_filter"] == "!*darwin* !*arm64*"
+        base = repos.releases_dir("acme/flt")
+        repos.sync_releases("acme/flt", 5, repos.find("acme/flt")["release_filter"])
+        got = sorted(n for n in os.listdir(os.path.join(base, "v1")) if not n.endswith(".sha256") and n != "RELEASE.md")
+        assert got == ["ToolSetup.exe", "tool-linux-amd64-rocm.tgz", "tool-linux-amd64.tgz"]   # ROCm kept
+        # a copy whose check was cut short (no size recorded yet) still offers Trim
+        os.makedirs(repos.path_of("acme/flt"), exist_ok=True)
+        assert not repos.find("acme/flt").get("release_size")
+        assert 'class="small rtrim" data-slug="acme/flt"' in c.get("/repos").data.decode()
+
+        # narrowing the filter later: Trim (after its preview) removes kept files it now leaves out, notes stay
+        c.post("/repos/options", data={"csrf": c.token, "slug": "acme/flt", "enabled": "on", "releases": "on",
+                                       "release_files": "", "release_filter": "!*darwin* !*arm64* !*rocm*"}, headers=h)
+        p = c.get("/repos/trim?slug=acme/flt").json
+        assert p["files"] == 1 and "file filter" in p["message"]
+        d = c.post("/repos/trim", data={"csrf": c.token, "slug": "acme/flt", "keep": str(p["keep"]),
+                                        "files": str(p["files"])}, headers=h).json
+        assert d["ok"]
+        left = sorted(os.listdir(os.path.join(base, "v1")))
+        assert "tool-linux-amd64-rocm.tgz" not in left and "tool-linux-amd64-rocm.tgz.sha256" not in left
+        assert "RELEASE.md" in left and "tool-linux-amd64.tgz" in left
+        # the next check doesn't fetch what the filter leaves out
+        repos.sync_releases("acme/flt", 5, repos.find("acme/flt")["release_filter"])
+        assert "tool-linux-amd64-rocm.tgz" not in os.listdir(os.path.join(base, "v1"))
+    finally:
+        srv.shutdown()
+
+
+def test_repos_token_expiry(c, monkeypatch, tmp_path):
+    """The token's expiry date (GitHub's github-authentication-token-expiration header) shows in the box; under
+    14 days left, or refused, it warns on the Repos page and in the health check; a refused token says so."""
+    import repos
+    from datetime import datetime, timedelta, timezone
+    state = {"code": 200, "exp": ""}
+    app2 = Flask("fakeghexp")
+
+    @app2.get("/rate_limit")
+    def rl():
+        h = {"github-authentication-token-expiration": state["exp"]} if state["exp"] else {}
+        return Response("{}", status=state["code"], mimetype="application/json", headers=h)
+
+    @app2.get("/repos/<o>/<n>/releases")
+    def rels(o, n):
+        return Response("[]", status=state["code"], mimetype="application/json")
+    srv = make_server("127.0.0.1", 18782, app2, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(repos, "GITHUB_API", "http://127.0.0.1:18782")
+        monkeypatch.setattr(repos, "TOKEN_META", str(tmp_path / "meta.json"))
+        monkeypatch.setattr(repos, "_tok_meta", {"loaded": False, "data": {}})
+        monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+        good = "github_pat_" + "E5f6G7h8" * 6
+        far = datetime.now(timezone.utc) + timedelta(days=60)
+        state["exp"] = far.strftime("%Y-%m-%d %H:%M:%S UTC")
+        c.post("/repos/token", data={"csrf": c.token, "action": "save", "token": good})
+        e = repos.token_expiry()
+        assert e["known"] and not e["expired"] and 59 < e["days"] <= 60
+        page = c.get("/repos").data.decode()
+        assert "expires " + far.astimezone().strftime("%d/%m/%Y") in page and "59 days left" in page
+        assert repos.token_warning() == "" and main.app.test_client().get("/healthz").data == b"ok"
+        # under 14 days: warning on the page and in the health check (still healthy)
+        soon = datetime.now(timezone.utc) + timedelta(days=5, hours=1)
+        state["exp"] = soon.strftime("%Y-%m-%d %H:%M:%S +0000")
+        assert repos.check_token(good) is True
+        assert "expires in 5 days" in repos.token_warning()
+        h = main.app.test_client().get("/healthz")
+        assert h.status_code == 200 and h.data == b"ok (warning: GitHub token needs attention, see the Repos page)"
+        assert "expires in 5 days" in c.get("/repos").data.decode()
+        assert good not in h.data.decode() and good not in open(repos.TOKEN_META).read()   # never the token
+        # GitHub refuses it (expired or revoked): checks say so plainly
+        state["code"] = 401
+        with pytest.raises(repos.RepoError, match="expired or was revoked"):
+            repos._list_releases("acme/x", set())
+        assert repos.token_expiry()["expired"] and "expired or was revoked" in repos.token_warning()
+        assert "expired or refused by GitHub" in c.get("/repos").data.decode()
+        assert b"needs attention" in main.app.test_client().get("/healthz").data
+        # a new token starts fresh; one without an expiry date says so
+        state.update(code=200, exp="")
+        new = "github_pat_" + "J9k0L1m2" * 6
+        c.post("/repos/token", data={"csrf": c.token, "action": "save", "token": new})
+        assert repos.token_expiry() == {"known": True, "expires": None, "days": None, "expired": False}
+        assert "no expiry date" in c.get("/repos").data.decode() and repos.token_warning() == ""
+        assert repos._parse_expiry("2027-01-12 00:00:00 -0700") == datetime(2027, 1, 12, 7, tzinfo=timezone.utc).timestamp()
+    finally:
+        repos.clear_token()
+        srv.shutdown()
+
+
+def test_add_pc_with_setup_command(c, monkeypatch):
+    import pairing
+    pairing._reset_for_tests()
+    monkeypatch.setenv("SMB_USERNAME", "nasbackup")
+    monkeypatch.setenv("SMB_PASSWORD", "s3cret")
+    started = []
+    monkeypatch.setattr(puller, "run_async", lambda names=None: started.append(names))
+    cl = main.app.test_client()                         # the PC: no login, no cookie, only the code
+    assert cl.post("/pcs/pair").status_code in (302, 400)   # making a code needs the signed-in page
+    assert not pairing.active()
+    assert c.post("/pcs/pair", data={"csrf": c.token}).status_code == 302
+    code = pairing.active()[0][0]
+    page = c.get("/pcs").data.decode()
+    assert f"irm http://localhost/join/{code} | iex" in page and "which other computers can't reach" in page    # localhost: warned
+
+    # the one-liner's script carries the code; a wrong code only gets a message
+    s = cl.get(f"/join/{code.lower()}").data.decode()
+    assert f"$code = '{code}'" in s and "$nas = 'http://localhost'" in s and "-PairCode $code" in s
+    bad = cl.get("/join/WRONG123").data.decode()
+    assert bad.startswith("Write-Host 'This setup code has expired") and "PairCode" not in bad
+    f = cl.get(f"/join/{code}/files/Share-Models-For-NAS.ps1")
+    assert f.status_code == 200 and b"PairCode" in f.data
+    assert cl.get(f"/join/{code}/files/Get-Models-From-NAS.ps1").status_code == 200
+    assert cl.get(f"/join/{code}/files/..%2Fnas%2F.env").status_code == 404
+    assert cl.get(f"/join/{code}/files/README.md").status_code == 404
+    assert cl.get("/join/WRONG123/files/Share-Models-For-NAS.ps1").status_code == 404
+
+    # the share script (as administrator): SMB account, then register; helper token only after that
+    assert cl.post(f"/api/join/{code}/smb").get_json() == {"username": "nasbackup", "password": "s3cret"}
+    assert cl.post(f"/api/join/{code}/helper").status_code == 409
+    for addr in ("8.8.8.8", "127.0.0.1", "not-an-ip", ""):
+        r = cl.post(f"/api/join/{code}/register", json={"name": "newpc", "address": addr, "shares": ["ai-lmstudio-models"]})
+        assert r.status_code == 400, addr
+    r = cl.post(f"/api/join/{code}/register", json={"name": "newpc", "address": "192.168.1.40",
+                                                     "shares": ["ai-lmstudio-models", "ai-comfyui-models", "C$", "../x"]})
+    assert r.status_code == 200 and r.get_json() == {"ok": True, "pc": "NEWPC", "added": True, "pull_started": True, "helper": True}
+    pc = next(p for p in puller.load_cfg()["pcs"] if p["name"] == "NEWPC")
+    assert pc["sources"] == {"lms": r"\\192.168.1.40\ai-lmstudio-models", "comfy": r"\\192.168.1.40\ai-comfyui-models"}
+    assert pc["track_address"] and pc["enabled"] and started == [["NEWPC"]]
+    assert "added by the one-command setup" in "\n".join(puller.status()["log"])
+    r = cl.post(f"/api/join/{code}/helper").get_json()
+    assert r["pc"] == "NEWPC" and r["token"] == "tok123" and len(r["pc_secret"]) > 30
+    secret = r["pc_secret"]
+    pc = next(p for p in puller.load_cfg()["pcs"] if p["name"] == "NEWPC")
+    assert secret not in json.dumps(pc) and pc["helper_hash"] == hashlib.sha256(secret.encode()).hexdigest()
+    for u in (f"/api/join/{code}/helper", f"/api/join/{code}/smb", f"/api/join/{code}/register"):
+        assert cl.post(u, json={}).status_code == 404          # used up
+    assert not pairing.active()
+
+    # the helper reports the PC's address every minute: a new DHCP address moves the share paths
+    h = {"Authorization": "Bearer tok123", "X-PC-Secret": secret}
+    before = os.stat(puller.CFG_PATH).st_mtime_ns
+    assert cl.get("/api/pc/NEWPC/sends", headers={**h, "X-PC-Address": "192.168.1.40"}).status_code == 200
+    assert os.stat(puller.CFG_PATH).st_mtime_ns == before            # same address: pcs.json not written
+    for junk in ("8.8.8.8", "localhost", "192.168.1.41\\evil"):
+        cl.get("/api/pc/NEWPC/sends", headers={**h, "X-PC-Address": junk})
+    assert os.stat(puller.CFG_PATH).st_mtime_ns == before
+    # PULL_TOKEN alone (any PC's helper) or another PC's secret can't move it
+    cl.get("/api/pc/NEWPC/sends", headers={"Authorization": "Bearer tok123", "X-PC-Address": "192.168.1.66"})
+    cl.get("/api/pc/NEWPC/sends", headers={**h, "X-PC-Secret": "x" * 43, "X-PC-Address": "192.168.1.66"})
+    assert os.stat(puller.CFG_PATH).st_mtime_ns == before
+    cl.get("/api/pc/NEWPC/sends", headers={**h, "X-PC-Address": "192.168.1.77"})
+    pc = next(p for p in puller.load_cfg()["pcs"] if p["name"] == "NEWPC")
+    assert pc["sources"]["lms"] == r"\\192.168.1.77\ai-lmstudio-models" and pc["address"] == "192.168.1.77"
+    assert "PC address changed from 192.168.1.40 to 192.168.1.77" in "\n".join(puller.status()["log"])
+    # a PC added by hand is never moved
+    with puller.edit_cfg() as cfg:
+        cfg["pcs"].append({"name": "HANDPC", "enabled": True, "sources": {"lms": r"\\192.168.1.50\ai-lmstudio-models"}})
+    cl.get("/api/pc/HANDPC/sends", headers={**h, "X-PC-Address": "192.168.1.51"})
+    assert next(p for p in puller.load_cfg()["pcs"] if p["name"] == "HANDPC")["sources"]["lms"].startswith(r"\\192.168.1.50")
+
+    # a plain code never takes over a PC added by hand; a code made on its card ("Set up again") does
+    c.post("/pcs/pair", data={"csrf": c.token})
+    plain = pairing.active()[0][0]
+    r = cl.post(f"/api/join/{plain}/register", json={"name": "HANDPC", "address": "192.168.1.90", "shares": ["ai-lmstudio-models"]})
+    assert r.status_code == 409 and "Set up again" in r.get_json()["error"]
+    assert not next(p for p in puller.load_cfg()["pcs"] if p["name"] == "HANDPC").get("track_address")
+    assert c.post("/pcs/pair", data={"csrf": c.token, "for_pc": "NOSUCH"}).status_code == 404
+    c.post("/pcs/pair", data={"csrf": c.token, "for_pc": "HANDPC"})
+    assert "only sets up HANDPC again" in c.get("/pcs").data.decode()
+    bound = pairing.active()[0][0]
+    r = cl.post(f"/api/join/{bound}/register", json={"name": "WHATEVER", "address": "192.168.1.90", "shares": ["ai-lmstudio-models"]})
+    assert r.get_json()["pc"] == "HANDPC" and r.get_json()["added"] is False
+    hp = next(p for p in puller.load_cfg()["pcs"] if p["name"] == "HANDPC")
+    assert hp["track_address"] and hp["sources"]["lms"].startswith(r"\\192.168.1.90")
+    assert not any(p["name"] == "WHATEVER" for p in puller.load_cfg()["pcs"])
+
+    # a plain code can't change a PC added by pairing either; Set up again on its card updates it in place
+    c.post("/pcs/pair", data={"csrf": c.token})
+    plain2 = pairing.active()[0][0]
+    r = cl.post(f"/api/join/{plain2}/register", json={"name": "NEWPC", "address": "192.168.1.80", "shares": ["ai-ollama-models"]})
+    assert r.status_code == 409
+    c.post("/pcs/pair", data={"csrf": c.token, "for_pc": "NEWPC"})
+    code2 = pairing.active()[0][0]
+    r = cl.post(f"/api/join/{code2}/register", json={"name": "NEWPC", "address": "192.168.1.80", "shares": ["ai-ollama-models"]})
+    assert r.get_json()["added"] is False
+    pc = next(p for p in puller.load_cfg()["pcs"] if p["name"] == "NEWPC")
+    assert pc["sources"]["ollama"] == r"\\192.168.1.80\ai-ollama-models" and pc["sources"]["lms"].startswith(r"\\192.168.1.77")
+
+    # no SMB account set: no code, and the page says why
+    monkeypatch.delenv("SMB_PASSWORD")
+    pairing._reset_for_tests()
+    c.post("/pcs/pair", data={"csrf": c.token})
+    assert not pairing.active()
+    with puller.edit_cfg() as cfg:
+        cfg["pcs"] = [p for p in cfg["pcs"] if p["name"] not in ("NEWPC", "HANDPC")]
+
+
+def test_setup_code_guessing_is_locked_out(monkeypatch):
+    import pairing
+    pairing._reset_for_tests()
+    code, _ = pairing.new_code()
+    cl = main.app.test_client()
+    for i in range(pairing.MAX_BAD):
+        assert cl.post(f"/api/join/BAD{i}/smb").status_code == 404
+    r = cl.post(f"/api/join/{code}/smb")
+    assert r.status_code == 429                        # that device waits a minute, even with the right code
+    other = {"REMOTE_ADDR": "192.168.1.33"}
+    assert cl.post(f"/api/join/{code}/smb", environ_base=other).status_code != 429     # another device isn't blocked
+    for i in range(pairing.MAX_BAD_ALL):
+        cl.post(f"/api/join/BAD{i}/smb", environ_base={"REMOTE_ADDR": f"192.168.2.{i}"})
+    assert cl.post(f"/api/join/{code}/smb", environ_base=other).status_code == 429     # many devices guessing: all wait
+    monkeypatch.setattr(pairing, "_now", lambda: time.time() + 61)
+    assert cl.post(f"/api/join/{code}/smb").status_code != 429
+    monkeypatch.setattr(pairing, "_now", lambda: time.time() + 31 * 60)
+    assert cl.post(f"/api/join/{code}/smb").status_code == 404    # expired after 30 minutes
+    pairing._reset_for_tests()
+
+
+def test_repos_trim_all(c, monkeypatch):
+    """Trim release files (all repos): one preview with the totals; deletes only what each repo's own Trim
+    would, and nothing if the plan changed since the preview."""
+    import repos
+    plans = {"acme/a": [("v1", [("/x/a1", 100), ("/x/a1.sha256", 10)])], "acme/b": [], "acme/c": [("v2", [("/x/c1", 50)])]}
+    monkeypatch.setattr(repos, "load", lambda: {"repos": [{"slug": s, "releases": True} for s in plans] + [{"slug": "acme/n"}]})
+    monkeypatch.setattr(repos, "trim_preview", lambda slug: {
+        "keep": 5, "releases": len(plans[slug]), "files": sum(1 for _, f in plans[slug] for fp, _ in f if not fp.endswith(".sha256")),
+        "bytes": sum(sz for _, f in plans[slug] for _, sz in f)})
+    done = []
+    monkeypatch.setattr(repos, "trim_releases", lambda slug, keep, files: done.append((slug, keep, files)) or
+                        {"keep": keep, "releases": 1, "files": files, "bytes": 1})
+    p = c.get("/repos/trim-all").json
+    assert p["files"] == 2 and p["bytes"] == 160 and p["repos"] == 2 and "acme/a" in p["message"]
+    h = {"X-Requested-With": "fetch"}
+    # one repo's count moves from a to c: the total is the same, but it isn't what was shown, so nothing goes
+    plans["acme/a"], plans["acme/c"] = [], [("v2", [("/x/c1", 50), ("/x/c2", 5)])]
+    d = c.post("/repos/trim-all", data={"csrf": c.token, "plan": p["plan"]}, headers=h).json
+    assert not d["ok"] and "changed since" in d["message"] and done == []
+    d = c.post("/repos/trim-all", data={"csrf": c.token}, headers=h).json                    # no preview at all
+    assert not d["ok"] and done == []
+    plans["acme/a"], plans["acme/c"] = [("v1", [("/x/a1", 100), ("/x/a1.sha256", 10)])], [("v2", [("/x/c1", 50)])]
+    d = c.post("/repos/trim-all", data={"csrf": c.token, "plan": p["plan"]}, headers=h).json
+    assert d["ok"] and done == [("acme/a", 5, 1), ("acme/c", 5, 1)]
+    assert c.post("/repos/trim-all", data={"plan": p["plan"]}, headers=h).status_code in (400, 403)  # CSRF needed
+    # a repo that can't be trimmed part-way: the message says what was already done
+    done.clear()
+
+    def fail_c(slug, keep, files):
+        if slug == "acme/c":
+            raise repos.RepoError("A check is running; trim when it has finished.")
+        done.append(slug)
+        return {"keep": keep, "releases": 1, "files": files, "bytes": 1024 ** 3}
+    monkeypatch.setattr(repos, "trim_releases", fail_c)
+    d = c.post("/repos/trim-all", data={"csrf": c.token, "plan": c.get("/repos/trim-all").json["plan"]}, headers=h).json
+    assert not d["ok"] and d["message"].startswith("Trimmed 1 file(s), 1.00 GB, from 1 repo(s), then stopped at acme/c")
+
+
+def _code(msg):
+    return msg.rsplit("type this code: ", 1)[1].strip()
+
+
+def test_repos_delete_needs_code(c):
+    """Delete takes a repo off the list AND deletes its copy and releases, only with the code from the question."""
+    import repos
+    repos.add("acme/gone", releases=True)
+    os.makedirs(os.path.join(repos.path_of("acme/gone"), "objects"))
+    open(os.path.join(repos.path_of("acme/gone"), "objects", "x"), "wb").write(b"x" * 100)
+    os.makedirs(os.path.join(repos.releases_dir("acme/gone"), "v1"))
+    open(os.path.join(repos.releases_dir("acme/gone"), "v1", "a.zip"), "wb").write(b"y" * 50)
+    assert 'class="small danger delgood"' in c.get("/repos").data.decode()
+    p = c.get("/repos/delete?slug=acme/gone").json
+    assert p["ok"] and "acme/gone" in p["message"] and "can't be undone" in p["message"]
+    code = _code(p["message"])
+    # no code, a wrong code, no CSRF: nothing is deleted
+    c.post("/repos/delete", data={"csrf": c.token, "slug": "acme/gone"})
+    assert repos.find("acme/gone") and os.path.isdir(repos.path_of("acme/gone"))
+    assert c.post("/repos/delete", data={"slug": "acme/gone", "code": code}).status_code in (400, 403)
+    r = c.post("/repos/delete", data={"csrf": c.token, "slug": "acme/gone", "code": "WRONG"}, follow_redirects=True)
+    assert "the code didn" in r.data.decode() and os.path.isdir(repos.releases_dir("acme/gone"))
+    # the right code (in any case): both folders go, and the repo is off the list
+    r = c.post("/repos/delete", data={"csrf": c.token, "slug": "acme/gone", "code": code.lower()}, follow_redirects=True)
+    assert "Deleted acme/gone" in r.data.decode()
+    assert not repos.find("acme/gone") and not os.path.exists(repos.path_of("acme/gone"))
+    assert not os.path.exists(repos.releases_dir("acme/gone"))
+    # a used code can't be used again; a check running blocks Delete
+    repos.add("acme/gone")
+    os.makedirs(repos.path_of("acme/gone"))
+    assert c.post("/repos/delete", data={"csrf": c.token, "slug": "acme/gone", "code": code}).status_code == 302
+    assert os.path.isdir(repos.path_of("acme/gone"))
+    code = _code(c.get("/repos/delete?slug=acme/gone").json["message"])
+    repos._state["running"] = True
+    try:
+        r = c.post("/repos/delete", data={"csrf": c.token, "slug": "acme/gone", "code": code}, follow_redirects=True)
+        assert "check is running" in r.data.decode() and os.path.isdir(repos.path_of("acme/gone"))
+    finally:
+        repos._state["running"] = False
+    repos.remove("acme/gone")
+
+
+def test_delcode_tries_and_expiry(monkeypatch):
+    import delcode
+    code = delcode.issue(("x",))
+    for _ in range(delcode.TRIES):
+        assert not delcode.take(("x",), "nope")
+    assert not delcode.take(("x",), code)                 # dropped after too many wrong codes
+    code = delcode.issue(("x",))
+    monkeypatch.setattr(delcode.time, "time", lambda: 10 ** 12)
+    assert not delcode.take(("x",), code)                 # too old
+
+
+def test_library_delete_models(c, monkeypatch):
+    """Delete on the Library: a folder model, a ComfyUI file, an Ollama model (shared blobs kept). Needs the code;
+    waits while something could be using the files; drops the checksum records."""
+    lms = os.path.join(M, "LM_Studio", "models", "delpub", "delmod")
+    os.makedirs(lms)
+    open(os.path.join(lms, "m.gguf"), "wb").write(b"g" * 200)
+    open(os.path.join(lms, "README.md"), "w").write("x")
+    library.invalidate()
+    page = c.get("/library").data.decode()
+    assert "delpub/delmod" in page and 'class="small danger delgood"' in page
+    with pytest.raises(library.DeleteError):
+        library.delete_plan(M, "lms", "../x")
+    with pytest.raises(library.DeleteError):
+        library.delete_plan(M, "lms", "delpub/../../x")
+    assert not c.get("/library/delete?store=lms&name=nope/none").json["ok"]
+    p = c.get("/library/delete?store=lms&name=delpub/delmod").json
+    assert p["ok"] and "2 file(s)" in p["message"] and "copies it back" in p["message"]
+    code = _code(p["message"])
+    r = c.post("/library/delete", data={"csrf": c.token, "store": "lms", "name": "delpub/delmod", "code": "AAAAA"},
+               follow_redirects=True)
+    assert "the code didn" in r.data.decode() and os.path.isdir(lms)
+    # a download still queued into that folder blocks it
+    monkeypatch.setattr(jobs, "unfinished", lambda: [{"id": 1, "repo": "o/r", "path": "m2.gguf",
+                                                      "dest": os.path.join(lms, "m2.gguf"), "status": "cancelled"}])
+    r = c.post("/library/delete", data={"csrf": c.token, "store": "lms", "name": "delpub/delmod", "code": code},
+               follow_redirects=True)
+    assert "download queue" in r.data.decode() and os.path.isdir(lms)
+    monkeypatch.setattr(jobs, "unfinished", lambda: [])
+    code = _code(c.get("/library/delete?store=lms&name=delpub/delmod").json["message"])
+    with integrity._db() as con:
+        con.execute("INSERT OR REPLACE INTO files (path, status) VALUES (?, 'ok')", ("LM_Studio/models/delpub/delmod/m.gguf",))
+    r = c.post("/library/delete", data={"csrf": c.token, "store": "lms", "name": "delpub/delmod", "code": code},
+               follow_redirects=True)
+    assert "Deleted delpub/delmod" in r.data.decode()
+    assert not os.path.exists(os.path.dirname(lms))      # the empty publisher folder goes too
+    assert "LM_Studio/models/delpub/delmod/m.gguf" not in integrity.by_path()
+
+    # ComfyUI: one file; its empty sub-folder goes, the store folder stays
+    cf = os.path.join(M, "ComfyUI", "models", "loras", "deltest", "x.safetensors")
+    os.makedirs(os.path.dirname(cf))
+    open(cf, "wb").write(b"s" * 10)
+    code = _code(c.get("/library/delete?store=comfy&name=loras/deltest/x.safetensors").json["message"])
+    c.post("/library/delete", data={"csrf": c.token, "store": "comfy", "name": "loras/deltest/x.safetensors", "code": code})
+    assert not os.path.exists(cf) and not os.path.exists(os.path.dirname(cf)) and os.path.isdir(os.path.join(M, "ComfyUI", "models"))
+
+    # Ollama: the manifest and its own blobs go; a blob another model uses stays. Other tests' manifests
+    # (one of them deliberately unreadable) are set aside meanwhile.
+    mroot = os.path.join(M, "Ollama", "models", "manifests")
+    if os.path.isdir(mroot):
+        os.rename(mroot, mroot + ".aside")
+    try:
+        _ollama_delete_part(c, monkeypatch)
+    finally:
+        if os.path.isdir(mroot + ".aside"):
+            shutil.rmtree(mroot, ignore_errors=True)
+            os.rename(mroot + ".aside", mroot)
+    library.invalidate()
+
+
+def _ollama_delete_part(c, monkeypatch):
+    ob = os.path.join(M, "Ollama", "models", "blobs")
+    md = os.path.join(M, "Ollama", "models", "manifests", "registry.ollama.ai", "library", "delllm")
+    os.makedirs(ob, exist_ok=True)
+    os.makedirs(md)
+    for d in ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"):
+        open(os.path.join(ob, "sha256-" + d), "wb").write(b"b" * 30)
+    man = lambda ds: json.dumps({"config": {"digest": "sha256:" + ds[0], "size": 30},
+                                 "layers": [{"digest": "sha256:" + d, "size": 30} for d in ds[1:]]})
+    open(os.path.join(md, "a"), "w").write(man(["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]))
+    open(os.path.join(md, "b"), "w").write(man(["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"]))
+    p = c.get("/library/delete?store=ollama&name=delllm:a").json
+    assert "1 blob(s) that other Ollama models also use are kept" in p["message"]
+    c.post("/library/delete", data={"csrf": c.token, "store": "ollama", "name": "delllm:a", "code": _code(p["message"])})
+    assert not os.path.exists(os.path.join(md, "a")) and not os.path.exists(os.path.join(ob, "sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+    assert os.path.exists(os.path.join(ob, "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")) and os.path.exists(os.path.join(md, "b"))
+    # a digest that isn't a plain sha256 never becomes a path (it could point at another model's file)
+    victim = os.path.join(M, "LM_Studio", "models", "vpub", "vmod", "w.gguf")
+    os.makedirs(os.path.dirname(victim))
+    open(victim, "wb").write(b"v")
+    os.makedirs(os.path.join(ob, "sha256-evil"))
+    open(os.path.join(md, "trav"), "w").write(json.dumps({"config": {"digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "size": 1}, "layers": [
+        {"digest": "sha256:evil/../../../../LM_Studio/models/vpub/vmod/w.gguf", "size": 1}]}))
+    plan = library.delete_plan(M, "ollama", "delllm:trav")
+    assert victim not in plan["files"] and all(os.path.dirname(f) == ob for f in plan["files"][1:])
+    os.remove(os.path.join(md, "trav"))
+    shutil.rmtree(os.path.join(M, "LM_Studio", "models", "vpub"))
+    os.rmdir(os.path.join(ob, "sha256-evil"))
+    # a manifest that can't be read: its blobs might be shared, so nothing is deleted
+    open(os.path.join(md, "broken"), "w").write('{"config": {"digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"')
+    with pytest.raises(library.DeleteError, match="couldn't be read"):
+        library.delete_plan(M, "ollama", "delllm:b")
+    os.remove(os.path.join(md, "broken"))
+    # a manifest saved with a BOM is read (and its blobs count as used)
+    open(os.path.join(md, "bom"), "w", encoding="utf-8-sig").write(man(["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]))
+    assert library.delete_plan(M, "ollama", "delllm:b")["kept"] == 1
+    os.remove(os.path.join(md, "bom"))
+    # a pull from the PCs running blocks deleting a PC-copied model
+    code = _code(c.get("/library/delete?store=ollama&name=delllm:b").json["message"])
+    monkeypatch.setattr(puller, "status", lambda: {"running": "PC1"})
+    r = c.post("/library/delete", data={"csrf": c.token, "store": "ollama", "name": "delllm:b", "code": code},
+               follow_redirects=True)
+    assert "pull from the PCs is running" in r.data.decode() and os.path.exists(os.path.join(md, "b"))
+    monkeypatch.undo()
+    code = _code(c.get("/library/delete?store=ollama&name=delllm:b").json["message"])
+    c.post("/library/delete", data={"csrf": c.token, "store": "ollama", "name": "delllm:b", "code": code})
+    assert not os.path.exists(md) and not os.path.exists(os.path.join(ob, "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    library.invalidate()
+
+
+def test_repos_no_step_hangs_silently(monkeypatch, tmp_path):
+    """Every git step has a time limit (a hung quick step no longer holds up the check all night), and with
+    nothing logged for a while the log says which repo and step is running."""
+    import repos
+    d = str(tmp_path)
+    t0 = time.monotonic()
+    with pytest.raises(repos.RepoError, match="took too long"):
+        repos.git(["-c", "alias.slp=!sleep 30", "slp"], cwd=d, timeout=1)
+    assert time.monotonic() - t0 < 20 and repos._state["step"] == "git -c"
+    monkeypatch.setattr(repos, "GIT_TIMEOUT", 1)
+    t0 = time.monotonic()
+    with pytest.raises(repos.RepoError, match="took too long"):        # the default limit applies too
+        repos.git(["-c", "alias.slp=!sleep 30", "slp"], cwd=d)
+    assert time.monotonic() - t0 < 20
+    # the watch line
+    monkeypatch.setattr(repos, "WATCH_EVERY", 0.05)
+    monkeypatch.setattr(repos, "QUIET_LOG", 0)
+    monkeypatch.setitem(repos._state, "running", True)
+    monkeypatch.setitem(repos._state, "current", "acme/slow")
+    monkeypatch.setitem(repos._state, "run", 7)
+    repos._step("git ls-remote")
+    old = threading.Thread(target=repos._watch, args=(6,), daemon=True)    # an earlier run's watcher ends
+    old.start()
+    old.join(2)
+    assert not old.is_alive()
+    th = threading.Thread(target=repos._watch, args=(7,), daemon=True)
+    th.start()
+    time.sleep(0.5)
+    repos._state["running"] = False
+    th.join(2)
+    assert "acme/slow: still working (git ls-remote" in repos.LOG.text()
+    # an app restart part-way through a check says so in the log (once), instead of a silent "checking..."
+    repos.LOG.add("acme/slow: checking...")
+    repos.note_restart()
+    assert "The app restarted" in repos.LOG.lines(1)[-1]
+    repos.note_restart()
+    assert sum("The app restarted" in x for x in repos.LOG.lines(5)) == 1
+
+
+def test_installer_sizes_and_keep_newest_n(c, monkeypatch):
+    import installers
+    src = {"id": "limit-test", "app": "Limit Test", "os": "Windows", "kind": "url", "url": "http://x/t"}
+    gitlike = {"id": "limit-git", "app": "Limit Git", "os": "Linux", "kind": "kernel-git", "keep": 4}
+    monkeypatch.setattr(installers, "SOURCES", installers.SOURCES + [src, gitlike])
+    tmp = os.path.join(M, "installers", "Limit_Test", "Windows", ".incoming")
+    os.makedirs(tmp, exist_ok=True)
+
+    def add(v, at, size=1000):
+        part = os.path.join(tmp, f"t-{v}.exe.part")
+        open(part, "wb").write(b"x" * size)
+        installers._publish(src, v, [{"name": f"t-{v}.exe", "part": part, "size": size, "sha256": v * 8, "url": None}], tmp, at=at)
+
+    for i in range(1, 6):
+        add(f"1.{i}", 1000 + i, size=1000 * i)
+    # an installer the PC app saved straight into installers, older than the rest
+    loose = os.path.join(M, "installers", "t-0.9.exe")
+    open(loose, "wb").write(b"y" * 500)
+    with installers._lock:
+        idx = installers.index()
+        idx["limit-test"].append({"version": "0.9", "at": 900, "imported": True,
+                                  "files": [{"name": "t-0.9.exe", "rel": "t-0.9.exe", "size": 500, "sha256": "z" * 64, "url": None}]})
+        installers._save_index(idx)
+
+    # sizes: per installer, per tab and in total
+    page = c.get("/installers").data.decode()
+    assert "15.1 KB" in page or "15 KB" in page          # 1+2+3+4+5 KB + 500 B for Limit Test
+    assert "Installers use" in page and 'class="ikeep"' in page and "Keeps every version." in page
+    items = installers.listing()
+    assert installers.totals(items)["size"] == sum(i["size"] for i in items) and installers.totals(items)["versions"] >= 6
+
+    # preview: keep 2 deletes the 4 oldest (with the loose file), nothing deleted yet
+    p = c.get("/installers/limit?id=limit-test&keep=2").get_json()
+    assert p["ok"] and p["files"] == 4 and p["versions"] == ["1.3", "1.2", "1.1", "0.9"] and p["bytes"] == 6500
+    assert "Keep only the newest 2 version(s) of Limit Test Windows" in p["message"]
+    assert len(installers.index()["limit-test"]) == 6
+    # a wrong or stale plan deletes nothing
+    r = c.post("/installers/limit", data={"csrf": c.token, "id": "limit-test", "keep": "2", "plan": "nope"},
+               headers={"X-Requested-With": "fetch"}).get_json()
+    assert not r["ok"] and "changed since you looked" in r["message"] and len(installers.index()["limit-test"]) == 6
+    assert installers.limit_of("limit-test") is None
+    # bad numbers and unknown installers are refused
+    assert c.get("/installers/limit?id=limit-test&keep=0").status_code == 400
+    assert c.get("/installers/limit?id=limit-test&keep=-1").status_code == 400
+    assert c.get("/installers/limit?id=nope&keep=2").status_code == 400
+    # as previewed: deleted, folders gone, setting saved
+    r = c.post("/installers/limit", data={"csrf": c.token, "id": "limit-test", "keep": "2", "plan": p["plan"]},
+               headers={"X-Requested-With": "fetch"}).get_json()
+    assert r["ok"] and "Deleted 4 older version(s)" in r["message"]
+    assert [v["version"] for v in installers.index()["limit-test"]] == ["1.5", "1.4"]
+    base = os.path.join(M, "installers", "Limit_Test", "Windows")
+    assert sorted(x for x in os.listdir(base) if not x.startswith(".")) == ["1.4", "1.5"]
+    assert not os.path.exists(loose) and installers.limit_of("limit-test") == 2
+    assert "Keeps the newest 2." in c.get("/installers").data.decode()
+
+    # a new version is kept: the oldest goes by itself after the check
+    add("1.6", 1006)
+    installers.apply_limits()
+    assert [v["version"] for v in installers.index()["limit-test"]] == ["1.6", "1.5"]
+    assert not os.path.exists(os.path.join(base, "1.4"))
+    assert "keeping the newest 2, deleted 1 older version(s)" in "\n".join(installers.status()["log"])
+
+    # raising the limit (or every version) deletes nothing and needs no plan
+    r = c.post("/installers/limit", data={"csrf": c.token, "id": "limit-test", "keep": "all"},
+               headers={"X-Requested-With": "fetch"}).get_json()
+    assert r["ok"] and r["message"] == "Saved: keeps every version." and installers.limit_of("limit-test") is None
+    add("1.7", 1007)
+    installers.apply_limits()
+    assert len(installers.index()["limit-test"]) == 3
+
+    # a file outside the installers folder in the index is never deleted
+    outside = os.path.join(TMP, "outside.exe")
+    open(outside, "wb").write(b"o")
+    with installers._lock:
+        idx = installers.index()
+        idx["limit-test"].append({"version": "0.1", "at": 1, "files": [{"name": "o", "rel": "../outside.exe", "size": 1, "sha256": "o"}]})
+        installers._save_index(idx)
+    p = installers.limit_preview("limit-test", 3)
+    installers.set_limit("limit-test", 3, p["plan"])
+    assert os.path.exists(outside) and installers.index()["limit-test"][-1]["version"] == "0.1"
+
+    # two entries naming the same file (a loose installer replaced by hand): the kept one's file stays
+    shared = os.path.join(M, "installers", "LimitSetup.exe")
+    open(shared, "wb").write(b"new")
+    with installers._lock:
+        idx = installers.index()
+        same = {"name": "LimitSetup.exe", "rel": "LimitSetup.exe", "size": 3, "url": None}
+        idx["limit-test"] = [{"version": "9.0", "at": 9000, "imported": True, "files": [dict(same, sha256="n")]},
+                             {"version": "8.0", "at": 8000, "imported": True, "files": [dict(same, sha256="o")]}]
+        installers._save_index(idx)
+    p = installers.limit_preview("limit-test", 1)
+    assert p["versions"] == ["8.0"] and p["files"] == 0 and p["bytes"] == 0
+    installers.set_limit("limit-test", 1, p["plan"])
+    assert os.path.exists(shared) and [v["version"] for v in installers.index()["limit-test"]] == ["9.0"]
+    # an old version folder that is a link to a kept version's folder: the kept files stay
+    kept_dir = os.path.join(M, "installers", "Limit_Test", "Windows", "2.0")
+    os.makedirs(kept_dir)
+    open(os.path.join(kept_dir, "k.exe"), "wb").write(b"k")
+    os.symlink(kept_dir, os.path.join(M, "installers", "Limit_Test", "Windows", "1.0"))
+    with installers._lock:
+        idx = installers.index()
+        idx["limit-test"] = [{"version": "2.0", "at": 2, "files": [{"name": "k.exe", "rel": "Limit_Test/Windows/2.0/k.exe", "size": 1, "sha256": "k"}]},
+                             {"version": "1.0", "at": 1, "files": [{"name": "k.exe", "rel": "Limit_Test/Windows/1.0/k.exe", "size": 1, "sha256": "k"}]}]
+        installers._save_index(idx)
+    p = installers.limit_preview("limit-test", 1)
+    assert p["files"] == 0
+    installers.set_limit("limit-test", 1, p["plan"])
+    assert os.path.exists(os.path.join(kept_dir, "k.exe")) and len(installers.index()["limit-test"]) == 1
+
+    # "keep 4 releases" sources only fetch as many as the limit
+    seen = []
+    monkeypatch.setattr(installers, "_recent", lambda s, http: seen.append(s["keep"]) or [])
+    installers.update_settings(lambda s: s["keep"].update({"limit-git": 2}))
+    installers.check_one(gitlike, object())
+    installers.update_settings(lambda s: s["keep"].pop("limit-git"))
+    installers.check_one(gitlike, object())
+    assert seen == [2, 4]

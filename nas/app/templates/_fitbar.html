@@ -1,0 +1,8 @@
+{% if servers %}<div class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap">
+  <span class="muted">Fits on</span>
+  <select id="fitserver"><option value="">any server (show all)</option>{% for s in servers %}<option value="{{ s.name|replace(' ', '_') }}">{{ s.name }}{% if not s.gpus and not s.ram_gb %} (no specs yet){% endif %}</option>{% endfor %}</select>
+  <select id="fitlevel"><option value="3">on its GPUs</option><option value="2">GPUs + RAM (slower)</option><option value="1">with Colibri (slowest)</option></select>
+  <span class="muted" id="fitcount"></span>
+  <span class="muted" style="font-size:12px" title="An estimate from file sizes. Long contexts need more memory.">Key: <span class="st fitc r3">GPU</span> fits in GPU memory (fast) · <span class="st fitc r2">+RAM</span> needs GPU and system RAM (slower) · <span class="st fitc r1">Colibri</span> streams from SSD (slowest) or draft/aux only</span>
+  <a class="muted" href="{{ url_for('servers_page') }}" style="font-size:12px">Edit server specs</a>
+</div>{% endif %}

@@ -1,0 +1,34 @@
+# AI Models NAS Sync - the NAS web app. LAN only: don't forward this port on your router.
+# Run from this nas/ folder:  sudo docker compose -f compose.nas.yaml up -d --build
+# Every path, port and ID comes from .env (copy .env.example to .env first).
+services:
+  ai-models-nas-sync:
+    build: .
+    image: ai-models-nas-sync:local
+    container_name: ai-models-nas-sync
+    restart: unless-stopped
+    user: "${APP_UID:-1000}:${APP_GID:-100}"
+    env_file: .env
+    environment:
+      MODELS_ROOT: /models
+      DATA_DIR: /data
+      TZ: ${TZ:-UTC}
+    ports:
+      - "${BIND_ADDRESS:-0.0.0.0}:${APP_PORT:-3104}:8080"
+    volumes:
+      - ${MODELS_DIR:?Set MODELS_DIR in .env to your models folder on the NAS}:/models
+      - ./data:/data
+      - ../docs:/app/docs:ro          # the setup guide, shown on the Help page (updates with git pull)
+      - ..:/app/repo:ro               # the PC scripts that Add a PC's setup command downloads (updates with git pull)
+      # Optional: a PC folder that the NAS itself mounts (a "remote mount") can be pulled as a folder source.
+      # It must be mounted under /import, read-only, e.g.:
+      # - /volume1/RemoteMounts/GPU-PC-lmstudio:/import/GPU-PC-lmstudio:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    labels:
+      # Watchtower (if you use it) must not swap this locally built image for something else
+      com.centurylinklabs.watchtower.enable: "false"

@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <h2 style="margin:0">Servers</h2>
+  <p class="muted">The PCs and servers that run models. Their GPUs, RAM and SSD space decide the <b>Fits on</b> filter in the Library and on the Hugging Face file list.
+  {% if seeded %}These two servers are <b>examples</b>: edit them to match your own machines, or remove them. The list is saved once you change anything.{% endif %}
+  Keep the specs up to date here.</p>
+  <p class="muted" style="margin:0">Fit is an estimate from file sizes: a model needs about its size plus 10% and 1.5 GB for the context.
+    <b>GPU</b> = fits in one GPU or split across the server's GPUs. <b>GPU + RAM</b> = some layers or experts sit in RAM, so it runs much slower.
+    <b>Colibri</b> = too big for VRAM and RAM, but fits on the SSD space for models, so <a href="https://justvugg.github.io/colibri/" target="_blank" rel="noopener">Colibri</a> can stream it from disk, slowly. Long contexts need more.
+    Each GGUF quant and each weight format (.safetensors, .bin) counts on its own. Image and video models in parts (<code>transformer/</code>, <code>text_encoder/</code>, <code>vae/</code>) are rated by their biggest part, so the whole pipeline may need more.</p>
+  {% if error %}<p class="err">{{ error }}</p>{% endif %}
+</div>
+{% for s in items + [None] %}
+<div class="card">
+  <form method="post" action="{{ url_for('servers_save') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="old_name" value="{{ s.name if s else '' }}">
+    <h2 style="margin:0 0 8px">{{ s.name if s else 'Add a server' }}{% if s and s.role %} <span class="muted">{{ s.role }}</span>{% endif %}</h2>
+    {% if s and s.notes %}<p class="muted" style="margin:0 0 8px">{{ s.notes }}</p>{% endif %}
+    <table>
+      <tr><td class="muted" style="width:190px">Name</td><td><input type="text" name="name" value="{{ s.name if s else '' }}" required></td></tr>
+      <tr><td class="muted">Role</td><td><input type="text" name="role" value="{{ s.role if s else '' }}" style="width:100%"></td></tr>
+      <tr><td class="muted">GPUs (one per line: name, VRAM GB)</td><td><textarea name="gpus" rows="2" style="width:100%" placeholder="RTX 3090, 24">{% if s %}{% for g in s.gpus %}{{ g.name }}, {{ g.vram_gb }}
+{% endfor %}{% endif %}</textarea></td></tr>
+      <tr><td class="muted">RAM (GB)</td><td><input type="number" name="ram_gb" min="0" step="1" value="{{ s.ram_gb if s else '' }}"></td></tr>
+      <tr><td class="muted">SSD space for models (GB)</td><td><input type="number" name="ssd_gb" min="0" step="1" value="{{ s.ssd_gb if s else '' }}"> <span class="muted">for Colibri, which streams weights from a local SSD</span></td></tr>
+      <tr><td class="muted">CPU</td><td><input type="text" name="cpu" value="{{ s.cpu if s else '' }}" style="width:100%"></td></tr>
+      <tr><td class="muted">OS</td><td><input type="text" name="os" value="{{ s.os if s else '' }}" style="width:100%"></td></tr>
+      <tr><td class="muted">GPU backend</td><td><input type="text" name="backend" value="{{ s.backend if s else '' }}" placeholder="CUDA, Vulkan / ROCm"></td></tr>
+      <tr><td class="muted">Notes</td><td><input type="text" name="notes" value="{{ s.notes if s else '' }}" style="width:100%"></td></tr>
+    </table>
+    <div class="row" style="gap:8px;margin-top:8px">
+      <button class="primary">{{ 'Save' if s else 'Add server' }}</button>
+      {% if s %}<span class="muted">{{ s.gpus|sum(attribute='vram_gb') }} GB VRAM, {{ s.ram_gb }} GB RAM</span>{% endif %}
+    </div>
+  </form>
+  {% if s %}<form method="post" action="{{ url_for('servers_delete') }}" style="margin-top:6px" onsubmit="return confirm('Remove {{ s.name }} from the list? This only changes the list here.')">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><button class="small" name="name" value="{{ s.name }}">Remove</button></form>{% endif %}
+</div>
+{% endfor %}
+{% endblock %}
