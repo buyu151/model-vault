@@ -6,6 +6,8 @@
 
 Free and open source (MIT), made by [Pro Scientia](https://proscientia.ai). It backs up and archives the models and apps you run locally — **LM Studio, Ollama and ComfyUI**, plus models straight from **Hugging Face** — to a NAS or Linux server you control.
 
+**[→ Install it](INSTALL.md)**: on a NAS with Docker (about 20 minutes) or on a PC or laptop with no NAS (about 5 minutes). No Git or GitHub account needed.
+
 > **Want apps like this built for you?** Contact [Pro Scientia](https://proscientia.ai/): [info@proscientia.ai](mailto:info@proscientia.ai) · +44 (0) 203 916 6151
 
 - A **web app in Docker** on your NAS downloads Hugging Face models, pulls new models from your PCs every day, keeps a checked library of everything, and sends models back to any PC on request.
@@ -60,15 +62,15 @@ Open-weights models get pulled, re-licensed, renamed or quietly replaced. Instal
 
 ## Get started
 
-You need a NAS or Linux box with **Docker Compose**, a shared folder for the models, and PCs on the same LAN.
+**Follow the [installation guide](INSTALL.md).** It covers both ways to run the app, step by step, and what to do if something goes wrong.
 
-1. **NAS**: clone this repo, copy `nas/.env.example` to `nas/.env`, set your models folder, user ID, passwords and time zone, and run `docker compose -f compose.nas.yaml up -d --build`.
-2. **Each PC**: run `Share-Models-For-NAS.ps1` (Windows) or `linux/share-models-for-nas.sh` (Ubuntu) once, then add the PC on the NAS app's **PCs** page.
+In short:
+
+1. **NAS**: download this repo onto the NAS, copy `nas/.env.example` to `nas/.env` (the names start with a dot, so `ls -a` shows them), set your models folder, user ID, passwords and time zone, and run `sudo docker compose -f compose.nas.yaml up -d --build` in `nas/`.
+2. **Each PC**: on the NAS app's **PCs** page, press **Add a PC → Get a setup command** and paste it into PowerShell on the PC (Ubuntu: `linux/share-models-for-nas.sh`).
 3. Open `http://<nas-ip>:3104`, search Hugging Face, and press **Pull now**.
 
-**New here? Start with the [step-by-step guide with screenshots](docs/USER-GUIDE.md):** deploy on a NAS or on a PC or laptop, then a tour of every page.
-
-**Full step-by-step instructions, with notes for Synology, UGREEN, QNAP, TrueNAS SCALE and Unraid: [`docs/SETUP-GUIDE.md`](docs/SETUP-GUIDE.md).** Docker quick reference: [`nas/DEPLOY-NAS.md`](nas/DEPLOY-NAS.md).
+Then the [step-by-step guide with screenshots](docs/USER-GUIDE.md) tours every page. **Full instructions, with notes for Synology, UGREEN, QNAP, TrueNAS SCALE and Unraid: [`docs/SETUP-GUIDE.md`](docs/SETUP-GUIDE.md).** Docker quick reference: [`nas/DEPLOY-NAS.md`](nas/DEPLOY-NAS.md).
 
 ### No NAS: on a PC or laptop
 
@@ -109,6 +111,7 @@ No Git? Download the repo as a ZIP from GitHub, unpack it, and right-click each 
 | `Share-Models-For-NAS.ps1` | Run once per Windows PC: read-only shares the NAS pulls from |
 | `Get-Models-From-NAS.ps1` | Optional helper that receives models you send from the NAS |
 | `linux/` | The same for Ubuntu: shares, "pull now" and the fetch helper |
+| `INSTALL.md` | How to install it: on a NAS with Docker, or on a PC or laptop |
 | `docs/USER-GUIDE.md` | Step-by-step deploy and user guide, with a screenshot of every page |
 | `docs/SETUP-GUIDE.md` | The full guide (also shown on the app's Help page) |
 
