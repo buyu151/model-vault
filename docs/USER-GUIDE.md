@@ -35,7 +35,7 @@ AI Models NAS Sync keeps every local AI model you own in one place, and gets any
 - **Downloads** Hugging Face models straight into your archive: LM Studio, ComfyUI or plain Hugging Face folders.
 - **Backs up your PCs**: copies new LM Studio, Ollama and ComfyUI models from each PC every day.
 - **Sends models back** to any PC when you ask.
-- **Checks the archive**: finds missing files, damaged files and duplicates.
+- **Checks the archive**: finds missing files, damaged files and duplicates, and scans for malware and booby-trapped models.
 - **Keeps every version** of the AI apps you use (LM Studio, Ollama, ComfyUI, Git, NVIDIA drivers and more), so you can reinstall offline or roll back.
 - **Keeps full copies of GitHub repos**, with every branch, tag and release.
 
@@ -368,6 +368,20 @@ The checksum check reads every model file again and compares it with its referen
 - **Download again** fetches a damaged Hugging Face file again. The damaged copy is kept beside it until you delete it.
 
 ![Checksums](images/guide/18-checksums.png)
+
+### Safety
+
+Some AI model files can carry an attack. Old PyTorch files (`.pt`, `.pth`, `.bin`, `.ckpt`) are "pickles" that can run any program the moment an app loads them, and a GGUF chat template is code that runs on every chat. The **Safety** tab scans the archive for this **without ever loading a model**, and each store tab has a **Safety** column with the result per model.
+
+- **Pickle files**: their code is read, never run, and every Python function they would call is listed. Calls such as `os.system`, `eval`, `subprocess` or network access are **dangerous**; anything outside the usual PyTorch and NumPy set is listed for **review** (often harmless, such as a training library's class).
+- **Chat templates and metadata** (GGUF files, Ollama blobs, `tokenizer_config.json`, `chat_template.jinja`): templates that reach Python internals (`__globals__`, `__subclasses__`) are **dangerous**. Hidden instructions are listed for review: "ignore previous instructions", "don't tell the user", asking to send passwords or keys, web addresses and shell commands in templates, long encoded blocks and invisible characters.
+- **Safetensors** can't run code, but extra bytes after the tensors or a broken header are listed. Python code that ships with a model is listed when it runs commands or reaches the network.
+- **ClamAV** checks installers, archives, scripts and other files that aren't big model weights for ordinary malware.
+- Files that no longer match Hugging Face's checksum, and files Hugging Face's own scan marks unsafe or suspicious, are listed too.
+
+**Quarantined** files can't be sent to a PC. Check where the file came from, then press **Approve** if it is fine (it is flagged again if the file or its findings change), or **Delete model**. **Review** files can still be sent. The scan never deletes or moves anything. It runs once by itself after you install or update, then on every new download and PC copy, and every day at 11:00 for new or changed files (every file again every 30 days). Model files are only read at the start, so even terabytes take minutes.
+
+![Safety scan](images/guide/25-safety.png)
 
 ### Deleting a model
 

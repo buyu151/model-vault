@@ -41,6 +41,7 @@ tr.fithide{display:none}
 .st.failed,.st.problem{color:var(--o)}
 .st.running{color:var(--tx);border:1px solid var(--o)}
 .st.queued,.st.cancelled{color:var(--mu)}
+.st.review{color:#f0c674}
 .err{color:var(--o);font-size:12px}
 .mono{font-family:"Cascadia Mono",Consolas,monospace;font-size:12.5px;word-break:break-all}
 .stats{display:flex;gap:14px;flex-wrap:wrap}

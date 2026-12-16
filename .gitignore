@@ -13,4 +13,5 @@ desktop.ini
 .env.*
 !.env.example
 nas/data/
+nas/clamav-db/
 __pycache__/

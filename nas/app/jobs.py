@@ -12,6 +12,7 @@ import traceback
 import applog
 import hub
 import integrity
+import scanner
 import storage
 from locks import dest_lock
 
@@ -367,6 +368,8 @@ def _worker():
             except Exception:
                 traceback.print_exc()
             _set(jid, status={"skipped": "skipped", "linked": "linked"}.get(result, "done"), done=job["size"], error=None)
+            if result != "skipped":
+                scanner.scan_soon([job["dest"]])     # safety scan of the new file, a minute or so later
             LOG.add(f"#{jid} {job['repo']} {job['path']}: " + {"skipped": "already in the archive",
                     "linked": "same file already in the archive, stored once"}.get(result, "downloaded and verified"))
             _maybe_batch_done(job)
