@@ -26,6 +26,10 @@ The container is hardened: read-only root filesystem, all capabilities dropped, 
 
 **Safety scan and ClamAV:** `compose.nas.yaml` also starts a `clamav` container (`clamav/clamav:1.5_base`), reachable only by the app (`CLAMAV_ADDRESS=clamav:3310`), not on the LAN. Its signatures live in `nas/clamav-db` (next to the project, ignored by Git) and freshclam updates them once a day. It needs about 1.5 GB of RAM and is capped at 3 GB (`mem_limit`), its peak for a minute when new signatures load. On its first start it downloads about 300 MB of signatures, so the Library's Safety tab shows ClamAV as not reachable for a few minutes. To run without it, delete the `clamav:` service and the `CLAMAV_ADDRESS` line; the model checks still run.
 
+**Keeping ClamAV up to date:** the signatures update themselves once a day; the Safety tab's ClamAV box shows their number and date, and warns when they are more than 3 days old. If you run [Watchtower](https://containrrr.dev/watchtower/), it may update the ClamAV container (label `com.centurylinklabs.watchtower.enable: "true"`; the app container is labelled `"false"`). The `1.5_base` tag only moves to 1.5.x patch releases. Without Watchtower, update it by hand in `nas/`: `sudo docker compose -f compose.nas.yaml pull clamav && sudo docker compose -f compose.nas.yaml up -d clamav`.
+
+**Limits:** ClamAV stops after an hour on one file (`MaxScanTime`) and reports the limit it hit (`AlertExceedsMax`), so the app shows **Partly scanned** instead of Clean. Non-model files over 64 MB (`CLAMAV_QUICK_MB` in the app's environment) wait for the deep scan that runs after each main pass.
+
 **Updating:** see Part 5 of the setup guide (back up `nas/data`, `git pull`, `docker compose up -d --build`).
 
 **HTTPS:** see "Optional extras" in the setup guide.

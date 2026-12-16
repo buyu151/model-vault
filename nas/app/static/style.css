@@ -105,3 +105,6 @@ footer.promo b{color:var(--tx)}
 .qr img{display:block;width:180px;height:180px;background:#F2F2F2;border-radius:10px;padding:10px}
 .qr figcaption{font-size:12px;margin-top:8px}
 .contact .btn:not(.primary){color:var(--tx)}
+nav a.scanchip{font-size:12px;padding:4px 10px;border:1px solid var(--o);border-radius:999px;color:var(--o)}
+nav a.scanchip.done{border-color:var(--mu);color:var(--mu)}
+.st.partial{color:#c9b37e}

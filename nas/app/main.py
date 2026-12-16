@@ -146,7 +146,7 @@ def inject():
     if "csrf" not in session:
         session["csrf"] = secrets.token_hex(16)
     return {"csrf": session["csrf"], "has_password": bool(PASSWORD), "standalone": STANDALONE,
-            "setup_needed": SETUP_NEEDED, "archive": storage.status()}
+            "setup_needed": SETUP_NEEDED, "archive": storage.status(), "scan": scanner.progress()}
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -508,6 +508,25 @@ def jobs_clear():
     return redirect(url_for("downloads") + ("#finished" if request.form.get("tab") == "finished" else ""))
 
 
+SAFETY_ROOTS = {"lms": "LM_Studio/models/", "hf": "HuggingFace/", "colibri": "Colibri_test/"}
+
+
+def _model_safety(store, name, files=False):
+    """Safety summary of one Library model, and with files=True also the files a per-model scan reads."""
+    if store not in library.STORE_NAMES or not name or ".." in name.split("/"):
+        return None, []
+    m = next((x for x in library.scan(MODELS_ROOT).get(store, []) if x["name"] == name), None)
+    if m is None:
+        return None, []
+    res = scanner.results()
+    if store in SAFETY_ROOTS:
+        prefix = SAFETY_ROOTS[store] + name
+        return scanner.summarize(res, prefix=prefix), (scanner.files_under(prefix) if files else [])
+    paths = (["ComfyUI/models/" + name] if store == "comfy"
+             else (m.get("blobs") or []) + ([m["manifest"]] if m.get("manifest") else []))
+    return scanner.summarize(res, paths=paths), paths
+
+
 @app.get("/library")
 @login_required
 def library_page():
@@ -524,7 +543,7 @@ def library_page():
     ss = scanner.status()
     safe = ss.pop("results")
     sfolders = scanner.by_folder(safe)
-    roots = {"lms": "LM_Studio/models/", "hf": "HuggingFace/", "colibri": "Colibri_test/"}
+    roots = SAFETY_ROOTS
     for key, rows in data.items():       # Checksum and Safety columns: one summary per model
         for m in rows:
             if key in roots:
@@ -542,7 +561,8 @@ def library_page():
             m["fit_attr"] = servers.attr(m["fits"])
     inventory = os.path.exists(os.path.join(MODELS_ROOT, "inventory.csv"))    # only written by the old PowerShell PC app
     return render_template("library.html", data=data, totals=totals, disk=disk(), dd=dedup.status(), cc=cc, vv=vv, servers=srv,
-                           inventory=inventory, ss=ss)
+                           inventory=inventory, ss=ss, ss_progress=scanner.progress(),
+                           quick_mb=scanner.CLAMAV_QUICK // (1024 * 1024))
 
 
 @app.get("/library/delete")
@@ -724,15 +744,46 @@ def api_verify():
 @login_required
 def library_scan():
     action = request.form.get("action")
+    if action != "stop":
+        scanner.release()           # a scan started here lets the automatic deep scan follow it again
     if action == "stop":
         scanner.stop()
-        flash("Stopping the safety scan after the current file. The next scan carries on from there.")
+        flash("Stopping the safety scan after the current file. Nothing starts by itself again until you start a "
+              "scan or the daily scan runs; the next scan carries on from there.")
     elif scanner.start(full=action == "all"):
         flash("Scanning for malware and booby-trapped model files. Model files are only read at the start (their "
               "header and code part), so this is far quicker than a checksum check; you can leave the page.")
     else:
         flash("A safety scan is already running." if scanner.running() else f"Not started: {storage.reason()}")
     return redirect(url_for("library_page") + "#safety")
+
+
+@app.post("/library/scan/model")
+@login_required
+def library_scan_model():
+    """Scan one model now (the Scan button on a Library row). Answers JSON so the page doesn't jump."""
+    store, name = request.form.get("store", ""), request.form.get("name", "")
+    summary, paths = _model_safety(store, name, files=True)
+    if summary is None:
+        return jsonify(ok=False, message="That model isn't in the Library any more.")
+    if store in SAFETY_ROOTS:
+        try:
+            scanner.prune_missing(SAFETY_ROOTS[store] + name)     # files deleted since the last scan
+        except storage.Offline:
+            return jsonify(ok=False, message=f"Not started: {storage.reason()}")
+    r = scanner.scan_paths(paths)
+    msg = {"started": f"Scanning {len(paths)} file(s)...",
+           "queued": "Queued: starts when the current scan ends.",
+           "empty": "No files to scan.",
+           "offline": f"Not started: {storage.reason()}"}[r]
+    return jsonify(ok=r in ("started", "queued"), state=r, message=msg, files=len(paths))
+
+
+@app.get("/api/scan/model")
+@login_required
+def api_scan_model():
+    summary, _ = _model_safety(request.args.get("store", ""), request.args.get("name", ""))
+    return jsonify(progress=scanner.progress(), safety=summary)
 
 
 @app.post("/library/scan/settings")
@@ -762,9 +813,11 @@ def library_scan_approve():
 @app.get("/api/scan")
 @login_required
 def api_scan():
-    with scanner._lock:
-        s = dict(scanner._state)
-    return jsonify(running=s["running"], done=s["done"], todo=s["todo"], current=s["current"])
+    p = scanner.progress()
+    if request.args.get("counts"):            # the Safety tab's boxes, kept live while a scan runs
+        c = scanner.counts()
+        p.update(scanned=c["scanned"], last=fmt_ts(c["last"]) if c["last"] else None)
+    return jsonify(p)
 
 
 @app.post("/library/complete")

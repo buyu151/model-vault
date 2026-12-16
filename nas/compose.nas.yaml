@@ -46,10 +46,14 @@ services:
       CLAMD_CONF_MaxFileSize: 2000M
       CLAMD_CONF_MaxScanSize: 4000M
       CLAMD_CONF_ConcurrentDatabaseReload: "no"   # half the RAM peak when signatures update (scans wait a minute)
+      CLAMD_CONF_MaxScanTime: "3600000"     # at most an hour on one file (the deep scan of a huge archive)...
+      CLAMD_CONF_AlertExceedsMax: "yes"     # ...and say so when a limit stops it: the app shows "Partly scanned", not Clean
     mem_limit: 3g                           # its peak when loading new signatures; keeps it from crowding out the app
     volumes:
       - ./clamav-db:/var/lib/clamav         # signatures, next to the project (freshclam updates them once a day)
     security_opt:
       - no-new-privileges:true
     labels:
-      com.centurylinklabs.watchtower.enable: "false"
+      # Watchtower may update this one (the app stays excluded): 1.5_base only moves to 1.5.x patch releases,
+      # and while it restarts, files that need ClamAV simply wait for the next scan. Signatures update by themselves.
+      com.centurylinklabs.watchtower.enable: "true"

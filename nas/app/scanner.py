@@ -39,6 +39,7 @@ import threading
 import time
 import traceback
 import zipfile
+from datetime import datetime
 
 import applog
 import dedup
@@ -51,9 +52,15 @@ SETTINGS = os.path.join(DATA_DIR, "scan.json")
 LOG = applog.Log(os.path.join(DATA_DIR, "logs", "scans.log"), keep=300)
 CLAMAV = (os.environ.get("CLAMAV_ADDRESS") or "").strip()          # host:port of clamd, e.g. clamav:3310
 CLAMAV_MAX = int(float(os.environ.get("CLAMAV_MAX_MB", "2000")) * 1024 * 1024)   # bigger files skip ClamAV
+# Files bigger than this wait for the deep scan, which runs straight after each full pass: one big archive
+# (an AppImage, a CUDA installer) can keep ClamAV busy for many minutes, and the rest shouldn't wait for it.
+CLAMAV_QUICK = int(float(os.environ.get("CLAMAV_QUICK_MB", "64")) * 1024 * 1024)
+# clamd gives up on one file after this long (MaxScanTime in compose.nas.yaml) and says so; the app waits a bit longer
+CLAMAV_SECS = int(os.environ.get("CLAMAV_MAX_SECS", "3600"))
+PARTLY = ("deep", "partial", "toobig")      # ClamAV hasn't seen all of it (yet): never "Clean"
 HF_RECHECK_DAYS = 7
 RULES = "1"                 # bump when the checks change: every file is scanned again with the new rules
-DEFAULTS = {"auto": True, "days": 30, "at": "11:00", "last_auto": ""}
+DEFAULTS = {"auto": True, "days": 30, "at": "11:00", "last_auto": "", "unfinished": False}
 SKIP_TOP = {"logs", "#recycle"}
 PICKLE_EXT = {".pt", ".pth", ".bin", ".ckpt", ".pkl", ".pickle", ".joblib", ".mar", ".tar"}
 TEXT_NAMES = {"config.json", "tokenizer_config.json", "generation_config.json", "chat_template.json",
@@ -66,7 +73,9 @@ META_LIMIT = 512 * 1024 * 1024        # GGUF metadata / safetensors header read 
 _lock = threading.Lock()
 _stop = threading.Event()
 _state = {"running": False, "done": 0, "todo": 0, "current": "", "started": None, "at": None, "error": None,
-          "full": False, "result": None}
+          "full": False, "deep": False, "result": None, "current_size": 0, "current_since": None, "phase": "", "sent": 0}
+_held = False            # Stop was pressed: no automatic deep scan or resume until a scan is started again
+_deep_tried = None       # 'deep' count at the last automatic deep scan: never retry while it hasn't gone down
 _wanted = set()          # files to scan soon (just downloaded); a worker picks them up
 _wake = threading.Event()
 
@@ -718,10 +727,28 @@ def clam_version():
         return None
 
 
+def clam_info(version=None):
+    """{'engine': '1.5.1', 'sigs': '27850', 'date': datetime or None, 'age_days': int or None} from clamd's VERSION."""
+    v = version if version is not None else clam_version()
+    if not v:
+        return None
+    parts = v.split("/", 2)
+    info = {"engine": parts[0].replace("ClamAV", "").strip(), "sigs": parts[1].strip() if len(parts) > 1 else "",
+            "date": None, "age_days": None}
+    if len(parts) > 2:
+        try:
+            d = datetime.strptime(" ".join(parts[2].split()), "%a %b %d %H:%M:%S %Y")
+            info["date"] = d
+            info["age_days"] = max(0, (datetime.now() - d).days)
+        except ValueError:
+            pass
+    return info
+
+
 def clam_scan(path):
     """(result, name): ('clean', None), ('found', signature name) or ('error', message)."""
     try:
-        with socket.create_connection(_clam_addr(), timeout=1800) as s, open(path, "rb") as f:
+        with socket.create_connection(_clam_addr(), timeout=CLAMAV_SECS + 120) as s, open(path, "rb") as f:
             s.sendall(b"zINSTREAM\0")
             while True:
                 if _stop.is_set():
@@ -730,7 +757,9 @@ def clam_scan(path):
                 if not b:
                     break
                 s.sendall(struct.pack("!I", len(b)) + b)
+                _state["sent"] += len(b)          # progress on the page: a big archive takes a while
             s.sendall(struct.pack("!I", 0))
+            _state["phase"] = "ClamAV is checking it"
             reply = _clam_reply(s)
     except OSError as e:
         return "error", f"ClamAV couldn't be reached ({e})"
@@ -767,15 +796,19 @@ def _kind(path):
 
 
 def _clam_wanted(rel, kind, size):
-    """ClamAV is for ordinary malware: not for big weight files (the model checks cover those)."""
+    """ClamAV is for ordinary malware: not for big weight files (the model checks cover those).
+    False, True or "toobig" (an installer or archive past ClamAV's 2 GB limit: only partly checked)."""
     if kind in ("gguf", "safetensors"):
         return False
     weights = kind in ("pickle", "notgguf") or os.path.splitext(rel)[1].lower() in dedup.MODEL_EXT
-    return size <= (50 * 1024 * 1024 if weights else CLAMAV_MAX)
+    if weights:
+        return size <= 50 * 1024 * 1024
+    return True if size <= CLAMAV_MAX else "toobig"
 
 
-def scan_file(rel, clam_db=None):
-    """Scan one file. Returns (level, findings, clam). clam_db: ClamAV's version if it is reachable now."""
+def scan_file(rel, clam_db=None, deep=False):
+    """Scan one file. Returns (level, findings, clam). clam_db: ClamAV's version if it is reachable now.
+    deep: ClamAV checks big files too (otherwise they are left for the deep scan: clam = "deep")."""
     full = _abs(rel)
     out = []
     size = os.path.getsize(full)
@@ -802,18 +835,27 @@ def scan_file(rel, clam_db=None):
     except Exception as e:      # a file built to crash the checks is itself worth a look
         _finding(out, "review", "read", f"The {kind} check failed on it ({type(e).__name__}: {e})")
     clam = "skip"
-    if _clam_wanted(rel, kind, size):
+    want = _clam_wanted(rel, kind, size)
+    if want == "toobig":
+        clam = "toobig"
+    elif want and not deep and size > CLAMAV_QUICK:
+        clam = "deep"
+    elif want:
         clam = None
         if clam_db:
+            _state.update(phase="sending it to ClamAV", sent=0)
             res, sig = clam_scan(full)
-            if res == "found":
+            if res == "found" and sig.startswith("Heuristics.Limits.Exceeded"):
+                clam = "partial"      # ClamAV's time/size/depth limit: it saw only part of the file
+                LOG.add(f"{rel}: ClamAV could only check part of it ({sig})")
+            elif res == "found":
                 clam = "found"
                 lvl = "review" if sig.startswith(("PUA.", "Heuristics.")) else "danger"
                 _finding(out, lvl, "clamav", f"ClamAV: {sig}")
             elif res == "clean":
                 clam = "clean"
             elif "size limit" in (sig or "").lower():
-                clam = "skip"
+                clam = "toobig"
             else:
                 LOG.add(f"{rel}: {sig}")
     level = max((f["level"] for f in out), key=LEVELS.get, default="clean")
@@ -859,8 +901,9 @@ def _due(r, size, mtime, full, days, clam_db):
 
 
 def _low_priority():
-    """This thread yields CPU and disk to everything else (nice 10, idle I/O class): the NAS's other work and
-    SMB copies come first. Best effort; needs no privileges."""
+    """This thread yields CPU and disk to everything else (nice 10, lowest best-effort I/O priority): the NAS's
+    other work and SMB copies come first. Not the idle I/O class: with downloads writing all day, idle can wait
+    for the disks for hours. Best effort; needs no privileges."""
     tid = threading.get_native_id()
     try:
         os.setpriority(os.PRIO_PROCESS, tid, 10)
@@ -871,12 +914,14 @@ def _low_priority():
         import platform
         nr = {"x86_64": 251, "aarch64": 30}.get(platform.machine())
         if nr and sys.platform.startswith("linux"):
-            ctypes.CDLL(None, use_errno=True).syscall(nr, 1, tid, 3 << 13)    # ioprio_set(PROCESS, tid, IDLE)
+            ctypes.CDLL(None, use_errno=True).syscall(nr, 1, tid, (2 << 13) | 7)   # ioprio_set(PROCESS, tid, best-effort 7)
     except Exception:
         pass
 
 
-def _run(full, only=None, restore=None):
+def _run(full, only=None, restore=None, deep=False):
+    """full: every file again. only: just these files (with the deep ClamAV check). deep: the big files that a
+    pass left for the deep scan."""
     counts = {}
     _low_priority()
     try:
@@ -885,7 +930,10 @@ def _run(full, only=None, restore=None):
         days = settings()["days"]
         with _db() as con:
             rows = {r["path"]: r for r in con.execute("SELECT path, size, mtime, rules, clam, scanned FROM files")}
+            if deep and only is None:
+                only = [p for p, r in rows.items() if r["clam"] == "deep"]
             if only is None:
+                save_settings(unfinished=True)      # cleared when the pass ends: a restart carries on with it
                 found = _walk()
                 if not found and rows:
                     raise RuntimeError(f"No files found under {MODELS_ROOT}: is the share mounted? Nothing was changed.")
@@ -899,14 +947,25 @@ def _run(full, only=None, restore=None):
                     try:
                         st = os.stat(_abs(rel))
                         found[rel] = (st.st_size, st.st_mtime)
+                    except FileNotFoundError:
+                        if deep:                     # deleted since: don't wait for it forever
+                            storage.require(max_age=0)              # ...unless the whole archive went away
+                            con.execute("DELETE FROM files WHERE path=?", (rel,))
                     except OSError:
+                        if deep:                     # can't be read: leave the deep queue, ClamAV retries next pass
+                            con.execute("UPDATE files SET clam=NULL WHERE path=? AND clam='deep'", (rel,))
                         continue
         todo = sorted(rel for rel, (sz, mt) in found.items()
                       if _due(rows.get(rel), sz, mt, full or only is not None, days, clam_db))
         with _lock:
-            _state.update(todo=len(todo))
+            _state.update(todo=len(todo), counted_at=time.time())
+        if not clam_db and deep:
+            todo = []                         # the deep scan is ClamAV only: nothing to do without it
+            with _lock:
+                _state.update(todo=0)
         if only is None or todo:
-            LOG.add(("Full scan" if full else "Scan" if only is None else "Scan of new downloads") +
+            LOG.add(("Deep scan of big files (ClamAV, no hurry)" if deep and not full else "Full scan" if full
+                     else "Scan" if only is None else "Scan of new or chosen files") +
                     f" started: {len(todo)} file(s)" + ("" if clam_db else
                     (" (ClamAV isn't reachable: only the model checks run)" if CLAMAV else " (ClamAV isn't set up: only the model checks run)")))
         con = _db()
@@ -914,12 +973,16 @@ def _run(full, only=None, restore=None):
             for rel in todo:
                 if _stop.is_set():
                     break
-                with _lock:
-                    _state["current"] = rel
                 full_path = _abs(rel)
                 try:
+                    csize = os.path.getsize(full_path)
+                except OSError:
+                    csize = 0
+                with _lock:
+                    _state.update(current=rel, current_size=csize, current_since=time.time(), phase="reading it", sent=0)
+                try:
                     st = os.stat(full_path)
-                    level, findings, clam = scan_file(rel, clam_db)
+                    level, findings, clam = scan_file(rel, clam_db, deep=deep or only is not None)
                 except InterruptedError:
                     break
                 except FileNotFoundError:
@@ -933,6 +996,7 @@ def _run(full, only=None, restore=None):
         finally:
             con.close()
         if only is None and not _stop.is_set():
+            save_settings(unfinished=False)
             try:
                 hf_refresh()
             except Exception as e:
@@ -953,24 +1017,130 @@ def _run(full, only=None, restore=None):
         if only is None or counts:
             LOG.add(("Scan stopped: " if _stop.is_set() else "Scan finished: ")
                     + (", ".join(f"{v} {k}" for k, v in sorted(counts.items())) or "nothing was due"))
+        if not _stop.is_set():
+            threading.Thread(target=_queued_next, args=(deep,), name="scanner-next", daemon=True).start()
 
 
-def start(full=False, only=None, restore=None):
+def counts():
+    with _db() as con:
+        n, last = con.execute("SELECT COUNT(*), MAX(scanned) FROM files WHERE scanned IS NOT NULL").fetchone()
+    return {"scanned": n, "last": last}
+
+
+def deep_waiting():
+    try:
+        with _db() as con:
+            return con.execute("SELECT COUNT(*) FROM files WHERE clam='deep'").fetchone()[0]
+    except sqlite3.Error:
+        return 0
+
+
+def _queued_next(after_deep=False):
+    """After a scan: files queued meanwhile (Scan on a Library row, finished downloads) first, then the deep
+    scan of big files that the pass left for it."""
+    with _lock:
+        batch = sorted(_wanted)
+        _wanted.clear()
+    if batch:
+        if not start(only=batch):
+            with _lock:
+                _wanted.update(batch)
+        return
+    if not after_deep and CLAMAV and deep_waiting() and clam_version():
+        start(deep=True)
+
+
+def start(full=False, only=None, restore=None, deep=False):
     with _lock:
         if _state["running"] or not storage.ok():
             return False
         _stop.clear()
-        _state.update(running=True, done=0, todo=0, current="", error=None, started=time.time(), full=full, result=None)
-    threading.Thread(target=_run, args=(full, only, restore), name="scanner", daemon=True).start()
+        _state.update(running=True, done=0, todo=0, current="", error=None, started=time.time(), full=full, counted_at=None,
+                      deep=deep, result=None)
+    threading.Thread(target=_run, args=(full, only, restore, deep), name="scanner", daemon=True).start()
     return True
 
 
 def stop():
+    global _held
+    _held = True
     _stop.set()
+
+
+def release():
+    """A scan the person (or the daily schedule) started: automatic follow-ups may run again."""
+    global _held
+    _held = False
 
 
 def running():
     return bool(_state["running"])
+
+
+def files_under(rel_dir):
+    """Every file the scan looks at under one Library folder (relative paths)."""
+    base = _abs(rel_dir.strip("/"))
+    if not os.path.isdir(base):
+        return []
+    out = []
+    for dirpath, dirs, names in os.walk(base):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d != "#recycle" and not d.endswith(".git")]
+        out += [_rel(os.path.join(dirpath, n)) for n in names
+                if not (n.startswith(".") or dedup.TEMP_RE.search(n) or ".damaged-" in n)]
+    return sorted(out)
+
+
+def prune_missing(prefix):
+    """Forget results of files under one Library folder that are no longer on disk (before Scan on its row)."""
+    prefix = prefix.strip("/") + "/"
+    storage.require(max_age=0)        # an archive that just went away isn't "every file deleted"
+    with _db() as con:
+        gone = [r[0] for r in con.execute("SELECT path FROM files WHERE substr(path, 1, ?) = ?", (len(prefix), prefix))
+                if not os.path.exists(_abs(r[0]))]
+        con.executemany("DELETE FROM files WHERE path=?", [(p,) for p in gone])
+    return len(gone)
+
+
+def scan_paths(rels):
+    """Scan these files now (Scan on a Library row). 'started', 'queued' (runs once the current scan ends),
+    'empty' or 'offline'."""
+    rels = [r for r in rels if r]
+    if not rels:
+        return "empty"
+    release()
+    if start(only=rels):
+        return "started"
+    if not storage.ok():
+        return "offline"
+    with _lock:
+        _wanted.update(rels)
+    _wake.set()
+    return "queued"
+
+
+def _eta(s):
+    """Seconds left in this scan from its pace so far (None until there's enough to go on)."""
+    if not s["running"] or not s["todo"] or s["done"] < 5 or not s.get("counted_at"):
+        return None
+    spent = time.time() - s["counted_at"]
+    if spent < 30:
+        return None
+    return int(spent / s["done"] * (s["todo"] - s["done"]))
+
+
+def progress():
+    """Cheap snapshot for the header and /api/scan (no database reads)."""
+    with _lock:
+        s = _state
+        cur = s["current"] if s["running"] else ""
+        return {"running": bool(s["running"]), "deep": bool(s.get("deep")) and bool(s["running"]),
+                "done": s["done"], "todo": s["todo"], "current": cur,
+                "size": s.get("current_size", 0) if cur else 0, "phase": s.get("phase", "") if cur else "",
+                "sent": s.get("sent", 0) if cur else 0,
+                "pct": round(100 * s["done"] / s["todo"], 1) if s["running"] and s["todo"] else 0,
+                "eta": _eta(s),
+                "secs": int(time.time() - s["current_since"]) if cur and s.get("current_since") else 0,
+                "waiting": len(_wanted)}
 
 
 def scan_soon(paths):
@@ -984,14 +1154,38 @@ def scan_soon(paths):
     _wake.set()
 
 
+def _auto_deep():
+    """Big files left for the deep scan (a pass cut short, a restart): start it while the NAS is quiet. Not after
+    Stop, and only once per change of the count, so a file that can't be read never restarts it every minute."""
+    global _deep_tried
+    if CLAMAV and not _held and not _state["running"] and not storage._is_busy() and storage.ok():
+        n = deep_waiting()
+        if n and n != _deep_tried and clam_version():
+            _deep_tried = n
+            return start(deep=True)
+    return False
+
+
 def _worker():
     # First scan of everything already in the archive: once nothing else (downloads, a pull, a checksum run,
     # repos, installers) is busy, so it doesn't compete for the disks; at the latest at the daily time.
     first = settings()["auto"] and (not os.path.exists(DB_PATH) or not _count())
+    try:      # settings from before v5.15.1 can't say: carry on once (already-scanned files are skipped)
+        with open(SETTINGS, encoding="utf-8") as f:
+            older = "unfinished" not in json.load(f)
+    except (OSError, ValueError):
+        older = False
+    resume = settings()["auto"] and not first and (settings()["unfinished"] or older)
     time.sleep(120)
     while True:
         _wake.wait(60)
         try:
+            if resume and not _held and not _state["running"] and storage.ok():
+                # a pass cut short by a restart or update: carry on now (files already scanned aren't read again)
+                if start():
+                    resume = False
+                    LOG.add("Carrying on with the last scan, which a restart cut short")
+                continue
             if first and not _state["running"] and not storage._is_busy() and storage.ok():
                 if start():
                     first = False
@@ -1007,11 +1201,14 @@ def _worker():
                     with _lock:
                         _wanted.update(batch)
                 continue
+            if _auto_deep():
+                continue
             _wake.clear()
             s = settings()
             today = time.strftime("%Y-%m-%d")
             if s["auto"] and s["last_auto"] != today and time.strftime("%H:%M") >= s["at"] and storage.ok():
                 save_settings(last_auto=today)
+                release()
                 if start(restore=s["last_auto"]):
                     first = False
                 else:
@@ -1148,6 +1345,12 @@ def forget(paths):
             con.executemany("DELETE FROM files WHERE path=?", rels)
 
 
+def _partly(v):
+    """ClamAV hasn't seen all of this file (yet): left for the deep scan, a limit hit, too big, or waiting for
+    ClamAV to answer. Never counted as clean."""
+    return v.get("clam") in PARTLY or bool(CLAMAV and v.get("clam") is None and v.get("scanned"))
+
+
 def summarize(res, folders=None, prefix=None, paths=None):
     """Safety column for one Library entry: a folder (prefix) or a list of files."""
     if paths is not None:
@@ -1158,10 +1361,13 @@ def summarize(res, folders=None, prefix=None, paths=None):
         return {"state": "none", "label": "Not scanned"}
     danger = sum(1 for v in items if v["level"] == "danger" and not v["approved"])
     review = sum(1 for v in items if v["level"] == "review" and not v["approved"])
+    partly = sum(1 for v in items if _partly(v))
     if danger:
         return {"state": "danger", "label": f"Quarantined ({danger})"}
     if review:
         return {"state": "review", "label": f"Review ({review})"}
+    if partly:
+        return {"state": "partial", "label": f"Partly scanned ({partly})"}
     if any(v["approved"] for v in items):
         return {"state": "ok", "label": "Approved"}
     return {"state": "ok", "label": "Clean"}
@@ -1194,6 +1400,8 @@ def status():
     res = results()
     s["counts"] = {k: 0 for k in LEVELS}
     for v in res.values():
+        if v["level"] == "clean" and _partly(v):
+            continue                  # counted as "partly scanned", never as clean
         s["counts"][v["level"]] += 1
     flagged = sorted((v for v in res.values() if v["level"] != "clean"),
                      key=lambda v: (v["approved"], -LEVELS[v["level"]], v["path"]))
@@ -1205,9 +1413,13 @@ def status():
     with _db() as con:
         s["last"] = con.execute("SELECT MAX(scanned) FROM files").fetchone()[0]
         s["waiting_clam"] = con.execute("SELECT COUNT(*) FROM files WHERE clam IS NULL").fetchone()[0]
+        s["deep_waiting"] = con.execute("SELECT COUNT(*) FROM files WHERE clam='deep'").fetchone()[0]
+        s["partly"] = con.execute("SELECT COUNT(*) FROM files WHERE clam IN ('partial','toobig')").fetchone()[0]
         s["hf_repos"] = con.execute("SELECT COUNT(*) FROM hf").fetchone()[0]
     s["scanned"] = sum(1 for v in res.values() if v["scanned"])
+    s["partly_total"] = sum(1 for v in res.values() if v["scanned"] and _partly(v))
     s["clamav"] = clam_version()
+    s["clam"] = clam_info(s["clamav"]) if s["clamav"] else None
     s["clamav_set"] = bool(CLAMAV)
     s["settings"] = settings()
     s["log"] = LOG.lines(50)

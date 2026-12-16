@@ -23,4 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -t ai-models-nas-sync:ci nas
+      # Pull the base image through Google's Docker Hub mirror: shared runners often hit Docker Hub's anonymous
+      # rate limit ("429 Too Many Requests"), which fails the build before it starts. The NAS build is unchanged.
+      - run: docker logout docker.io || true
+      - run: docker build --build-arg BASE=mirror.gcr.io/library/python:3.12-slim -t ai-models-nas-sync:ci nas

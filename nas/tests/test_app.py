@@ -188,6 +188,9 @@ class _Clamd(socketserver.BaseRequestHandler):
                 rest += self.request.recv(65536)
             data, rest = data + rest[:n], rest[n:]
         CLAM_SEEN.append(len(data))
+        if b"SLOW-ARCHIVE" in data:      # stands in for an archive that hits clamd's MaxScanTime
+            self.request.sendall(b"stream: Heuristics.Limits.Exceeded.MaxScanTime FOUND\0")
+            return
         self.request.sendall(b"stream: Eicar-Test-Signature FOUND\0" if EICAR in data else b"stream: OK\0")
 
 
@@ -3888,9 +3891,10 @@ def test_scanner_run_quarantine_and_send_block(c):
     assert CLAM_SEEN                                          # ClamAV got the installers; never GGUF/safetensors or big weights
     assert not scanner._clam_wanted("a/m.gguf", "gguf", 10) and not scanner._clam_wanted("a/m.safetensors", "safetensors", 10)
     assert not scanner._clam_wanted("a/m.bin", "pickle", 100 << 20) and scanner._clam_wanted("installers/x.exe", "other", 100 << 20)
-    assert not scanner._clam_wanted("installers/x.iso", "other", 3000 << 20)
+    assert scanner._clam_wanted("installers/x.iso", "other", 3000 << 20) == "toobig"
     page = c.get("/library").data
     assert b"Safety scan" in page and b"Quarantined (1)" in page and b"Delete model" in page
+    assert b"engine 1.5.1 \xc2\xb7 signatures 27850 from 15 Dec 2026" in page
     # Send to PC refuses the quarantined model
     c.post("/pcs/save", data={"csrf": c.token, "old_name": "", "name": "SCANPC", "enabled": "",
                               "src_lms": os.path.join(IMP, "scanpc"), "src_ollama": "", "src_comfy": ""})
@@ -3994,3 +3998,163 @@ def test_scanner_hidden_instructions_still_flagged():
         out = []
         scanner.check_text(t, "Chat template", out, template=True)
         assert out and out[0]["level"] == "review", t
+
+
+def test_scanner_clam_info_and_old_signatures(c):
+    i = scanner.clam_info("ClamAV 1.5.1/27850/Tue Dec 15 08:00:00 2026")
+    assert i["engine"] == "1.5.1" and i["sigs"] == "27850" and i["date"].day == 15
+    old = scanner.clam_info("ClamAV 1.5.0/27000/Mon Nov  2 08:00:00 2026")
+    assert old["date"].day == 2 and old["age_days"] >= 30
+    assert scanner.clam_info("ClamAV 1.5.1/27850/not a date")["date"] is None
+    assert scanner.clam_info("ClamAV 1.5.1") ["sigs"] == ""
+    real = scanner.clam_version
+    scanner.clam_version = lambda: "ClamAV 1.5.0/27000/Mon Nov  2 08:00:00 2026"
+    try:
+        page = c.get("/library").data
+    finally:
+        scanner.clam_version = real
+    assert b"signatures are" in page and b"days old" in page
+
+
+def test_scanner_scan_one_model_and_progress(c):
+    d = os.path.join(M, "LM_Studio", "models", "onepub", "onemodel")
+    os.makedirs(d, exist_ok=True)
+    open(os.path.join(d, "pytorch_model.bin"), "wb").write(pickle.dumps(_Evil(), protocol=2))
+    open(os.path.join(d, "model.gguf"), "wb").write(_gguf({"tokenizer.chat_template": "hello"}))
+    library.invalidate()
+    wait_for(lambda: not scanner.running(), timeout=30)
+    page = c.get("/library").data
+    assert b"Safety scan library" in page and b'class="small scanone"' in page and b'data-name="onepub/onemodel"' in page
+    r = c.post("/library/scan/model", data={"csrf": c.token, "store": "lms", "name": "onepub/onemodel"}).get_json()
+    assert r["ok"] and r["state"] in ("started", "queued") and r["files"] == 2
+    wait_for(lambda: not scanner.running() and not scanner.progress()["waiting"], timeout=60)
+    d2 = c.get("/api/scan/model?store=lms&name=onepub/onemodel").get_json()
+    assert d2["safety"]["state"] == "danger" and not d2["progress"]["running"]
+    # unknown model / bad names
+    assert not c.post("/library/scan/model", data={"csrf": c.token, "store": "lms", "name": "nope/none"}).get_json()["ok"]
+    assert not c.post("/library/scan/model", data={"csrf": c.token, "store": "lms", "name": "../x"}).get_json()["ok"]
+    assert c.post("/library/scan/model", data={"store": "lms", "name": "onepub/onemodel"}).status_code in (400, 403)
+    # header chip while a scan runs
+    with scanner._lock:
+        scanner._state.update(running=True, done=3, todo=10, counted_at=time.time() - 300)
+    try:
+        page = c.get("/pcs").data
+        assert b"Safety scan 30%" in page and b"3 of 10 files" in page
+        assert c.get("/api/scan").get_json()["todo"] == 10
+        with scanner._lock:
+            scanner._state.update(done=5)
+        p = c.get("/api/scan").get_json()
+        assert p["pct"] == 50.0 and 250 <= p["eta"] <= 350      # 5 files in 300 s: 5 more take ~300 s
+        assert b"5 min left" in c.get("/pcs").data
+    finally:
+        with scanner._lock:
+            scanner._state.update(running=False, done=0, todo=0)
+    assert b'id="scanchip"' not in c.get("/pcs").data
+
+
+def test_scanner_queued_scan_runs_after_current():
+    wait_for(lambda: not scanner.running(), timeout=30)
+    rel = "LM_Studio/models/onepub/onemodel/model.gguf"
+    with scanner._lock:
+        scanner._state["running"] = True
+    try:
+        assert scanner.scan_paths([rel]) == "queued" and scanner.progress()["waiting"] == 1
+    finally:
+        with scanner._lock:
+            scanner._state["running"] = False
+    scanner._queued_next()
+    wait_for(lambda: not scanner.running() and not scanner.progress()["waiting"], timeout=30)
+    assert scanner.scan_paths([]) == "empty"
+
+
+def test_scanner_progress_shows_current_file(c):
+    with scanner._lock:
+        scanner._state.update(running=True, done=5, todo=9, current="installers/big.zip", current_size=2_000_000_000,
+                              current_since=time.time() - 700, phase="sending it to ClamAV", sent=500_000_000)
+    try:
+        p = c.get("/api/scan").get_json()
+        assert p["current"] == "installers/big.zip" and p["size"] == 2_000_000_000 and p["secs"] >= 699
+        assert p["phase"] == "sending it to ClamAV" and p["sent"] == 500_000_000
+        page = c.get("/library").data
+        assert b"function scanLine" in page and b"installers/big.zip" in page
+    finally:
+        with scanner._lock:
+            scanner._state.update(running=False, current="", current_since=None, phase="", sent=0)
+    assert c.get("/api/scan").get_json()["current"] == ""
+
+
+def test_scanner_deep_scan_and_partly_scanned(c, monkeypatch):
+    wait_for(lambda: not scanner.running(), timeout=30)
+    monkeypatch.setattr(scanner, "CLAMAV_QUICK", 100)          # anything over 100 bytes waits for the deep scan
+    d = os.path.join(M, "HuggingFace", "deeporg", "deepmodel")
+    os.makedirs(d, exist_ok=True)
+    open(os.path.join(d, "tool.zip"), "wb").write(b"PK" + b"x" * 500)
+    open(os.path.join(d, "slow.AppImage"), "wb").write(b"SLOW-ARCHIVE" + b"y" * 500)
+    open(os.path.join(d, "config.json"), "w").write("{}")
+    library.invalidate()
+    big, slow = "HuggingFace/deeporg/deepmodel/tool.zip", "HuggingFace/deeporg/deepmodel/slow.AppImage"
+    level, f, clam = scanner.scan_file(big, scanner.clam_version())
+    assert clam == "deep" and level == "clean"
+    # a pass leaves them for the deep scan: "Partly scanned", never Clean, and not sendable-blocking
+    scanner._stop.clear()
+    con = scanner._db()
+    for rel in (big, slow):
+        lv, fi, cl = scanner.scan_file(rel, scanner.clam_version())
+        scanner._save(con, rel, os.stat(scanner._abs(rel)), lv, fi, cl, "27850")
+    con.commit()
+    con.close()
+    res = scanner.results()
+    assert scanner.summarize(res, prefix="HuggingFace/deeporg/deepmodel")["state"] == "partial"
+    assert not scanner.blocked([big, slow], res) and scanner.deep_waiting() >= 2
+    st = scanner.status()
+    assert st["deep_waiting"] >= 2
+    page = c.get("/library").data
+    assert b"wait for the <b>deep scan</b>" in page
+    assert b"deeporg/deepmodel" in page and b"Partly scanned (2)" in page
+    # the deep scan (what runs straight after a pass): ClamAV gets them; a limit hit stays "Partly scanned"
+    assert scanner.start(deep=True)
+    wait_for(lambda: not scanner.running(), timeout=30)
+    res = scanner.results()
+    assert res[big]["clam"] == "clean" and res[slow]["clam"] == "partial" and not scanner.deep_waiting()
+    s = scanner.summarize(res, prefix="HuggingFace/deeporg/deepmodel")
+    assert s["state"] == "partial" and s["label"] == "Partly scanned (1)"
+    assert "could only check part" in "\n".join(scanner.LOG.lines(20))
+    # Scan on the row always runs the full ClamAV check, whatever the size
+    os.remove(os.path.join(d, "slow.AppImage"))
+    open(os.path.join(d, "tool.zip"), "wb").write(b"PK" + b"z" * 600)
+    library.invalidate()
+    r = c.post("/library/scan/model", data={"csrf": c.token, "store": "hf", "name": "deeporg/deepmodel"}).get_json()
+    assert r["ok"]
+    wait_for(lambda: not scanner.running() and not scanner.progress()["waiting"], timeout=30)
+    assert scanner.results()[big]["clam"] == "clean"
+    assert c.get("/api/scan/model?store=hf&name=deeporg/deepmodel").get_json()["safety"]["label"] == "Clean"
+    j = c.get("/api/scan?counts=1").get_json()
+    assert j["scanned"] >= 1 and j["last"]
+
+
+def test_scanner_pass_marks_unfinished_until_done():
+    wait_for(lambda: not scanner.running(), timeout=30)
+    scanner.save_settings(unfinished=True)
+    assert scanner.start()
+    wait_for(lambda: not scanner.running(), timeout=60)
+    assert scanner.settings()["unfinished"] is False
+
+
+def test_scanner_stop_holds_auto_deep_scan(monkeypatch):
+    wait_for(lambda: not scanner.running(), timeout=30)
+    calls = []
+    monkeypatch.setattr(scanner, "deep_waiting", lambda: 3)
+    monkeypatch.setattr(scanner, "start", lambda **kw: calls.append(kw) or True)
+    monkeypatch.setattr(scanner.storage, "_is_busy", lambda: False)
+    monkeypatch.setattr(scanner, "_deep_tried", None)
+    scanner.stop()
+    assert scanner._held
+
+    tick = scanner._auto_deep
+    tick()
+    assert not calls                     # Stop sticks
+    scanner.release()
+    tick()
+    tick()
+    assert calls == [{"deep": True}]     # once per count: a stuck file doesn't restart it every minute
+    scanner._stop.clear()
