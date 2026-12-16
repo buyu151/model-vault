@@ -17,6 +17,7 @@ from datetime import datetime
 import dedup
 import applog
 import storage
+import scanner
 from locks import dest_lock
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
@@ -265,7 +266,8 @@ def _copy(fs, src, dest, size, mtime):
         os.replace(part, dest)
         os.remove(ident_path)
         os.utime(dest, (mtime, mtime))
-        return True
+    scanner.scan_soon([dest])       # new or changed copy from the PC: safety scan once the pull settles
+    return True
 
 
 def _blob_path(digest):

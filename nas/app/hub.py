@@ -94,6 +94,26 @@ def list_files(repo, revision="main"):
     return files, raw
 
 
+def security_status(repo):
+    """{file path: level} of the files Hugging Face's own scanners (malware, pickle imports) flag in a repo,
+    {} when it flags none, None when Hugging Face couldn't be asked (offline, gated, removed)."""
+    try:
+        r = requests.get(f"{ENDPOINT}/api/models/{repo}", params={"securityStatus": "true"}, headers=_headers(),
+                         timeout=30)
+        if r.status_code != 200:
+            return None
+        st = (r.json() or {}).get("securityRepoStatus") or {}
+    except (requests.RequestException, ValueError, AttributeError):
+        return None
+    out = {}
+    for f in st.get("filesWithIssues") or [] if isinstance(st, dict) else []:
+        if isinstance(f, dict) and f.get("path"):
+            level = str(f.get("level") or "suspicious").lower()
+            if level not in ("safe", "ok", "clean"):
+                out[str(f["path"])] = level
+    return out
+
+
 SEARCH_FIELDS = ("downloads", "likes", "lastModified", "tags", "gated", "pipeline_tag")
 
 

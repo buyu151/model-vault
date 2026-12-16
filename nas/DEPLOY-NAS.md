@@ -24,6 +24,8 @@ sleep 30; curl -s http://localhost:3104/healthz; echo
 
 The container is hardened: read-only root filesystem, all capabilities dropped, `no-new-privileges`, runs as your user. It needs outbound HTTPS (Hugging Face, GitHub and the app vendors for the Installers page) and SMB (TCP 445) to your PCs on the LAN. It signs in over SMB only to private LAN addresses, or only to `SMB_ALLOWED_HOSTS` when that is set.
 
+**Safety scan and ClamAV:** `compose.nas.yaml` also starts a `clamav` container (`clamav/clamav:1.5_base`), reachable only by the app (`CLAMAV_ADDRESS=clamav:3310`), not on the LAN. Its signatures live in `nas/clamav-db` (next to the project, ignored by Git) and freshclam updates them once a day. It needs about 1.5 GB of RAM and is capped at 3 GB (`mem_limit`), its peak for a minute when new signatures load. On its first start it downloads about 300 MB of signatures, so the Library's Safety tab shows ClamAV as not reachable for a few minutes. To run without it, delete the `clamav:` service and the `CLAMAV_ADDRESS` line; the model checks still run.
+
 **Updating:** see Part 5 of the setup guide (back up `nas/data`, `git pull`, `docker compose up -d --build`).
 
 **HTTPS:** see "Optional extras" in the setup guide.

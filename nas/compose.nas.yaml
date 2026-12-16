@@ -13,6 +13,7 @@ services:
       MODELS_ROOT: /models
       DATA_DIR: /data
       TZ: ${TZ:-UTC}
+      CLAMAV_ADDRESS: clamav:3310       # the ClamAV container below (Library > Safety); remove to scan without ClamAV
     ports:
       - "${BIND_ADDRESS:-0.0.0.0}:${APP_PORT:-3104}:8080"
     volumes:
@@ -31,4 +32,24 @@ services:
       - no-new-privileges:true
     labels:
       # Watchtower (if you use it) must not swap this locally built image for something else
+      com.centurylinklabs.watchtower.enable: "false"
+
+  # ClamAV for the safety scan (Library > Safety): ordinary malware in installers, archives, scripts and PC runtime
+  # backups. Not published on the LAN: only the app talks to it. Needs about 1.5 GB of RAM (up to 3 GB for a minute
+  # when it loads new signatures). On its first start it downloads its signatures (about 300 MB) into the volume.
+  clamav:
+    image: clamav/clamav:1.5_base
+    container_name: ai-models-nas-sync-clamav
+    restart: unless-stopped
+    environment:
+      CLAMD_CONF_StreamMaxLength: 2000M     # files up to 2 GB (ClamAV can't scan bigger ones)
+      CLAMD_CONF_MaxFileSize: 2000M
+      CLAMD_CONF_MaxScanSize: 4000M
+      CLAMD_CONF_ConcurrentDatabaseReload: "no"   # half the RAM peak when signatures update (scans wait a minute)
+    mem_limit: 3g                           # its peak when loading new signatures; keeps it from crowding out the app
+    volumes:
+      - ./clamav-db:/var/lib/clamav         # signatures, next to the project (freshclam updates them once a day)
+    security_opt:
+      - no-new-privileges:true
+    labels:
       com.centurylinklabs.watchtower.enable: "false"

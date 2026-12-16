@@ -30,7 +30,8 @@ Open-weights models get pulled, re-licensed, renamed or quietly replaced. Instal
 - **Library**: everything the NAS holds, per app, with:
   - **Missing files**: finds models missing a split GGUF part, vision projector, shard, config or tokenizer, and queues what's missing;
   - **Duplicates**: stores identical files once (Btrfs/XFS reflinks), deleting nothing;
-  - **Checksums**: re-reads every file on a schedule and flags bit rot or damaged copies, with one-click re-download.
+  - **Checksums**: re-reads every file on a schedule and flags bit rot or damaged copies, with one-click re-download;
+  - **Safety scan**: finds booby-trapped model files without ever loading them: pickles that run code when loaded, chat templates that reach Python internals, hidden instructions in templates and metadata, extra bytes in safetensors, files that no longer match Hugging Face's checksum or that Hugging Face's own scan flags, plus ClamAV for installers and other files. Dangerous files are quarantined: Send to PC refuses them until you approve or delete them.
 - **Installers**: keeps every version of LM Studio, Ollama, ComfyUI, Cline, OpenCode, Claude, Claude Code, ChatGPT, Hermes, Colibri, Git, NVIDIA drivers and more, for Windows and Linux, so you can reinstall offline or roll back.
 - **Repos**: keeps full Git copies of GitHub repositories (every branch, tag and the whole history) and checks them for new commits on a schedule. Branches or tags deleted or force-pushed upstream keep their old version, and a repo removed from GitHub stays on your NAS.
 - **Servers and "Fits on"**: enter your machines' GPUs, RAM and SSD space, and filter models by what runs on each: on the GPUs, with GPU + RAM, or streamed from SSD with [Colibri](https://justvugg.github.io/colibri/).
@@ -134,6 +135,7 @@ Local_AI_models/
 - Built for a **home or office LAN**. Don't expose the port to the internet; use a VPN to reach it from outside, and a reverse proxy for HTTPS (see the guide).
 - The PCs' shares are **read-only** and limited to one account (`nasbackup`) and, on the PC's firewall, to the NAS's address. The NAS only signs in to private LAN addresses, or to the ones you list in `SMB_ALLOWED_HOSTS`.
 - The container runs as your NAS user with a read-only root filesystem, no capabilities and `no-new-privileges`.
+- The **Safety** scan reads model files as bytes and never loads them, so a booby-trapped model can't run code on the NAS. The optional ClamAV container is reachable only by the app, not on the LAN.
 - Secrets live only in `nas/.env` and the PCs' local settings. Logs you copy from the app leave out passwords and tokens.
 - Found a security problem? Please open a private [security advisory](../../security/advisories/new) instead of a public issue.
 

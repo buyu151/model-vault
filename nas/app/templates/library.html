@@ -17,6 +17,7 @@
 <div class="tabs" role="tablist">
   {% for key, title in [('lms','LM Studio'),('ollama','Ollama'),('comfy','ComfyUI'),('hf','Hugging Face copies'),('colibri','Colibri test')] %}<a href="#tab-{{ key }}" role="tab" data-tab="tab-{{ key }}">{{ title }} <span class="muted">{{ data[key]|length }}</span></a>{% endfor %}
   <a href="#complete" role="tab" data-tab="complete">Missing files{% if cc.findings %} <span class="muted">{{ cc.findings|length }}</span>{% endif %}</a>
+  <a href="#safety" role="tab" data-tab="safety">Safety{% if ss.flagged %} <span class="muted">{{ ss.flagged|length }}</span>{% endif %}</a>
   <a href="#verify" role="tab" data-tab="verify">Checksums{% if vv.problems %} <span class="muted">{{ vv.problems|length }}</span>{% endif %}</a>
   <a href="#duplicates" role="tab" data-tab="duplicates">Duplicates{% if dd.groups %} <span class="muted">{{ dd.groups|length }}</span>{% endif %}</a>
 </div>
@@ -25,12 +26,13 @@
   <h2>{{ title }}</h2>
   {% if key == 'colibri' %}<p class="muted" style="margin:0 0 10px">GGUF quants saved for trying with <a href="https://justvugg.github.io/colibri/" target="_blank" rel="noopener">Colibri</a>, kept apart from the original-weight archive. Copy a model to a fast local NVMe drive on the PC before running it: Colibri streams weights from disk, and the network is far slower.</p>{% endif %}
   {% if data[key] %}
-  <table class="sortable"><thead><tr><th>Model</th>{% if key in ('lms','hf','colibri') %}<th class="num">Files</th>{% endif %}<th class="num">Size</th><th>Status</th><th>Checksum</th>{% if servers %}<th>Fits on</th>{% endif %}<th class="nosort"></th></tr></thead><tbody>
+  <table class="sortable"><thead><tr><th>Model</th>{% if key in ('lms','hf','colibri') %}<th class="num">Files</th>{% endif %}<th class="num">Size</th><th>Status</th><th>Checksum</th><th>Safety</th>{% if servers %}<th>Fits on</th>{% endif %}<th class="nosort"></th></tr></thead><tbody>
   {% for m in data[key] %}
   <tr data-fit="{{ m.fit_attr }}"><td class="mono">{{ m.name }}</td>{% if key in ('lms','hf','colibri') %}<td class="num">{{ m.files }}</td>{% endif %}
     <td class="num" data-sort="{{ m.size }}">{{ m.size|size }}</td>
     <td>{% if m.status %}<span class="st {{ 'complete' if m.status.lower().startswith('complete') else 'problem' }}">{{ m.status }}</span>{% endif %}</td>
     <td data-sort="{{ {'bad': 0, 'none': 1, 'ok': 2}[m.verify.state] if m.verify else 1 }}">{% if m.verify %}{% if m.verify.state == 'none' %}<span class="muted" style="font-size:12px">{{ m.verify.label }}</span>{% else %}<a href="#verify" class="st {{ 'complete' if m.verify.state == 'ok' else 'problem' }}">{{ m.verify.label }}</a>{% endif %}{% endif %}</td>
+    <td data-sort="{{ {'danger': 0, 'review': 1, 'none': 2, 'ok': 3}[m.safety.state] if m.safety else 2 }}">{% if m.safety %}{% if m.safety.state == 'none' %}<span class="muted" style="font-size:12px">{{ m.safety.label }}</span>{% else %}<a href="#safety" class="st {{ {'ok': 'complete', 'review': 'review', 'danger': 'problem'}[m.safety.state] }}">{{ m.safety.label }}</a>{% endif %}{% endif %}</td>
     {% if servers %}{% set fits = m.fits %}{% include "_fitcell.html" %}{% endif %}
     <td style="width:1%"><button type="button" class="small danger delgood" data-preview="{{ url_for('library_delete_preview', store=key, name=m.name) }}" data-action="{{ url_for('library_delete') }}"
       data-fields='{{ {"store": key, "name": m.name}|tojson }}' data-csrf="{{ csrf }}" title="Delete this model's files from the NAS. Asks you to type a code first.">Delete</button></td></tr>
@@ -73,6 +75,55 @@
   {% endif %}
   {% if cc.error %}<p class="err">{{ cc.error }}</p>{% endif %}
   {% if vv.problems %}<p class="err">{{ vv.problems|length }} file(s) failed the checksum check: see <a href="#verify">Checksums</a>.</p>{% endif %}
+</div>
+</section>
+<section class="tabpane" id="safety"><div class="card">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">Safety scan</h2>
+    <span class="row" style="gap:6px">
+      <form method="post" action="{{ url_for('library_scan') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+        {% if ss.running %}<button name="action" value="stop">Stop</button>
+        {% else %}<button name="action" value="due" title="New and changed files, and files last scanned more than {{ ss.settings.days }} days ago">Scan what's due</button>
+        <button name="action" value="all" onclick="return confirm('Scan every file again? Model files are only read at the start, but ClamAV reads installers, archives and other files in full.')">Scan everything</button>{% endif %}</form>
+    </span></div>
+  <p class="muted">Looks for malware and booby-trapped model files <b>without ever loading a model</b>. Old PyTorch pickle files (.pt, .pth, .bin, .ckpt) are checked for code that would run when loaded (os.system, eval, subprocess, network calls). GGUF chat templates, config files and Ollama templates are checked for template tricks that run code and for hidden instructions (ignore previous instructions, don't tell the user, web addresses, shell commands, invisible characters). Safetensors headers must match the file exactly. ClamAV checks installers, archives, scripts and everything else that isn't a big weight file. Files that no longer match Hugging Face's checksum, or that Hugging Face's own scan flags, are listed too.</p>
+  <p class="muted"><b>Quarantined</b> files can't be sent to a PC until you approve them (or delete the model). <b>Review</b> means worth a look; Send to PC still works. Nothing is deleted or moved by the scan.</p>
+  {% if ss.running %}<p id="ssprog" class="muted">Scanning: {{ ss.done }} of {{ ss.todo }} files...</p>{% endif %}
+  <div class="stats">
+    <div class="stat"><span class="muted">Quarantined</span><b>{{ ss.quarantined }}</b></div>
+    <div class="stat"><span class="muted">To review</span><b>{{ ss.flagged|length - ss.quarantined }}</b></div>
+    <div class="stat"><span class="muted">Scanned</span><b>{{ ss.scanned }}</b>{{ ss.counts.clean }} clean{% if ss.approved %}, {{ ss.approved|length }} approved{% endif %}</div>
+    <div class="stat"><span class="muted">Last scan</span><b style="font-size:15px">{{ ss.last|timestamp if ss.last else 'Never' }}</b></div>
+    <div class="stat"><span class="muted">ClamAV</span><b style="font-size:15px">{{ 'Connected' if ss.clamav else ('Not reachable' if ss.clamav_set else 'Not set up') }}</b>{% if ss.clamav %}signatures {{ ss.clamav.split('/')[1] if ss.clamav.count('/') else '' }}{% endif %}</div>
+  </div>
+  {% if not ss.clamav %}<p class="muted" style="font-size:12px">{% if ss.clamav_set %}The ClamAV container isn't answering yet (on its first start it downloads its signatures, which takes a few minutes). {% else %}ClamAV isn't set up, so only the model checks run (see Help, "Safety scan"). {% endif %}{% if ss.waiting_clam and ss.clamav_set %}{{ ss.waiting_clam }} file(s) are waiting for ClamAV and get scanned once it answers.{% endif %}</p>{% endif %}
+  {% if ss.result and not ss.running %}<p class="muted">Last run{{ ' (stopped; the next run carries on)' if ss.result.stopped }}: {% for k, n in ss.result.counts.items() %}{{ n }} {{ k }}{{ ', ' if not loop.last }}{% else %}nothing was due{% endfor %}.</p>{% endif %}
+  {% if ss.log %}<details style="margin:8px 0"><summary>Safety scan log <span class="muted">(kept across restarts and updates)</span> <button type="button" class="small copylog" data-src="{{ url_for('log_file', name='scans') }}" title="Copy the whole safety scan log">Copy log</button></summary>
+  <pre class="mono" style="max-height:240px;overflow:auto;background:var(--deep);padding:10px;border-radius:6px;margin:8px 0 0;white-space:pre-wrap;overflow-wrap:anywhere">{{ ss.log|join('\n') }}</pre></details>{% endif %}
+  {% if ss.flagged %}
+  <div class="scrollbox"><table class="sortable"><thead><tr><th>File</th><th>Finding</th><th class="nosort"></th></tr></thead><tbody>
+  {% for v in ss.flagged %}
+  <tr><td class="mono" data-sort="{{ {'danger': 0, 'review': 1}[v.level] }} {{ v.path }}">{{ v.path }}</td>
+    <td><span class="st {{ 'problem' if v.level == 'danger' else 'review' }}">{{ 'Quarantined' if v.level == 'danger' else 'Review' }}</span>
+      {% for f in v.findings %}<div class="muted" style="font-size:12px;overflow-wrap:anywhere">{{ f.text }}</div>{% endfor %}</td>
+    <td style="white-space:nowrap">{% if v.scanned %}<form method="post" action="{{ url_for('library_scan_approve') }}" style="display:inline" onsubmit="return confirm('Approve this file? Only do this once you know where it came from and why it was flagged. It stays approved until the file or its findings change.')">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="on" value="1"><button class="small" name="path" value="{{ v.path }}">Approve</button></form>{% endif %}
+      {% if v.owner %}<button type="button" class="small danger delgood" data-preview="{{ url_for('library_delete_preview', store=v.owner[0], name=v.owner[1]) }}" data-action="{{ url_for('library_delete') }}"
+        data-fields='{{ {"store": v.owner[0], "name": v.owner[1]}|tojson }}' data-csrf="{{ csrf }}" title="Delete the whole model ({{ v.owner[1] }}) from the NAS. Asks you to type a code first.">Delete model</button>
+      {% elif v.path.startswith('Ollama/') %}<a class="small" href="#tab-ollama">Delete it on the Ollama tab</a>{% endif %}</td></tr>
+  {% endfor %}</tbody></table></div>
+  {% elif ss.scanned %}<p class="muted">Nothing flagged.</p>{% endif %}
+  {% if ss.approved %}<details style="margin:8px 0"><summary>Approved after review <span class="muted">{{ ss.approved|length }}</span></summary>
+  <table><tbody>{% for v in ss.approved %}<tr><td class="mono">{{ v.path }}</td><td>{% for f in v.findings %}<div class="muted" style="font-size:12px">{{ f.text }}</div>{% endfor %}</td>
+    <td><form method="post" action="{{ url_for('library_scan_approve') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="on" value="0"><button class="small" name="path" value="{{ v.path }}">Undo</button></form></td></tr>{% endfor %}</tbody></table></details>{% endif %}
+  {% if ss.error %}<p class="err">{{ ss.error }}</p>{% endif %}
+  <form method="post" action="{{ url_for('library_scan_settings') }}" class="row" style="gap:8px;margin-top:12px;flex-wrap:wrap">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label class="row" style="gap:4px"><input type="checkbox" name="auto" value="1" {{ 'checked' if ss.settings.auto }}> Scan new and changed files each day at</label>
+    <input type="time" name="at" value="{{ ss.settings.at }}">, and every file again every
+    <input type="number" name="days" min="1" max="365" value="{{ ss.settings.days }}" style="width:70px"> days
+    <button class="small">Save</button>
+    <span class="muted" style="font-size:12px">New downloads and new copies from PCs are scanned a minute after they arrive either way.</span>
+  </form>
 </div>
 </section>
 <section class="tabpane" id="verify"><div class="card">
@@ -157,6 +208,10 @@ setInterval(async()=>{try{const d=await (await fetch('/api/complete')).json();
 const fs=n=>{const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(i?1:0)+' '+u[i]};
 setInterval(async()=>{try{const d=await (await fetch('/api/verify')).json();
   if(!d.running)location.reload();else{const p=document.getElementById('vvprog');if(p)p.textContent='Checking: '+d.done+' of '+d.todo+' files, '+fs(d.bytes_done)+' of '+fs(d.bytes_todo)+' read...'}}catch(e){}},3000);
+</script>{% endif %}
+{% if ss.running %}<script>
+setInterval(async()=>{try{const d=await (await fetch('/api/scan')).json();
+  if(!d.running)location.reload();else{const p=document.getElementById('ssprog');if(p)p.textContent='Scanning: '+d.done+' of '+d.todo+' files...'}}catch(e){}},3000);
 </script>{% endif %}
 {% if dd.running %}<script>
 setInterval(async()=>{try{const d=await (await fetch('/api/duplicates')).json();

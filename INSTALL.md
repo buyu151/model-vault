@@ -80,9 +80,11 @@ sleep 30; curl -s http://localhost:3104/healthz; echo
 
 It prints `ok` when the app is up (if you changed `APP_PORT`, use that port instead of 3104, here and below). The first start builds the app, which takes a few minutes.
 
+The same command also starts **ClamAV** (container `ai-models-nas-sync-clamav`) for the Library's **Safety** scan. It needs about 1.5 GB of RAM, capped at 3 GB (its peak for a minute when it loads new signatures once a day), and on its first start it downloads about 300 MB of signatures into `nas/clamav-db`, so the Safety tab shows ClamAV as not reachable for a few minutes. On a NAS with little RAM (4 GB or less), delete the `clamav:` service and the `CLAMAV_ADDRESS` line from `compose.nas.yaml` before starting: the model checks still run without it.
+
 Now open **http://&lt;nas-ip&gt;:3104** on any PC on your network and sign in with `APP_PASSWORD`. Keep it on your home network: don't forward this port on your router.
 
-> **Only one copy per NAS.** The compose file always names the container `ai-models-nas-sync`. If you run `docker compose` in a second copy of this folder (an older download, a test copy), Docker replaces the running app with that copy. Always start, stop and update from the same folder. Don't run two copies on one NAS.
+> **Only one copy per NAS.** The compose file always names the containers `ai-models-nas-sync` and `ai-models-nas-sync-clamav`. If you run `docker compose` in a second copy of this folder (an older download, a test copy), Docker replaces the running app (and its ClamAV) with that copy. Always start, stop and update from the same folder. Don't run two copies on one NAS.
 
 ### 5. Add your PCs
 

@@ -76,7 +76,7 @@ def scan(root, max_age=60):
 
     for m in _ollama_manifests(root):
         out["ollama"].append({"name": m["name"], "size": m["size"], "status": status.get("oll|" + m["name"].lower(), ""),
-                              "blobs": m["blobs"]})
+                              "blobs": m["blobs"], "manifest": os.path.relpath(m["path"], root).replace(os.sep, "/")})
     out["ollama"].sort(key=lambda x: x["name"])
 
     cbase = os.path.join(root, "ComfyUI", "models")

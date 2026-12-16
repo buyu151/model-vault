@@ -26,6 +26,7 @@ import library
 import pairing
 import puller
 import repos
+import scanner
 import servers
 import sends
 import standalone
@@ -520,22 +521,28 @@ def library_page():
     results = integrity.by_path()
     folders = integrity.by_folder(results)
     srv = servers.load()
+    ss = scanner.status()
+    safe = ss.pop("results")
+    sfolders = scanner.by_folder(safe)
     roots = {"lms": "LM_Studio/models/", "hf": "HuggingFace/", "colibri": "Colibri_test/"}
-    for key, rows in data.items():       # Checksum column: one summary per model
+    for key, rows in data.items():       # Checksum and Safety columns: one summary per model
         for m in rows:
             if key in roots:
                 m["verify"] = integrity.summarize(results, folders, prefix=roots[key] + m["name"])
+                m["safety"] = scanner.summarize(safe, sfolders, prefix=roots[key] + m["name"])
             elif key == "comfy":
                 m["verify"] = integrity.summarize(results, paths=["ComfyUI/models/" + m["name"]])
+                m["safety"] = scanner.summarize(safe, paths=["ComfyUI/models/" + m["name"]])
             elif key == "ollama":
                 m["verify"] = integrity.summarize(results, paths=m.get("blobs") or [])
+                m["safety"] = scanner.summarize(safe, paths=(m.get("blobs") or []) + ([m["manifest"]] if m.get("manifest") else []))
             # which servers it runs on: the best of its quants / weights for each server
             vs = servers.variants(m.get("weights") or []) if key in roots else [("", m["size"])]
             m["fits"] = servers.summary(vs, srv)
             m["fit_attr"] = servers.attr(m["fits"])
     inventory = os.path.exists(os.path.join(MODELS_ROOT, "inventory.csv"))    # only written by the old PowerShell PC app
     return render_template("library.html", data=data, totals=totals, disk=disk(), dd=dedup.status(), cc=cc, vv=vv, servers=srv,
-                           inventory=inventory)
+                           inventory=inventory, ss=ss)
 
 
 @app.get("/library/delete")
@@ -577,6 +584,7 @@ def library_delete():
     n, freed = library.delete(MODELS_ROOT, plan)
     integrity.forget(plan["files"])
     dedup.forget(plan["files"])
+    scanner.forget(plan["files"])
     integrity.LOG.add(f"Deleted {library.STORE_NAMES[store]} model {plan['name']} from the NAS on request "
                       f"({n} file(s), {fmt_size(freed)}); its checksum records were dropped")
     flash(f"Deleted {plan['name']} from the NAS: {n} file(s), {fmt_size(freed)} freed.")
@@ -710,6 +718,53 @@ def api_verify():
     s = integrity.status()
     return jsonify(running=s["running"], done=s["done"], todo=s["todo"], bytes_done=s["bytes_done"],
                    bytes_todo=s["bytes_todo"], current=s["current"])
+
+
+@app.post("/library/scan")
+@login_required
+def library_scan():
+    action = request.form.get("action")
+    if action == "stop":
+        scanner.stop()
+        flash("Stopping the safety scan after the current file. The next scan carries on from there.")
+    elif scanner.start(full=action == "all"):
+        flash("Scanning for malware and booby-trapped model files. Model files are only read at the start (their "
+              "header and code part), so this is far quicker than a checksum check; you can leave the page.")
+    else:
+        flash("A safety scan is already running." if scanner.running() else f"Not started: {storage.reason()}")
+    return redirect(url_for("library_page") + "#safety")
+
+
+@app.post("/library/scan/settings")
+@login_required
+def library_scan_settings():
+    try:
+        scanner.save_settings(auto=request.form.get("auto") == "1", days=request.form.get("days", "30"),
+                              at=request.form.get("at", "11:00"))
+        flash("Saved the safety scan schedule.")
+    except (ValueError, TypeError) as e:
+        flash(f"Not saved: {e}")
+    return redirect(url_for("library_page") + "#safety")
+
+
+@app.post("/library/scan/approve")
+@login_required
+def library_scan_approve():
+    rel, on = request.form.get("path", ""), request.form.get("on") != "0"
+    if scanner.approve(rel, on):
+        flash(f"Approved {rel}: Send to PC can copy it again. If the file or its findings change, it is "
+              "flagged again." if on else f"Took back the approval of {rel}.")
+    else:
+        flash("That file hasn't been scanned (or is no longer on the NAS), so there is nothing to approve.")
+    return redirect(url_for("library_page") + "#safety")
+
+
+@app.get("/api/scan")
+@login_required
+def api_scan():
+    with scanner._lock:
+        s = dict(scanner._state)
+    return jsonify(running=s["running"], done=s["done"], todo=s["todo"], current=s["current"])
 
 
 @app.post("/library/complete")
@@ -1230,6 +1285,8 @@ def log_txt():
     out += ["", "== Repos log ==", repos.LOG.text(small).rstrip()]
     out += ["", "== Downloads log ==", jobs.LOG.text(small).rstrip()]
     out += ["", "== Checksums log ==", integrity.LOG.text(small).rstrip()]
+    out += ["", "== Safety scan log ==", f"ClamAV: {scanner.clam_version() or ('not reachable at ' + scanner.CLAMAV if scanner.CLAMAV else 'not set up')}",
+            scanner.LOG.text(small).rstrip()]
     out += ["", "== Installers log ==", installers.LOG.text(small).rstrip()]
     out += ["", "== Pull log ==", puller.log_text(big).rstrip()]
     text = "\n".join(out) + "\n"
@@ -1269,6 +1326,10 @@ def send_page(name):
                 m["nvar"] = len(vs)
     counts = {k: sum(1 for m in rows if (m.get("fit") or {}).get("rank") == 3 and not m.get("incomplete")
                      and not m["fit"].get("aux")) for k, rows in cat.items()}
+    safe = scanner.results()
+    for rows in cat.values():           # quarantined files can't be sent until they are approved
+        for m in rows:
+            m["blocked"] = scanner.blocked(m.get("srcs") or [], safe)
     return render_template("send.html", pc=name, cat=cat, kinds=sends.KINDS, items=sends.listing(name),
                            seen=sends.last_seen(name), token_set=bool(PULL_TOKEN), srv=srv,
                            specs=servers.has_specs(srv), best=counts)
@@ -1279,9 +1340,15 @@ def send_page(name):
 def send_add(name):
     name = _pc_or_404(name)
     n, errors = 0, []
+    safe = scanner.results()
     for v in request.form.getlist("m"):
         kind, _, key = v.partition("|")
         if kind not in sends.KINDS:
+            continue
+        bad = scanner.blocked([f["src"] for f in sends.files_for(kind, key)], safe)
+        if bad:
+            errors.append(f"{key} wasn't sent: the safety scan quarantined {bad[0]}" + (f" and {len(bad) - 1} more"
+                          if len(bad) > 1 else "") + ". Review it on Library > Safety (Approve, or Delete).")
             continue
         try:
             if sends.add(name, kind, key):
@@ -1361,6 +1428,12 @@ def api_pc_send_file(name, sid, index):
     fp = sends.source_path(name, sid, index)
     if not fp:
         abort(404)
+    if scanner.blocked([os.path.relpath(fp, os.path.realpath(MODELS_ROOT)).replace(os.sep, "/")]):
+        sends.report(name, sid, status="failed", message="Stopped: the safety scan quarantined this file after the "
+                     "send was requested. Review it on the NAS (Library > Safety), then press Retry.")
+        r = jsonify(error="quarantined by the safety scan")
+        r.status_code = 403
+        return r
     size = os.path.getsize(fp)
     start, status = 0, 200
     rng = request.range
@@ -1717,7 +1790,7 @@ def repos_token():
 
 
 LOGS = {"repos": lambda: repos.LOG, "installers": lambda: installers.LOG, "checksums": lambda: integrity.LOG,
-        "downloads": lambda: jobs.LOG}
+        "downloads": lambda: jobs.LOG, "scans": lambda: scanner.LOG}
 
 
 @app.get("/logs/<name>.txt")
@@ -1928,7 +2001,7 @@ def pcs_add_this_pc():
 if not SETUP_NEEDED:
     # in-memory "is anything running?" for the heartbeat; never touches the disks
     storage.set_busy(lambda: jobs.downloading() or bool(puller._state["running"]) or integrity._state["running"]
-                     or dedup._state["running"] or repos._state["running"] or installers._state["running"])
+                     or scanner._state["running"] or dedup._state["running"] or repos._state["running"] or installers._state["running"])
     # PC: watch for an unplugged USB drive. NAS: nothing in the background, so idle disks can spin down
     storage.start(watch=STANDALONE)
 
@@ -1936,11 +2009,14 @@ if not SETUP_NEEDED:
         jobs.hold()
         puller.stop()
         integrity.stop()
+        scanner.stop()
         repos.stop()
     storage.on_pause(_hold_everything)
     puller.start()
     if os.environ.get("INTEGRITY_AUTO", "1") != "0":
         integrity.start_scheduler()   # re-checks files that are due, once a day at the set time
+    if os.environ.get("SCAN_AUTO", "1") != "0":
+        scanner.start_scheduler()     # scans new downloads and PC copies, plus what is due once a day
     installers.start_auto()
     repos.start_auto()          # brings the GitHub copies up to date at the set interval
     if os.environ.get("INSTALLERS_AUTO", "1") != "0":

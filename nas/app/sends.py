@@ -64,16 +64,18 @@ def catalog():
                          (f["dest"].lower().endswith(".gguf") and "mmproj" not in f["dest"].rsplit("/", 1)[-1].lower()
                           and not servers._aux(f["dest"], f["size"])) for f in files)
                 out["lms"].append({"key": f"{pub}/{mod}", "name": f"{pub}/{mod}", "size": sum(f["size"] for f in files),
-                                   "files": len(files), "incomplete": not ok,
+                                   "files": len(files), "incomplete": not ok, "srcs": [f["src"] for f in files],
                                    "weights": [(f["dest"].split("/", 2)[2], f["size"]) for f in files]})
     for key, name, files in _ollama_models():
-        out["ollama"].append({"key": key, "name": name, "size": sum(f["size"] for f in files), "files": len(files)})
+        out["ollama"].append({"key": key, "name": name, "size": sum(f["size"] for f in files), "files": len(files),
+                              "srcs": [f["src"] for f in files]})
     cbase = os.path.join(MODELS_ROOT, "ComfyUI", "models")
     for fp in _walk(cbase):
         if os.path.splitext(fp)[1].lower() in COMFY_EXT:
             rel = os.path.relpath(fp, cbase).replace(os.sep, "/")
             if "/" in rel:
-                out["comfy"].append({"key": rel, "name": rel, "size": os.path.getsize(fp), "files": 1})
+                out["comfy"].append({"key": rel, "name": rel, "size": os.path.getsize(fp), "files": 1,
+                                     "srcs": [_rel(fp)]})
     return out
 
 

@@ -525,6 +525,15 @@ Files already on the PC with the same size are skipped, and an interrupted copy 
   - **Check what's due** reads only files never checked or checked more than the set number of days ago. **Check everything** reads them all, which takes hours for terabytes. **Stop** is safe: the next run carries on with the files checked longest ago.
   - By default the NAS re-checks each file every 30 days, starting each day at 10:00 (change it at the bottom of the tab). Nothing is ever deleted or changed by a check.
 
+- **Safety: malware and booby-trapped models.** Each store tab has a **Safety** column (**Clean**, **Review (N)**, **Quarantined (N)**, **Approved** or **Not scanned**), and the **Safety** tab lists every flagged file with the reason. Nothing is ever loaded or run:
+  - Old PyTorch **pickle** files (`.pt`, `.pth`, `.bin`, `.ckpt`, `.pkl`) can run any code the moment a program loads them. The scan reads their code without running it and lists every Python function they would call. Anything from Python's own library that weights don't need (`os.system`, `eval`, `subprocess`, `cProfile.run`, ...) is **dangerous**; anything outside the usual PyTorch/NumPy set is listed for **review** (often harmless, such as a training library's class).
+  - **GGUF chat templates** (also in Ollama blobs) run on every chat. Templates that reach Python internals (`__globals__`, `__subclasses__`, ...) are **dangerous**: that has been used to run code through llama.cpp-based apps. Templates, metadata, `tokenizer_config.json`, `chat_template.jinja` and Ollama template/system blobs are also checked for **hidden instructions**: "ignore previous instructions", "don't tell the user", asking to send passwords or keys, web addresses and shell commands in templates, long base64 blocks and invisible characters.
+  - **Safetensors** can't run code, but extra bytes after the tensors or a broken header are listed. **Python code** shipped with a model (`trust_remote_code`) is listed when it runs commands, loads pickles or reaches the network.
+  - **ClamAV** (its own container, started with the app) checks installers, archives, scripts, PC runtime backups and GitHub release files for ordinary malware. Big weight files skip it: the model checks cover those.
+  - Files that no longer match Hugging Face's checksum, and files Hugging Face's own scan marks unsafe or suspicious, are listed too.
+
+  **Quarantined** files can't be sent to a PC (Send to PC hides the tick box, and a send already requested stops at that file: a file already being copied at that moment finishes, the next one is refused). Check where the file came from, then press **Approve** if it is fine (it is flagged again if the file or its findings change), or **Delete model** (asks for the code). **Review** files can still be sent. The scan never deletes or moves anything. It runs once by itself after the update (as soon as nothing else is busy, at the latest at the daily time), then on each new download and PC copy, daily at 11:00 for new or changed files, and every file again every 30 days. Model files are only read at the start, so it is quick, and it runs at low disk priority; ClamAV reads its files in full. ClamAV needs about 1.5 GB of RAM (it is capped at 3 GB, the peak when it loads new signatures once a day), and keeps its signatures in `nas/clamav-db`; without it (`CLAMAV_ADDRESS` removed from `compose.nas.yaml`) the model checks still run.
+
 ### 9.4 PCs
 
 - **Add a PC** gives a one-line setup command for a new Windows PC (2.0). **Add a PC by hand** is underneath, for Ubuntu or shares you made yourself.
@@ -782,6 +791,7 @@ New Python packages are installed by themselves at the next start, and your sett
 ### 10.8 Differences from the NAS version
 
 - **Duplicates** are found on every system. Sharing their space (reflinks) needs a Btrfs or XFS drive on Linux. On Windows and macOS the Library only lists the duplicates.
+- **Safety scan**: the model checks run, but there is no ClamAV unless you run one yourself and set `CLAMAV_ADDRESS=host:3310`.
 - **The PC app** (`AI-Models-NAS-Sync GUI.cmd`) and **Send models to this PC** are still meant for the NAS setup. On a single computer, copy models back out of the archive folder, or point LM Studio at it.
 
 ## Optional extras
