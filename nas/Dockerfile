@@ -1,4 +1,6 @@
-FROM python:3.12-slim
+# BASE can point at a Docker Hub mirror (CI uses Google's, mirror.gcr.io) when Docker Hub rate-limits pulls.
+ARG BASE=python:3.12-slim
+FROM ${BASE}
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 # git (and git-lfs) keep the GitHub repositories on the Repos page

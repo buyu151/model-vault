@@ -2,7 +2,11 @@
 {% block body %}
 <div class="card">
   <div class="row" style="justify-content:space-between"><h2 style="margin:0">On the NAS</h2>
-  <a class="btn" href="{{ url_for('library_page', refresh=1) }}">Rescan</a></div>
+  <span class="row" style="gap:6px">
+    <form method="post" action="{{ url_for('library_scan') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+      {% if ss.running %}<a class="btn" href="#safety" data-tab="safety" title="See progress on the Safety tab">Safety scan running...</a>
+      {% else %}<button name="action" value="all" title="Scan every model, installer and release file for malware, booby-trapped pickles and hidden instructions, without loading any model. Runs at low priority; you can leave the page." onclick="return confirm('Run a safety scan of the whole library now? Model files are only read at the start, so even terabytes take minutes; ClamAV reads installers and other small files in full.')">Safety scan library</button>{% endif %}</form>
+    <a class="btn" href="{{ url_for('library_page', refresh=1) }}" title="List the models again (doesn't scan them)">Rescan</a></span></div>
   <div class="stats" style="margin-top:12px">
     <div class="stat"><span class="muted">LM Studio</span><b>{{ data.lms|length }}</b>{{ totals.lms|size }}</div>
     <div class="stat"><span class="muted">Ollama</span><b>{{ data.ollama|length }}</b>{{ totals.ollama|size }}</div>
@@ -32,9 +36,10 @@
     <td class="num" data-sort="{{ m.size }}">{{ m.size|size }}</td>
     <td>{% if m.status %}<span class="st {{ 'complete' if m.status.lower().startswith('complete') else 'problem' }}">{{ m.status }}</span>{% endif %}</td>
     <td data-sort="{{ {'bad': 0, 'none': 1, 'ok': 2}[m.verify.state] if m.verify else 1 }}">{% if m.verify %}{% if m.verify.state == 'none' %}<span class="muted" style="font-size:12px">{{ m.verify.label }}</span>{% else %}<a href="#verify" class="st {{ 'complete' if m.verify.state == 'ok' else 'problem' }}">{{ m.verify.label }}</a>{% endif %}{% endif %}</td>
-    <td data-sort="{{ {'danger': 0, 'review': 1, 'none': 2, 'ok': 3}[m.safety.state] if m.safety else 2 }}">{% if m.safety %}{% if m.safety.state == 'none' %}<span class="muted" style="font-size:12px">{{ m.safety.label }}</span>{% else %}<a href="#safety" class="st {{ {'ok': 'complete', 'review': 'review', 'danger': 'problem'}[m.safety.state] }}">{{ m.safety.label }}</a>{% endif %}{% endif %}</td>
+    <td class="safety" data-sort="{{ {'danger': 0, 'review': 1, 'partial': 2, 'none': 3, 'ok': 4}[m.safety.state] if m.safety else 3 }}">{% if m.safety %}{% if m.safety.state == 'none' %}<span class="muted" style="font-size:12px">{{ m.safety.label }}</span>{% else %}<a href="#safety" class="st {{ {'ok': 'complete', 'review': 'review', 'partial': 'partial', 'danger': 'problem'}[m.safety.state] }}">{{ m.safety.label }}</a>{% endif %}{% endif %}</td>
     {% if servers %}{% set fits = m.fits %}{% include "_fitcell.html" %}{% endif %}
-    <td style="width:1%"><button type="button" class="small danger delgood" data-preview="{{ url_for('library_delete_preview', store=key, name=m.name) }}" data-action="{{ url_for('library_delete') }}"
+    <td style="width:1%;white-space:nowrap"><button type="button" class="small scanone" data-store="{{ key }}" data-name="{{ m.name }}" title="Safety-scan this model's files now (never loads the model)">Scan</button>
+      <button type="button" class="small danger delgood" data-preview="{{ url_for('library_delete_preview', store=key, name=m.name) }}" data-action="{{ url_for('library_delete') }}"
       data-fields='{{ {"store": key, "name": m.name}|tojson }}' data-csrf="{{ csrf }}" title="Delete this model's files from the NAS. Asks you to type a code first.">Delete</button></td></tr>
   {% endfor %}
   </tbody></table>
@@ -87,14 +92,17 @@
     </span></div>
   <p class="muted">Looks for malware and booby-trapped model files <b>without ever loading a model</b>. Old PyTorch pickle files (.pt, .pth, .bin, .ckpt) are checked for code that would run when loaded (os.system, eval, subprocess, network calls). GGUF chat templates, config files and Ollama templates are checked for template tricks that run code and for hidden instructions (ignore previous instructions, don't tell the user, web addresses, shell commands, invisible characters). Safetensors headers must match the file exactly. ClamAV checks installers, archives, scripts and everything else that isn't a big weight file. Files that no longer match Hugging Face's checksum, or that Hugging Face's own scan flags, are listed too.</p>
   <p class="muted"><b>Quarantined</b> files can't be sent to a PC until you approve them (or delete the model). <b>Review</b> means worth a look; Send to PC still works. Nothing is deleted or moved by the scan.</p>
-  {% if ss.running %}<p id="ssprog" class="muted">Scanning: {{ ss.done }} of {{ ss.todo }} files...</p>{% endif %}
+  {% if ss.running %}<div class="bar" id="ssbar" style="margin:10px 0 4px;height:10px"><i style="width:{{ ss_progress.pct }}%"></i></div>
+  <p id="ssprog" class="muted" style="margin-top:4px">{% if ss.todo %}Scanning: {{ ss.done }} of {{ ss.todo }} files...{% else %}Listing the archive's files...{% endif %}</p>{% endif %}
   <div class="stats">
     <div class="stat"><span class="muted">Quarantined</span><b>{{ ss.quarantined }}</b></div>
     <div class="stat"><span class="muted">To review</span><b>{{ ss.flagged|length - ss.quarantined }}</b></div>
-    <div class="stat"><span class="muted">Scanned</span><b>{{ ss.scanned }}</b>{{ ss.counts.clean }} clean{% if ss.approved %}, {{ ss.approved|length }} approved{% endif %}</div>
-    <div class="stat"><span class="muted">Last scan</span><b style="font-size:15px">{{ ss.last|timestamp if ss.last else 'Never' }}</b></div>
-    <div class="stat"><span class="muted">ClamAV</span><b style="font-size:15px">{{ 'Connected' if ss.clamav else ('Not reachable' if ss.clamav_set else 'Not set up') }}</b>{% if ss.clamav %}signatures {{ ss.clamav.split('/')[1] if ss.clamav.count('/') else '' }}{% endif %}</div>
+    <div class="stat"><span class="muted">Scanned</span><b id="ss-scanned">{{ ss.scanned }}</b><span id="ss-clean">{{ ss.counts.clean }} clean{% if ss.partly_total %}, {{ ss.partly_total }} partly{% endif %}{% if ss.approved %}, {{ ss.approved|length }} approved{% endif %}</span></div>
+    <div class="stat"><span class="muted">Last file scanned</span><b style="font-size:15px" id="ss-last">{{ ss.last|timestamp if ss.last else 'Never' }}</b></div>
+    <div class="stat"><span class="muted">ClamAV</span><b style="font-size:15px">{{ 'Connected' if ss.clamav else ('Not reachable' if ss.clamav_set else 'Not set up') }}</b>{% if ss.clam %}<span title="{{ ss.clamav }}">engine {{ ss.clam.engine }} · signatures {{ ss.clam.sigs }}{% if ss.clam.date %} from {{ ss.clam.date.strftime('%d %b %Y') }}{% endif %}</span>{% endif %}</div>
   </div>
+  {% if ss.clam and ss.clam.age_days is not none and ss.clam.age_days > 3 %}<p class="st review" style="font-size:12px">ClamAV's signatures are {{ ss.clam.age_days }} days old. They normally update once a day by themselves: check that the ClamAV container can reach the internet (<code>docker logs ai-models-nas-sync-clamav</code>).</p>{% endif %}
+  {% if ss.deep_waiting or ss.partly %}<p class="muted" style="font-size:12px" id="ss-deep">{% if ss.deep_waiting %}{{ ss.deep_waiting }} big file(s) (installers, archives, AppImages over {{ quick_mb }} MB) wait for the <b>deep scan</b>: ClamAV checks them one by one straight after the main pass, so one slow archive doesn't hold up the rest. Until then they show as <b>Partly scanned</b>, never Clean. {% endif %}{% if ss.partly %}{{ ss.partly }} file(s) are too big or too complex for ClamAV to check completely (its 2 GB, depth or 1-hour limit); the model checks still ran, and they stay <b>Partly scanned</b>. {% endif %}<b>Scan</b> on a model's row runs the deep check for that model now.</p>{% endif %}
   {% if not ss.clamav %}<p class="muted" style="font-size:12px">{% if ss.clamav_set %}The ClamAV container isn't answering yet (on its first start it downloads its signatures, which takes a few minutes). {% else %}ClamAV isn't set up, so only the model checks run (see Help, "Safety scan"). {% endif %}{% if ss.waiting_clam and ss.clamav_set %}{{ ss.waiting_clam }} file(s) are waiting for ClamAV and get scanned once it answers.{% endif %}</p>{% endif %}
   {% if ss.result and not ss.running %}<p class="muted">Last run{{ ' (stopped; the next run carries on)' if ss.result.stopped }}: {% for k, n in ss.result.counts.items() %}{{ n }} {{ k }}{{ ', ' if not loop.last }}{% else %}nothing was due{% endfor %}.</p>{% endif %}
   {% if ss.log %}<details style="margin:8px 0"><summary>Safety scan log <span class="muted">(kept across restarts and updates)</span> <button type="button" class="small copylog" data-src="{{ url_for('log_file', name='scans') }}" title="Copy the whole safety scan log">Copy log</button></summary>
@@ -210,11 +218,40 @@ setInterval(async()=>{try{const d=await (await fetch('/api/verify')).json();
   if(!d.running)location.reload();else{const p=document.getElementById('vvprog');if(p)p.textContent='Checking: '+d.done+' of '+d.todo+' files, '+fs(d.bytes_done)+' of '+fs(d.bytes_todo)+' read...'}}catch(e){}},3000);
 </script>{% endif %}
 {% if ss.running %}<script>
-setInterval(async()=>{try{const d=await (await fetch('/api/scan')).json();
-  if(!d.running)location.reload();else{const p=document.getElementById('ssprog');if(p)p.textContent='Scanning: '+d.done+' of '+d.todo+' files...'}}catch(e){}},3000);
+function gb(n){return n>=1e9?(n/1e9).toFixed(1)+' GB':(n/1e6).toFixed(0)+' MB'}
+function dur(s){return s<90?s+' s':s<5400?Math.round(s/60)+' min':(s/3600).toFixed(1)+' h'}
+function scanLine(d){if(!d.todo)return d.deep?'Deep scan: starting...':"Listing the archive's files...";
+  let t=(d.deep?'Deep scan of big files (ClamAV): ':'Scanning: ')+Math.round(d.pct)+'% ('+d.done+' of '+d.todo+' files'+(d.eta?', about '+dur(d.eta)+' left':'')+').';
+  const b=document.querySelector('#ssbar>i');if(b)b.style.width=d.pct+'%';
+  if(d.current){t+=' Now: '+d.current+' ('+gb(d.size)+'), '+d.phase;
+    if(d.phase.startsWith('sending')&&d.size)t+=' ('+gb(d.sent)+' of '+gb(d.size)+')';
+    t+=', for '+dur(d.secs)+'.';if(d.secs>600)t+=' A big archive or installer can take ClamAV a while.'}
+  return t}
+document.getElementById('ssprog')&&(document.getElementById('ssprog').textContent=scanLine({{ ss_progress|tojson }}));
+setInterval(async()=>{try{const d=await (await fetch('/api/scan?counts=1')).json();
+  if(!d.running){if(!document.querySelector('.scanone[data-busy]'))location.reload()}else{const p=document.getElementById('ssprog');if(p)p.textContent=scanLine(d);
+    const sc=document.getElementById('ss-scanned');if(sc&&d.scanned!=null)sc.textContent=d.scanned;
+    const sl=document.getElementById('ss-last');if(sl&&d.last)sl.textContent=d.last}}catch(e){}},3000);
 </script>{% endif %}
 {% if dd.running %}<script>
 setInterval(async()=>{try{const d=await (await fetch('/api/duplicates')).json();
   if(!d.running)location.reload();else{const p=document.getElementById('ddprog');if(p)p.textContent=(d.phase=='sharing'?'Sharing copies':'Checking')+': '+d.done+' of '+d.todo+' files read...'}}catch(e){}},3000);
 </script>{% endif %}
+<script>
+document.querySelectorAll('.scanone').forEach(b=>b.addEventListener('click',async()=>{
+  const cell=b.closest('tr').querySelector('td.safety');const q=new URLSearchParams({store:b.dataset.store,name:b.dataset.name});
+  b.disabled=true;b.dataset.busy=1;
+  try{const fd=new FormData();fd.append('csrf','{{ csrf }}');fd.append('store',b.dataset.store);fd.append('name',b.dataset.name);
+    const r=await (await fetch('{{ url_for('library_scan_model') }}',{method:'POST',body:fd})).json();
+    if(cell)cell.innerHTML='<span class="muted" style="font-size:12px"></span>',cell.firstChild.textContent=r.message;
+    if(!r.ok){b.disabled=false;delete b.dataset.busy;return}
+    const cls={ok:'complete',review:'review',partial:'partial',danger:'problem'};let seen=false;
+    const t=setInterval(async()=>{try{const d=await (await fetch('{{ url_for('api_scan_model') }}?'+q)).json();
+      if(d.progress.running)seen=true;
+      if((seen||r.state==='started')&&!d.progress.running&&!d.progress.waiting){clearInterval(t);b.disabled=false;delete b.dataset.busy;
+        if(cell&&d.safety){cell.innerHTML=d.safety.state==='none'?'<span class="muted" style="font-size:12px"></span>':'<a href="#safety" class="st '+cls[d.safety.state]+'"></a>';cell.firstChild.textContent=d.safety.label}}
+    }catch(e){}},2000);
+  }catch(e){b.disabled=false;delete b.dataset.busy}
+}));
+</script>
 {% endblock %}
