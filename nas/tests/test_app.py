@@ -162,6 +162,7 @@ import socketserver  # noqa: E402
 import struct  # noqa: E402
 EICAR = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
 CLAM_SEEN = []
+CLAM_PATHS = []
 
 
 class _Clamd(socketserver.BaseRequestHandler):
@@ -175,6 +176,16 @@ class _Clamd(socketserver.BaseRequestHandler):
         cmd, _, rest = buf.partition(b"\0")
         if cmd == b"zVERSION":
             self.request.sendall(b"ClamAV 1.5.1/27850/Tue Dec 15 08:00:00 2026\0")
+            return
+        if cmd.startswith(b"zSCAN "):         # clamd reads the file from its own mount
+            path = cmd[6:].decode()
+            CLAM_PATHS.append(path)
+            try:
+                data = open(path, "rb").read()
+            except OSError:
+                self.request.sendall(path.encode() + b": lstat() failed: No such file or directory. ERROR\0")
+                return
+            self.request.sendall(path.encode() + (b": Eicar-Test-Signature FOUND\0" if EICAR in data else b": OK\0"))
             return
         data = b""
         while True:
@@ -4190,3 +4201,86 @@ def test_scanner_stop_holds_auto_deep_scan(monkeypatch):
     tick()
     assert calls == [{"deep": True}]     # once per count: a stuck file doesn't restart it every minute
     scanner._stop.clear()
+
+
+def test_library_walk_runs_once_and_others_get_last_lists(monkeypatch):
+    """While one request walks the archive, others get the last lists at once instead of walking too."""
+    root = os.environ["MODELS_ROOT"]
+    library.invalidate()
+    first = library.scan(root)                       # nothing cached yet: walks
+    started, release, walks = threading.Event(), threading.Event(), []
+    real = library._scan
+
+    def slow(r):
+        walks.append(1)
+        started.set()
+        release.wait(5)
+        return real(r)
+    monkeypatch.setattr(library, "_scan", slow)
+    library.invalidate()
+    t = threading.Thread(target=library.scan, args=(root,))
+    t.start()
+    assert started.wait(5)
+    t0 = time.time()
+    for _ in range(5):
+        assert library.scan(root) is first           # the last lists, straight away
+    assert time.time() - t0 < 1 and len(walks) == 1
+    release.set()
+    t.join(5)
+    assert library.scan(root) is not first and len(walks) == 1    # fresh lists from that one walk
+    library.invalidate()
+
+
+def test_clamav_reads_files_itself_when_it_has_the_archive(monkeypatch, tmp_path):
+    """With CLAMAV_MODELS_PATH, clamd scans the file by path (no streamed temporary copy); if it can't open it
+    there, the file is streamed as before."""
+    d = os.path.join(M, "installers")
+    os.makedirs(d, exist_ok=True)
+    bad, good = os.path.join(d, "path-bad.exe"), os.path.join(d, "path-good: 1.exe")
+    open(bad, "wb").write(b"MZ" + EICAR)
+    open(good, "wb").write(b"MZ fine")
+    monkeypatch.setattr(scanner, "CLAMAV_PATH", M.rstrip("/"))      # the fake clamd sees the archive where the app does
+    CLAM_PATHS.clear(), CLAM_SEEN.clear()
+    assert scanner.clam_scan(bad) == ("found", "Eicar-Test-Signature")
+    assert scanner.clam_scan(good) == ("clean", None)
+    assert CLAM_PATHS == [bad, good] and not CLAM_SEEN               # nothing streamed
+    monkeypatch.setattr(scanner, "CLAMAV_PATH", str(tmp_path / "elsewhere"))   # clamd can't open it: stream
+    monkeypatch.setattr(scanner, "_path_warned", False)
+    assert scanner.clam_scan(bad) == ("found", "Eicar-Test-Signature") and CLAM_SEEN
+    assert any("sending files to it instead" in l for l in scanner.LOG.lines(20))
+    os.remove(bad), os.remove(good)
+
+
+def test_thread_dump_signal_only_where_it_exists(monkeypatch):
+    """Windows has no SIGUSR1: PC mode must still start."""
+    import signal
+    import faulthandler
+    calls = []
+    monkeypatch.setattr(faulthandler, "register", lambda *a, **k: calls.append(a), raising=False)
+    if hasattr(signal, "SIGUSR1"):
+        assert main.register_thread_dump() is True and calls
+    monkeypatch.delattr(signal, "SIGUSR1", raising=False)
+    calls.clear()
+    assert main.register_thread_dump() is False and not calls
+
+
+def test_clamav_path_scan_streams_links_and_stops_promptly(monkeypatch, tmp_path):
+    d = os.path.join(M, "installers")
+    os.makedirs(d, exist_ok=True)
+    real = os.path.join(d, "link-target.exe")
+    link = os.path.join(d, "link.exe")
+    open(real, "wb").write(b"MZ" + EICAR)
+    if os.path.lexists(link):
+        os.remove(link)
+    os.symlink(real, link)
+    monkeypatch.setattr(scanner, "CLAMAV_PATH", M.rstrip("/"))
+    CLAM_PATHS.clear(), CLAM_SEEN.clear()
+    assert scanner.clam_scan(link) == ("found", "Eicar-Test-Signature")
+    assert not CLAM_PATHS and CLAM_SEEN                 # a link is streamed, never scanned by path
+    scanner._stop.set()
+    try:
+        with pytest.raises(InterruptedError):           # Stop ends a path scan instead of waiting for clamd
+            scanner.clam_scan(real)
+    finally:
+        scanner._stop.clear()
+    os.remove(link), os.remove(real)

@@ -2080,7 +2080,19 @@ if not SETUP_NEEDED:
     if os.environ.get("INSTALLERS_AUTO", "1") != "0":
         installers.start([])     # at start: move v5.5's Installers folder into installers, list what is already there
 
+def register_thread_dump():
+    """`docker kill -s USR1 <container>` writes what every thread is doing to the container log, for a hang.
+    Linux/macOS only: Windows has no SIGUSR1 (PC mode starts this file there too)."""
+    import faulthandler
+    import signal
+    if hasattr(signal, "SIGUSR1") and hasattr(faulthandler, "register"):
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
+        return True
+    return False
+
+
 if __name__ == "__main__":
+    register_thread_dump()
     from waitress import serve
     serve(app, host=os.environ.get("BIND_HOST", "0.0.0.0"), port=int(os.environ.get("PORT", "8080")), threads=8)
 
