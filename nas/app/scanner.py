@@ -57,6 +57,10 @@ CLAMAV_MAX = int(float(os.environ.get("CLAMAV_MAX_MB", "2000")) * 1024 * 1024)  
 CLAMAV_QUICK = int(float(os.environ.get("CLAMAV_QUICK_MB", "64")) * 1024 * 1024)
 # clamd gives up on one file after this long (MaxScanTime in compose.nas.yaml) and says so; the app waits a bit longer
 CLAMAV_SECS = int(os.environ.get("CLAMAV_MAX_SECS", "3600"))
+# Where clamd sees the archive (its own read-only mount of Local_AI_models). Set: clamd reads each file itself
+# (SCAN) instead of the app streaming it over (INSTREAM), which clamd first saves as a temporary copy: on a big
+# deep scan that is terabytes of needless disk writes. Empty: stream, as before.
+CLAMAV_PATH = (os.environ.get("CLAMAV_MODELS_PATH") or "").strip().rstrip("/")
 PARTLY = ("deep", "partial", "toobig")      # ClamAV hasn't seen all of it (yet): never "Clean"
 HF_RECHECK_DAYS = 7
 RULES = "1"                 # bump when the checks change: every file is scanned again with the new rules
@@ -78,6 +82,7 @@ _held = False            # Stop was pressed: no automatic deep scan or resume un
 _deep_tried = None       # 'deep' count at the last automatic deep scan: never retry while it hasn't gone down
 _wanted = set()          # files to scan soon (just downloaded); a worker picks them up
 _wake = threading.Event()
+_path_warned = False
 
 
 def _db():
@@ -745,8 +750,61 @@ def clam_info(version=None):
     return info
 
 
+def _clam_parse(reply):
+    if reply.endswith("FOUND"):
+        return "found", reply.rsplit(": ", 1)[-1].rsplit("FOUND", 1)[0].strip()   # "path: Sig FOUND"
+    if reply.endswith("OK"):
+        return "clean", None
+    return "error", reply[:200]
+
+
+def _clam_scan_path(path):
+    """clamd reads the file from its own mount (no copy). None if clamd can't open it there: stream instead."""
+    rel = os.path.relpath(os.path.realpath(path), os.path.realpath(MODELS_ROOT))
+    if rel.startswith("..") or "\n" in rel or os.path.islink(path):
+        return None                   # a link (clamd doesn't follow them) or outside the archive: stream it
+    target = f"{CLAMAV_PATH}/{rel.replace(os.sep, '/')}"
+    _state["phase"] = "ClamAV is checking it"
+    with socket.create_connection(_clam_addr(), timeout=30) as s:
+        s.sendall(b"zSCAN " + target.encode("utf-8", "surrogateescape") + b"\0")
+        s.settimeout(2)               # wait in short steps, so Stop and Pause everything stay prompt
+        buf, end = b"", time.time() + CLAMAV_SECS + 120
+        while not buf.endswith(b"\0"):
+            if _stop.is_set():
+                raise InterruptedError        # closing the connection; clamd gives up on that file
+            try:
+                b = s.recv(4096)
+            except socket.timeout:
+                if time.time() > end:
+                    raise
+                continue
+            if not b:
+                break
+            buf += b
+        reply = buf.rstrip(b"\0").decode("utf-8", "replace").strip()
+    res = _clam_parse(reply)
+    if res[0] == "error" and ("lstat()" in reply or "Can't open" in reply or "No such file" in reply
+                              or "Permission denied" in reply or "Access denied" in reply):
+        return None
+    return res
+
+
 def clam_scan(path):
     """(result, name): ('clean', None), ('found', signature name) or ('error', message)."""
+    if CLAMAV_PATH:
+        try:
+            res = _clam_scan_path(path)
+        except InterruptedError:
+            raise                           # Stop: the run ends here, the file stays due
+        except OSError as e:
+            return "error", f"ClamAV couldn't be reached ({e})"
+        if res is not None:
+            return res
+        global _path_warned
+        if not _path_warned:
+            _path_warned = True
+            LOG.add(f"ClamAV can't open files under {CLAMAV_PATH} (is the archive mounted read-only into the ClamAV "
+                    "container there?): sending files to it instead, which makes it write a temporary copy of each")
     try:
         with socket.create_connection(_clam_addr(), timeout=CLAMAV_SECS + 120) as s, open(path, "rb") as f:
             s.sendall(b"zINSTREAM\0")
@@ -761,13 +819,11 @@ def clam_scan(path):
             s.sendall(struct.pack("!I", 0))
             _state["phase"] = "ClamAV is checking it"
             reply = _clam_reply(s)
+    except InterruptedError:
+        raise
     except OSError as e:
         return "error", f"ClamAV couldn't be reached ({e})"
-    if reply.endswith("FOUND"):
-        return "found", reply.split(":", 1)[-1].rsplit("FOUND", 1)[0].strip()
-    if reply.endswith("OK"):
-        return "clean", None
-    return "error", reply[:200]
+    return _clam_parse(reply)
 
 
 # ---------- one file ----------

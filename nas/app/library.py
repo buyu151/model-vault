@@ -5,11 +5,13 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
 
 BLOB_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 MODEL_EXT = {".gguf", ".safetensors", ".sft", ".ckpt", ".pt", ".pth", ".bin", ".onnx"}
-_cache = {"at": 0.0, "data": None}
+_cache = {"at": 0.0, "data": None, "gen": 0}
+_walk_lock = threading.Lock()     # one walk of the archive at a time: repeat clicks never stack up walks
 
 
 def _dir_size(path, weights=None):
@@ -59,8 +61,26 @@ def _status_map(root):
 
 
 def scan(root, max_age=60):
+    """The Library's model lists, walked from disk at most once a minute. Only one walk runs at a time: while
+    one runs, other requests get the last lists straight away (or wait for that walk if there are none yet),
+    so a slow disk (a deep scan or big copy reading flat out) can't tie up every web thread with walks."""
     if _cache["data"] is not None and time.time() - _cache["at"] < max_age:
         return _cache["data"]
+    if not _walk_lock.acquire(blocking=_cache["data"] is None):
+        return _cache["data"]                     # a walk is running: show the last lists meanwhile
+    try:
+        if _cache["data"] is not None and time.time() - _cache["at"] < max_age:
+            return _cache["data"]                 # another request just walked it
+        gen = _cache["gen"]
+        data = _scan(root)
+        _cache["data"] = data
+        _cache["at"] = time.time() if gen == _cache["gen"] else 0.0     # changed meanwhile: walk again next time
+        return data
+    finally:
+        _walk_lock.release()
+
+
+def _scan(root):
     status = _status_map(root)
     out = {"lms": [], "ollama": [], "comfy": [], "hf": [], "colibri": []}
 
@@ -108,7 +128,6 @@ def scan(root, max_age=60):
             size, files = _dir_size(os.path.join(cobase, org, mod), w)
             out["colibri"].append({"name": f"{org}/{mod}", "size": size, "files": files, "status": "", "weights": w})
 
-    _cache.update(at=time.time(), data=out)
     return out
 
 
@@ -255,7 +274,9 @@ def delete(root, plan):
 
 
 def invalidate():
-    _cache["data"] = None
+    """Walk again on the next request. The old lists stay only as a stand-in while that walk runs."""
+    _cache["gen"] += 1
+    _cache["at"] = 0.0
 
 
 def _subdirs(path):

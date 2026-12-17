@@ -14,6 +14,7 @@ services:
       DATA_DIR: /data
       TZ: ${TZ:-UTC}
       CLAMAV_ADDRESS: clamav:3310       # the ClamAV container below (Library > Safety); remove to scan without ClamAV
+      CLAMAV_MODELS_PATH: /models       # where ClamAV sees the archive: it reads files itself, no temporary copies
     ports:
       - "${BIND_ADDRESS:-0.0.0.0}:${APP_PORT:-3104}:8080"
     volumes:
@@ -51,6 +52,7 @@ services:
     mem_limit: 3g                           # its peak when loading new signatures; keeps it from crowding out the app
     volumes:
       - ./clamav-db:/var/lib/clamav         # signatures, next to the project (freshclam updates them once a day)
+      - ${MODELS_DIR:?Set MODELS_DIR in .env to your models folder on the NAS}:/models:ro  # read-only: ClamAV reads the files it checks straight from the archive
     security_opt:
       - no-new-privileges:true
     labels:
