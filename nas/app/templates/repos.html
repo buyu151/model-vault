@@ -5,6 +5,7 @@
 <div class="card">
   <div class="row" style="justify-content:space-between"><h2 style="margin:0">GitHub repositories</h2>
     <span class="row" style="gap:8px">
+    <a class="btn" href="{{ url_for('library_export') }}" download title="One spreadsheet (CSV) of everything backed up: every model in the Library, every GitHub repo and every kept installer version. For keeping a record outside the app.">Download CSV</a>
     {% if st.running %}<form method="post" action="{{ url_for('repos_stop') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="small">Stop</button></form>{% endif %}
     <form method="post" action="{{ url_for('repos_check') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
       <button class="primary" {{ 'disabled' if st.running or not items }}>Check all now</button></form></span></div>

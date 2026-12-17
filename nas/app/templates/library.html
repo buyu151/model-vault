@@ -6,6 +6,7 @@
     <form method="post" action="{{ url_for('library_scan') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
       {% if ss.running %}<a class="btn" href="#safety" data-tab="safety" title="See progress on the Safety tab">Safety scan running...</a>
       {% else %}<button name="action" value="all" title="Scan every model, installer and release file for malware, booby-trapped pickles and hidden instructions, without loading any model. Runs at low priority; you can leave the page." onclick="return confirm('Run a safety scan of the whole library now? Model files are only read at the start, so even terabytes take minutes; ClamAV reads installers and other small files in full.')">Safety scan library</button>{% endif %}</form>
+    <a class="btn" href="{{ url_for('library_export') }}" title="A spreadsheet (CSV) of every model in every tab, plus your GitHub repos and kept installers: name, source, revision, folder, size, files, date, checksum and safety. For keeping a record outside the app. Uses the lists the Library already has, so it doesn't read the disks again." download>Download CSV</a>
     <a class="btn" href="{{ url_for('library_page', refresh=1) }}" title="List the models again (doesn't scan them)">Rescan</a></span></div>
   <div class="stats" style="margin-top:12px">
     <div class="stat"><span class="muted">LM Studio</span><b>{{ data.lms|length }}</b>{{ totals.lms|size }}</div>

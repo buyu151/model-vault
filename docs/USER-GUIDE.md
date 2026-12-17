@@ -391,6 +391,10 @@ Installers, archives and AppImages over 64 MB wait for a **deep scan** that Clam
 
 **Delete** at the end of each model's row deletes its files from the NAS for good. It says how many files and how much space first, and only deletes once you type the short code it shows. For Ollama, blobs that another model also uses are kept, and it deletes nothing if any Ollama manifest can't be read. Models copied from a PC come back with that PC's next pull if the PC still has them, so delete them on the PC too.
 
+### Keeping a record: Download CSV
+
+**Download CSV** at the top of the Library (also on the Repos and Installers pages) saves one spreadsheet of everything backed up: a row for each model in every tab, each GitHub repository and each kept installer version. It lists the name, where it came from (the Hugging Face repo, "Copied from a PC", the GitHub address or the download link), revision or version, folder, size, file count, date last changed, and the Checksum and Safety results. It opens in Excel, Google Sheets or LibreOffice, so you can keep a list of your archive somewhere else. It uses the lists the app already has, so it doesn't read the disks again.
+
 ### Duplicates
 
 **Check for duplicates** finds the same file stored under more than one path. On Btrfs (or XFS with reflinks), **Store once** makes them share their disk space while every path stays, so nothing breaks. On other file systems it lists them, so you can delete the copy you don't need.

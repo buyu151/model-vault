@@ -14,21 +14,26 @@ _cache = {"at": 0.0, "data": None, "gen": 0}
 _walk_lock = threading.Lock()     # one walk of the archive at a time: repeat clicks never stack up walks
 
 
-def _dir_size(path, weights=None):
-    """(bytes, file count). If weights is a list, (relative path, bytes) of each model file is added to it."""
-    total, files = 0, 0
+def _dir_size(path, weights=None, newest=None):
+    """(bytes, file count). If weights is a list, (relative path, bytes) of each model file is added to it.
+    If newest is a list, the newest file's modified time is appended to it (same stat, no extra reads)."""
+    total, files, latest = 0, 0, 0.0
     for root, _dirs, names in os.walk(path):
         for n in names:
             if n.endswith(".part"):
                 continue
             try:
-                sz = os.path.getsize(os.path.join(root, n))
+                st = os.stat(os.path.join(root, n))
             except OSError:
                 continue
+            sz = st.st_size
+            latest = max(latest, st.st_mtime)
             total += sz
             files += 1
             if weights is not None and os.path.splitext(n)[1].lower() in MODEL_EXT:
                 weights.append((os.path.relpath(os.path.join(root, n), path).replace(os.sep, "/"), sz))
+    if newest is not None:
+        newest.append(latest)
     return total, files
 
 
@@ -74,10 +79,16 @@ def scan(root, max_age=60):
         gen = _cache["gen"]
         data = _scan(root)
         _cache["data"] = data
+        _cache["listed"] = time.time()
         _cache["at"] = time.time() if gen == _cache["gen"] else 0.0     # changed meanwhile: walk again next time
         return data
     finally:
         _walk_lock.release()
+
+
+def listed_at():
+    """When the lists scan() returns were walked from disk (0 = not yet)."""
+    return _cache.get("listed", 0.0)
 
 
 def _scan(root):
@@ -87,15 +98,16 @@ def _scan(root):
     base = os.path.join(root, "LM_Studio", "models")
     for pub in sorted(_subdirs(base)):
         for mod in sorted(_subdirs(os.path.join(base, pub))):
-            w = []
-            size, files = _dir_size(os.path.join(base, pub, mod), w)
+            w, t = [], []
+            size, files = _dir_size(os.path.join(base, pub, mod), w, t)
             name = f"{pub}/{mod}"
             out["lms"].append({"name": name, "size": size, "files": files, "weights": w,
-                               "status": status.get("lms|" + name.lower(), ""),
+                               "modified": t[0], "status": status.get("lms|" + name.lower(), ""),
                                "card": os.path.exists(os.path.join(base, pub, mod, "MODEL_CARD.md"))})
 
     for m in _ollama_manifests(root):
         out["ollama"].append({"name": m["name"], "size": m["size"], "status": status.get("oll|" + m["name"].lower(), ""),
+                              "modified": m["mtime"],
                               "blobs": m["blobs"], "manifest": os.path.relpath(m["path"], root).replace(os.sep, "/")})
     out["ollama"].sort(key=lambda x: x["name"])
 
@@ -107,26 +119,29 @@ def _scan(root):
             fp = os.path.join(dirpath, n)
             rel = os.path.relpath(fp, cbase).replace(os.sep, "/")
             try:
-                size = os.path.getsize(fp)
+                st = os.stat(fp)
             except OSError:
                 continue
-            out["comfy"].append({"name": rel, "size": size,
+            size = st.st_size
+            out["comfy"].append({"name": rel, "size": size, "modified": st.st_mtime,
                                  "status": status.get("cmf|" + ("comfyui/models/" + rel).lower(), "")})
     out["comfy"].sort(key=lambda x: x["name"].lower())
 
     hbase = os.path.join(root, "HuggingFace")
     for org in sorted(_subdirs(hbase)):
         for mod in sorted(_subdirs(os.path.join(hbase, org))):
-            w = []
-            size, files = _dir_size(os.path.join(hbase, org, mod), w)
-            out["hf"].append({"name": f"{org}/{mod}", "size": size, "files": files, "status": "", "weights": w})
+            w, t = [], []
+            size, files = _dir_size(os.path.join(hbase, org, mod), w, t)
+            out["hf"].append({"name": f"{org}/{mod}", "size": size, "files": files, "status": "", "weights": w,
+                              "modified": t[0]})
 
     cobase = os.path.join(root, "Colibri_test")       # GGUF quants queued for testing with Colibri
     for org in sorted(_subdirs(cobase)):
         for mod in sorted(_subdirs(os.path.join(cobase, org))):
-            w = []
-            size, files = _dir_size(os.path.join(cobase, org, mod), w)
-            out["colibri"].append({"name": f"{org}/{mod}", "size": size, "files": files, "status": "", "weights": w})
+            w, t = [], []
+            size, files = _dir_size(os.path.join(cobase, org, mod), w, t)
+            out["colibri"].append({"name": f"{org}/{mod}", "size": size, "files": files, "status": "", "weights": w,
+                                   "modified": t[0]})
 
     return out
 
@@ -143,6 +158,7 @@ def _ollama_manifests(root, unreadable=None):
             try:
                 with open(fp, encoding="utf-8-sig") as f:
                     m = json.load(f)
+                    mtime = os.fstat(f.fileno()).st_mtime
                 if not isinstance(m, dict) or not isinstance(m.get("config") or {}, dict) \
                         or not all(isinstance(l, dict) for l in m.get("layers") or []):
                     raise ValueError("not a manifest")    # skip it, keep listing the rest
@@ -157,7 +173,7 @@ def _ollama_manifests(root, unreadable=None):
                 name = "/".join(rel[:-1]) + ":" + rel[-1]
             blobs = [str(l.get("digest") or "") for l in (m.get("layers") or []) + [m.get("config") or {}]]
             blobs = ["Ollama/models/blobs/" + d.replace(":", "-") for d in blobs if BLOB_RE.match(d)]
-            out.append({"name": name, "path": fp, "size": size, "blobs": blobs})
+            out.append({"name": name, "path": fp, "size": size, "blobs": blobs, "mtime": mtime})
     return out
 
 
