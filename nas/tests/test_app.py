@@ -209,6 +209,7 @@ _clamd = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _Clamd)
 _clamd.daemon_threads = True
 threading.Thread(target=_clamd.serve_forever, daemon=True).start()
 os.environ["CLAMAV_ADDRESS"] = f"127.0.0.1:{_clamd.server_address[1]}"
+os.environ["NAS_BUSY_CHECK"] = "0"     # the test machine's own disk load must not pause scans (nasload has its own tests)
 import main  # noqa: E402  (after env is set)
 import hub, jobs, puller, library, dedup, integrity  # noqa: E402
 
@@ -4067,7 +4068,7 @@ def test_scanner_scan_one_model_and_progress(c):
     library.invalidate()
     wait_for(lambda: not scanner.running(), timeout=30)
     page = c.get("/library").data
-    assert b"Safety scan library" in page and b'class="small scanone"' in page and b'data-name="onepub/onemodel"' in page
+    assert b'value="due" title="Scan what' in page and b">Safety scan</button>" in page and b'class="small scanone"' in page and b'data-name="onepub/onemodel"' in page
     r = c.post("/library/scan/model", data={"csrf": c.token, "store": "lms", "name": "onepub/onemodel"}).get_json()
     assert r["ok"] and r["state"] in ("started", "queued") and r["files"] == 2
     wait_for(lambda: not scanner.running() and not scanner.progress()["waiting"], timeout=60)
@@ -4450,3 +4451,108 @@ def test_pages_ready_for_phones(c):
     assert js.status_code == 200 and b"data-label" in js.data
     css = c.get("/static/style.css").data
     assert b"td[data-label]::before" in css and b"@media (max-width:700px)" in css
+
+
+def test_library_search_box(c):
+    # v5.15.10: one search box filters every Library tab; rows keep their name in the first cell
+    lm = os.path.join(M, "LM_Studio", "models", "findpub", "find-me-GGUF")
+    os.makedirs(lm, exist_ok=True)
+    open(os.path.join(lm, "m-Q4_K_M.gguf"), "wb").write(b"g" * 64)
+    html = c.get("/library?refresh=1").data.decode()
+    assert 'id="lfilter"' in html and "libfind.js" in html
+    assert html.index('id="lfilter"') < html.index('class="tabs"')
+    assert '<td class="mono">findpub/find-me-GGUF</td>' in html
+    js = c.get("/static/libfind.js").data.decode()
+    assert "findhide" in js and "fithide" in js and "library-filter" in js
+    assert b"search box" in c.get("/help").data
+
+
+def _psi_dir(tmp_path, io, mem=0.0):
+    d = tmp_path / "pressure"
+    d.mkdir(exist_ok=True)
+    (d / "io").write_text(f"some avg10={io + 5:.2f} avg60=0.00 avg300=0.00 total=1\n"
+                          f"full avg10={io:.2f} avg60=0.00 avg300=0.00 total=1\n")
+    (d / "memory").write_text(f"some avg10=0.00 avg60=0.00 avg300=0.00 total=1\n"
+                              f"full avg10={mem:.2f} avg60=0.00 avg300=0.00 total=1\n")
+
+
+def test_nasload_reads_pressure_and_waits_for_calm(monkeypatch, tmp_path):
+    import nasload
+    monkeypatch.setattr(nasload, "OFF", False)
+    monkeypatch.setattr(nasload, "PROC", str(tmp_path))
+    _psi_dir(tmp_path, io=3)
+    assert nasload.busy() is None
+    _psi_dir(tmp_path, io=60)
+    assert nasload.busy() == "disks 60%"
+    _psi_dir(tmp_path, io=3, mem=30)
+    assert nasload.busy() == "memory 30%"
+    _psi_dir(tmp_path, io=20)                       # under the limit, but over half of it: not calm yet
+    assert nasload.busy() is None and nasload.busy(calm=True) == "disks 20%"
+    # wait_quiet: busy, still busy after the idle probe, then calm long enough -> True; notes the reason, then None
+    monkeypatch.setattr(nasload, "_own_until", 0.0)
+    levels = iter([60, 60, 20, 5, 5, 5])
+    notes, naps, clock = [], [], [1000.0]
+    monkeypatch.setattr(nasload.time, "time", lambda: clock[0])
+    _psi_dir(tmp_path, io=60)
+
+    def fake_sleep(s):
+        naps.append(s)
+        clock[0] += 30
+        _psi_dir(tmp_path, io=next(levels))
+    stop = threading.Event()
+    assert nasload.wait_quiet(stop, notes.append, sleep=fake_sleep) is True
+    assert naps[0] == nasload.PROBE_SECS and notes[0] == "disks 60%" and notes[-1] is None
+    _psi_dir(tmp_path, io=1)
+    assert nasload.wait_quiet(stop, notes.append, sleep=fake_sleep) is False
+    # the pressure was our own reading: it fades during the probe -> carry on at once, nothing noted,
+    # and don't look again for OWN_SECS even though our reading pushes it up again
+    notes.clear()
+    levels = iter([2])
+    _psi_dir(tmp_path, io=45)
+    assert nasload.wait_quiet(stop, notes.append, sleep=fake_sleep) is True and notes == []
+    _psi_dir(tmp_path, io=45)
+    assert nasload.wait_quiet(stop, notes.append, sleep=fake_sleep) is False
+    clock[0] += nasload.OWN_SECS
+    levels = iter([45, 2, 2, 2])
+    assert nasload.wait_quiet(stop, notes.append, sleep=fake_sleep) is True and notes[0] == "disks 45%"
+    # Stop during the wait takes effect at once with the default sleep (stop.wait)
+    monkeypatch.setattr(nasload, "_own_until", 0.0)
+    _psi_dir(tmp_path, io=60)
+    stop.set()
+    t0 = time.monotonic()
+    assert nasload.wait_quiet(stop, notes.append) is True and time.monotonic() - t0 < 2
+    monkeypatch.setattr(nasload, "_own_until", 0.0)
+    # no pressure files: falls back to iowait from /proc/stat, and with neither nothing is busy
+    import shutil as _sh
+    _sh.rmtree(tmp_path / "pressure")
+    monkeypatch.setattr(nasload, "_last_stat", None)
+    (tmp_path / "stat").write_text("cpu  100 0 100 700 100 0 0 0 0 0\n")
+    assert nasload.busy() is None                    # first sample: nothing to compare with
+    (tmp_path / "stat").write_text("cpu  110 0 110 720 160 0 0 0 0 0\n")   # 60 of 100 ticks waiting on disks
+    assert nasload.busy() == "disks 60%"
+    (tmp_path / "stat").unlink()
+    assert nasload.busy() is None
+
+
+def test_scan_pauses_while_nas_busy(monkeypatch):
+    import nasload
+    d = os.path.join(M, "installers")
+    os.makedirs(d, exist_ok=True)
+    f = os.path.join(d, "busy-test.exe")
+    open(f, "wb").write(b"MZ quiet")
+    calls = []
+
+    def fake_wait(stop, note=None, sleep=None):
+        calls.append(1)
+        if len(calls) == 1:
+            note("disks 70%")
+            assert scanner.progress()["busy"] == "disks 70%"
+            note(None)
+            return True
+        return False
+    monkeypatch.setattr(nasload, "wait_quiet", fake_wait)
+    assert scanner.start(only=["installers/busy-test.exe"])
+    wait_for(lambda: not scanner.running(), timeout=30)
+    assert calls and any("Paused while the NAS is busy (disks 70%)" in l for l in scanner.LOG.lines(30))
+    assert scanner.progress()["busy"] is None
+    os.remove(f)

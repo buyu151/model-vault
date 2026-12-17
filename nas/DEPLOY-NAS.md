@@ -33,3 +33,5 @@ The container is hardened: read-only root filesystem, all capabilities dropped, 
 **Updating:** see Part 5 of the setup guide (back up `nas/data`, `git pull`, `docker compose up -d --build`).
 
 **HTTPS:** see "Optional extras" in the setup guide.
+
+**When the NAS is busy:** the safety scan, the checksum checks and the Repos checks pause by themselves while the whole NAS is struggling, and carry on when it calms down. They read Linux's pressure figures (`/proc/pressure/io` and `/proc/pressure/memory`, the same for every container): when every task has been waiting on the disks over 25% of the last 10 seconds (`NAS_BUSY_IO_PCT`), or on memory over 10% (`NAS_BUSY_MEM_PCT`), they wait until it has been under half that for a minute. Those figures count the app's own reading too, so the first time it looks busy the app stops reading for 25 seconds and looks again: if it has calmed down by then, the load was the app's own, and it carries on without looking again for 5 minutes. To see the figure yourself: `cat /proc/pressure/io` (the `full avg10` value). `NAS_BUSY_CHECK=0` in `.env` turns this off. Downloads you start are never held back.

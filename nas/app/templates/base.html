@@ -78,7 +78,7 @@
 (function(){const c=document.getElementById('scanchip');if(!c)return;const t=setInterval(async()=>{try{
   const d=await (await fetch('/api/scan')).json();
   if(!d.running){c.textContent='Safety scan finished';c.classList.add('done');clearInterval(t);setTimeout(()=>c.remove(),8000)}
-  else{c.textContent=(d.deep?'Deep scan ':'Safety scan ')+(d.todo?Math.round(d.pct)+'%'+(d.eta?' · '+left(d.eta):''):'listing files...');c.title=d.done+' of '+d.todo+' files. Click for details or to stop it.'}}catch(e){}},5000)})();
+  else{c.textContent=(d.deep?'Deep scan ':'Safety scan ')+(d.busy?'paused, NAS busy':d.todo?Math.round(d.pct)+'%'+(d.eta?' · '+left(d.eta):''):'listing files...');c.title=d.done+' of '+d.todo+' files. Click for details or to stop it.'}}catch(e){}},5000)})();
 function left(s){const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return (h?h+' h ':'')+(h||m?m+' min':'<1 min')+' left'}
 </script>{% endif %}
 {% block scripts %}{% endblock %}

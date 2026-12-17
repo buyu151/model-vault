@@ -766,7 +766,7 @@ def library_verify_dismiss():
 def api_verify():
     s = integrity.status()
     return jsonify(running=s["running"], done=s["done"], todo=s["todo"], bytes_done=s["bytes_done"],
-                   bytes_todo=s["bytes_todo"], current=s["current"])
+                   bytes_todo=s["bytes_todo"], current=s["current"], busy=s.get("busy") if s["running"] else None)
 
 
 @app.post("/library/scan")

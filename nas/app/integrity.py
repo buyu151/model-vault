@@ -30,6 +30,7 @@ import traceback
 
 import dedup
 import applog
+import nasload
 import runstate
 import storage
 from locks import dest_lock
@@ -48,7 +49,8 @@ SKIP_TOP = {"logs", "installers", "Installers", "#recycle", "GitHub"}
 _lock = threading.Lock()
 _stop = threading.Event()
 _state = {"running": False, "done": 0, "todo": 0, "bytes_done": 0, "bytes_todo": 0, "current": "",
-          "started": None, "at": None, "error": None, "due_only": False, "result": None}
+          "started": None, "at": None, "error": None, "due_only": False, "result": None,
+          "busy": None}
 _saved = runstate.Restorer("checksums", ("at", "result", "error"))   # last run, kept across restarts
 
 
@@ -330,6 +332,9 @@ def _run(due_only, restore=None):
             for rel, _size in todo:
                 if _stop.is_set():
                     break
+                # step aside while other work keeps the NAS's disks (or memory) busy: carry on once it calms down
+                if nasload.wait_quiet(_stop, _note_busy) and _stop.is_set():
+                    break
                 with _lock:
                     _state["current"] = rel
                 try:
@@ -372,7 +377,7 @@ def start(due_only=False, restore=None):
         if _state["running"] or not storage.ok():
             return False
         _stop.clear()
-        _state.update(running=True, done=0, todo=0, bytes_done=0, bytes_todo=0, current="", error=None,
+        _state.update(running=True, done=0, todo=0, bytes_done=0, bytes_todo=0, current="", error=None, busy=None,
                       started=time.time(), due_only=due_only, result=None)
     threading.Thread(target=_run, args=(due_only, restore), name="integrity", daemon=True).start()
     return True
@@ -401,6 +406,13 @@ def start_scheduler():
 
 
 # ---------- results ----------
+def _note_busy(why):
+    with _lock:
+        if why and not _state.get("busy"):
+            LOG.add(f"Paused while the NAS is busy ({why}); carries on by itself once it calms down")
+        _state["busy"] = why
+
+
 def status():
     with _lock:
         _saved(_state)

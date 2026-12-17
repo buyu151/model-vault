@@ -5,7 +5,7 @@
   <span class="row" style="gap:6px">
     <form method="post" action="{{ url_for('library_scan') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
       {% if ss.running %}<a class="btn" href="#safety" data-tab="safety" title="See progress on the Safety tab">Safety scan running...</a>
-      {% else %}<button name="action" value="all" title="Scan every model, installer and release file for malware, booby-trapped pickles and hidden instructions, without loading any model. Runs at low priority; you can leave the page." onclick="return confirm('Run a safety scan of the whole library now? Model files are only read at the start, so even terabytes take minutes; ClamAV reads installers and other small files in full.')">Safety scan library</button>{% endif %}</form>
+      {% else %}<button name="action" value="due" title="Scan what's new, changed or not scanned yet, and files last scanned more than {{ ss.settings.days }} days ago. After a stopped or interrupted scan this carries on where it stopped. To read every file again, use Scan everything on the Safety tab. Runs at low priority; you can leave the page.">Safety scan</button>{% endif %}</form>
     <a class="btn" href="{{ url_for('library_export') }}" title="A spreadsheet (CSV) of every model in every tab, plus your GitHub repos and kept installers: name, source, revision, folder, size, files, date, checksum and safety. For keeping a record outside the app. Uses the lists the Library already has, so it doesn't read the disks again." download>Download CSV</a>
     <a class="btn" href="{{ url_for('library_page', refresh=1) }}" title="List the models again (doesn't scan them)">Rescan</a></span></div>
   <div class="stats" style="margin-top:12px">
@@ -18,6 +18,10 @@
   </div>
   <p class="muted" style="margin:10px 0 0">{% if inventory %}The Status column comes from the old PowerShell PC app's last completeness check (inventory.csv). {% endif %}The <b>Missing files</b> tab checks that every model has all its files. To copy models to a PC, use <b>Send models to this PC</b> on <a href="{{ url_for('pcs') }}">PCs</a>.</p>
   {% include "_fitbar.html" %}
+</div>
+<div class="row libfind" role="search">
+  <input type="text" id="lfilter" placeholder="Search the Library: model name or owner" aria-label="Search the Library by model name or owner" autocomplete="off" spellcheck="false">
+  <span class="muted" id="lcount" aria-live="polite"></span>
 </div>
 <div class="tabs" role="tablist">
   {% for key, title in [('lms','LM Studio'),('ollama','Ollama'),('comfy','ComfyUI'),('hf','Hugging Face copies'),('colibri','Colibri test')] %}<a href="#tab-{{ key }}" role="tab" data-tab="tab-{{ key }}">{{ title }} <span class="muted">{{ data[key]|length }}</span></a>{% endfor %}
@@ -226,6 +230,7 @@
 <script src="{{ url_for('static', filename='logtools.js') }}"></script>
 <script src="{{ url_for('static', filename='fits.js') }}"></script>
 <script src="{{ url_for('static', filename='delete.js') }}"></script>
+<script src="{{ url_for('static', filename='libfind.js') }}"></script>
 {% if cc.running %}<script>
 setInterval(async()=>{try{const d=await (await fetch('/api/complete')).json();
   if(!d.running)location.reload();else{const p=document.getElementById('ccprog');if(p)p.textContent='Checking: '+d.done+' of '+d.todo+'...'}}catch(e){}},3000);
@@ -233,7 +238,7 @@ setInterval(async()=>{try{const d=await (await fetch('/api/complete')).json();
 {% if vv.running %}<script>
 const fs=n=>{const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(i?1:0)+' '+u[i]};
 setInterval(async()=>{try{const d=await (await fetch('/api/verify')).json();
-  if(!d.running)location.reload();else{const p=document.getElementById('vvprog');if(p)p.textContent='Checking: '+d.done+' of '+d.todo+' files, '+fs(d.bytes_done)+' of '+fs(d.bytes_todo)+' read...'}}catch(e){}},3000);
+  if(!d.running)location.reload();else{const p=document.getElementById('vvprog');if(p)p.textContent='Checking: '+d.done+' of '+d.todo+' files, '+fs(d.bytes_done)+' of '+fs(d.bytes_todo)+' read...'+(d.busy?' Paused while the NAS is busy ('+d.busy+'): carries on by itself.':'')}}catch(e){}},3000);
 </script>{% endif %}
 {% if ss.running %}<script>
 function gb(n){return n>=1e9?(n/1e9).toFixed(1)+' GB':(n/1e6).toFixed(0)+' MB'}
@@ -244,6 +249,7 @@ function scanLine(d){if(!d.todo)return d.deep?'Deep scan: starting...':"Listing 
   if(d.current){t+=' Now: '+d.current+' ('+gb(d.size)+'), '+d.phase;
     if(d.phase.startsWith('sending')&&d.size)t+=' ('+gb(d.sent)+' of '+gb(d.size)+')';
     t+=', for '+dur(d.secs)+'.';if(d.secs>600)t+=' A big archive or installer can take ClamAV a while.'}
+  if(d.busy)t+=' Paused while the NAS is busy ('+d.busy+'): carries on by itself once it calms down.';
   return t}
 document.getElementById('ssprog')&&(document.getElementById('ssprog').textContent=scanLine({{ ss_progress|tojson }}));
 setInterval(async()=>{try{const d=await (await fetch('/api/scan?counts=1')).json();
