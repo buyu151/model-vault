@@ -44,6 +44,7 @@ from datetime import datetime
 import applog
 import runstate
 import dedup
+import nasload
 import storage
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
@@ -78,7 +79,8 @@ META_LIMIT = 512 * 1024 * 1024        # GGUF metadata / safetensors header read 
 _lock = threading.Lock()
 _stop = threading.Event()
 _state = {"running": False, "done": 0, "todo": 0, "current": "", "started": None, "at": None, "error": None,
-          "full": False, "deep": False, "result": None, "current_size": 0, "current_since": None, "phase": "", "sent": 0}
+          "full": False, "deep": False, "result": None, "current_size": 0, "current_since": None, "phase": "", "sent": 0,
+          "busy": None}
 _saved = runstate.Restorer("safety-scan", ("at", "result", "error"))   # last run, kept across restarts
 _held = False            # Stop was pressed: no automatic deep scan or resume until a scan is started again
 _deep_tried = None       # 'deep' count at the last automatic deep scan: never retry while it hasn't gone down
@@ -1031,6 +1033,9 @@ def _run(full, only=None, restore=None, deep=False):
             for rel in todo:
                 if _stop.is_set():
                     break
+                # step aside while other work keeps the NAS's disks (or memory) busy: carry on once it calms down
+                if nasload.wait_quiet(_stop, _note_busy) and _stop.is_set():
+                    break
                 full_path = _abs(rel)
                 try:
                     csize = os.path.getsize(full_path)
@@ -1115,7 +1120,7 @@ def start(full=False, only=None, restore=None, deep=False):
         if _state["running"] or not storage.ok():
             return False
         _stop.clear()
-        _state.update(running=True, done=0, todo=0, current="", error=None, started=time.time(), full=full, counted_at=None,
+        _state.update(running=True, done=0, todo=0, current="", error=None, busy=None, started=time.time(), full=full, counted_at=None,
                       deep=deep, result=None)
     threading.Thread(target=_run, args=(full, only, restore, deep), name="scanner", daemon=True).start()
     return True
@@ -1188,6 +1193,13 @@ def _eta(s):
     return int(spent / s["done"] * (s["todo"] - s["done"]))
 
 
+def _note_busy(why):
+    with _lock:
+        if why and not _state.get("busy"):
+            LOG.add(f"Paused while the NAS is busy ({why}); carries on by itself once it calms down")
+        _state["busy"] = why
+
+
 def progress():
     """Cheap snapshot for the header and /api/scan (no database reads)."""
     with _lock:
@@ -1200,7 +1212,7 @@ def progress():
                 "pct": round(100 * s["done"] / s["todo"], 1) if s["running"] and s["todo"] else 0,
                 "eta": _eta(s),
                 "secs": int(time.time() - s["current_since"]) if cur and s.get("current_since") else 0,
-                "waiting": len(_wanted)}
+                "waiting": len(_wanted), "busy": s.get("busy") if s["running"] else None}
 
 
 def scan_soon(paths):
@@ -1218,7 +1230,8 @@ def _auto_deep():
     """Big files left for the deep scan (a pass cut short, a restart): start it while the NAS is quiet. Not after
     Stop, and only once per change of the count, so a file that can't be read never restarts it every minute."""
     global _deep_tried
-    if CLAMAV and not _held and not _state["running"] and not storage._is_busy() and storage.ok():
+    if CLAMAV and not _held and not _state["running"] and not storage._is_busy() and not nasload.busy() \
+            and storage.ok():
         n = deep_waiting()
         if n and n != _deep_tried and clam_version():
             _deep_tried = n
@@ -1246,7 +1259,7 @@ def _worker():
                     resume = False
                     LOG.add("Carrying on with the last scan, which a restart cut short")
                 continue
-            if first and not _state["running"] and not storage._is_busy() and storage.ok():
+            if first and not _state["running"] and not storage._is_busy() and not nasload.busy() and storage.ok():
                 if start():
                     first = False
                     LOG.add("First scan of everything already in the archive (runs once, while nothing else is busy)")

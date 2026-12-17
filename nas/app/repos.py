@@ -35,6 +35,7 @@ from urllib.parse import quote
 import requests
 
 import applog
+import nasload
 import storage
 
 MODELS_ROOT = os.environ.get("MODELS_ROOT", "/models")
@@ -1244,6 +1245,10 @@ def sync_releases(slug, newest_files=5, flt=""):
                 if _stop.is_set():
                     raise RepoError("stopped")
                 name = _safe_name(a.get("name"), f"asset-{a.get('id')}")
+                if not (e["files"].get(name) and os.path.exists(os.path.join(d, name))):
+                    _wait_quiet(slug)          # a new file to write: not while the NAS's disks are swamped
+                    if _stop.is_set():
+                        raise RepoError("stopped")
                 dest = os.path.join(d, name)
                 done = e["files"].get(name)
                 same_digest = not (done or {}).get("digest") or not a.get("digest") or done["digest"] == a.get("digest")
@@ -1291,10 +1296,26 @@ def sync_releases(slug, newest_files=5, flt=""):
     return bool(new_notes or new_files), "Releases: " + ", ".join(bits), info
 
 
+def _wait_quiet(slug):
+    """Repo checks run in the background with nobody waiting: step aside while other work keeps the NAS's disks
+    (or memory) busy, and carry on once it calms down."""
+    said = []
+
+    def note(why):
+        if why and not said:
+            said.append(1)
+            _log(f"{slug}: waiting, the NAS is busy ({why}); carries on by itself once it calms down")
+    nasload.wait_quiet(_stop, note)
+
+
 # ---------- runs ----------
 def _run(slugs, restore=None):
     try:
         for slug in slugs:
+            if _stop.is_set():
+                _log("Stopped.")
+                break
+            _wait_quiet(slug)                  # git fetches write a lot too: one repo at a time, and not into a busy NAS
             if _stop.is_set():
                 _log("Stopped.")
                 break
