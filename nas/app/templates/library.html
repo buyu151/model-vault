@@ -108,20 +108,33 @@
   {% if ss.log %}<details style="margin:8px 0"><summary>Safety scan log <span class="muted">(kept across restarts and updates)</span> <button type="button" class="small copylog" data-src="{{ url_for('log_file', name='scans') }}" title="Copy the whole safety scan log">Copy log</button></summary>
   <pre class="mono" style="max-height:240px;overflow:auto;background:var(--deep);padding:10px;border-radius:6px;margin:8px 0 0;white-space:pre-wrap;overflow-wrap:anywhere">{{ ss.log|join('\n') }}</pre></details>{% endif %}
   {% if ss.flagged %}
-  <div class="scrollbox"><table class="sortable"><thead><tr><th>File</th><th>Finding</th><th class="nosort"></th></tr></thead><tbody>
-  {% for v in ss.flagged %}
+  {% macro delbtn(o) %}<button type="button" class="small danger delgood" data-preview="{{ url_for('library_delete_preview', store=o[0], name=o[1]) }}" data-action="{{ url_for('library_delete') }}"
+        data-fields='{{ {"store": o[0], "name": o[1]}|tojson }}' data-csrf="{{ csrf }}" title="Delete the whole model ({{ o[1] }}) from the NAS. Asks you to type a code first.">Delete model</button>{% endmacro %}
+  {% if ss.helpers %}<div class="helpers">
+  <p class="muted" style="font-size:12px;margin:6px 0">Model helper scripts: Python files that some models (often vision models) ship for loading them in Python with <code>trust_remote_code</code>. They download or decode images, which the check flags, but LM Studio, Ollama, llama.cpp and GGUF files never run them. Approve them once you're happy the model comes from its real publisher.</p>
+  {% for g in ss.helpers %}<div class="hgroup">
+    <div class="hhead"><span class="st review">Review</span> <b class="mono">{{ g.owner[1] }}</b> <span class="muted">{{ g.files|length }} helper script{{ 's' if g.files|length != 1 }}</span>
+      <span class="hacts">{% set ok = g.files|selectattr('scanned')|list %}{% if ok %}<form method="post" action="{{ url_for('library_scan_approve') }}" style="display:inline" onsubmit="return confirm(this.dataset.msg)"
+        data-msg="Approve all {{ ok|length }} helper script(s) of {{ g.owner[1] }}? Only do this once you know where the model came from. Each stays approved until the file or its findings change.">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="on" value="1">{% for v in ok %}<input type="hidden" name="path" value="{{ v.path }}">{% endfor %}<button class="small">Approve all</button></form>{% endif %}
+      {{ delbtn(g.owner) }}</span></div>
+    <details><summary class="muted" style="font-size:12px">Show the files and what was found</summary>
+    {% for v in g.files %}<div class="hfile"><div class="mono">{{ v.path.split('/', 3)[3] if v.path.count('/') >= 3 else v.path }}</div>
+      {% for f in v.findings %}<div class="muted" style="font-size:12px;overflow-wrap:anywhere">{{ f.text }}</div>{% endfor %}</div>{% endfor %}</details>
+  </div>{% endfor %}</div>{% endif %}
+  {% if ss.rows %}<div class="scrollbox"><table class="sortable findings"><thead><tr><th>File</th><th>Finding</th><th class="nosort"></th></tr></thead><tbody>
+  {% for v in ss.rows %}
   <tr><td class="mono" data-sort="{{ {'danger': 0, 'review': 1}[v.level] }} {{ v.path }}">{{ v.path }}</td>
     <td><span class="st {{ 'problem' if v.level == 'danger' else 'review' }}">{{ 'Quarantined' if v.level == 'danger' else 'Review' }}</span>
       {% for f in v.findings %}<div class="muted" style="font-size:12px;overflow-wrap:anywhere">{{ f.text }}</div>{% endfor %}</td>
-    <td style="white-space:nowrap">{% if v.scanned %}<form method="post" action="{{ url_for('library_scan_approve') }}" style="display:inline" onsubmit="return confirm('Approve this file? Only do this once you know where it came from and why it was flagged. It stays approved until the file or its findings change.')">
+    <td class="acts">{% if v.scanned %}<form method="post" action="{{ url_for('library_scan_approve') }}" style="display:inline" onsubmit="return confirm('Approve this file? Only do this once you know where it came from and why it was flagged. It stays approved until the file or its findings change.')">
         <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="on" value="1"><button class="small" name="path" value="{{ v.path }}">Approve</button></form>{% endif %}
-      {% if v.owner %}<button type="button" class="small danger delgood" data-preview="{{ url_for('library_delete_preview', store=v.owner[0], name=v.owner[1]) }}" data-action="{{ url_for('library_delete') }}"
-        data-fields='{{ {"store": v.owner[0], "name": v.owner[1]}|tojson }}' data-csrf="{{ csrf }}" title="Delete the whole model ({{ v.owner[1] }}) from the NAS. Asks you to type a code first.">Delete model</button>
+      {% if v.owner %}{{ delbtn(v.owner) }}
       {% elif v.path.startswith('Ollama/') %}<a class="small" href="#tab-ollama">Delete it on the Ollama tab</a>{% endif %}</td></tr>
-  {% endfor %}</tbody></table></div>
+  {% endfor %}</tbody></table></div>{% endif %}
   {% elif ss.scanned %}<p class="muted">Nothing flagged.</p>{% endif %}
   {% if ss.approved %}<details style="margin:8px 0"><summary>Approved after review <span class="muted">{{ ss.approved|length }}</span></summary>
-  <table><tbody>{% for v in ss.approved %}<tr><td class="mono">{{ v.path }}</td><td>{% for f in v.findings %}<div class="muted" style="font-size:12px">{{ f.text }}</div>{% endfor %}</td>
+  <table class="findings"><tbody>{% for v in ss.approved %}<tr><td class="mono">{{ v.path }}</td><td>{% for f in v.findings %}<div class="muted" style="font-size:12px">{{ f.text }}</div>{% endfor %}</td>
     <td><form method="post" action="{{ url_for('library_scan_approve') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="on" value="0"><button class="small" name="path" value="{{ v.path }}">Undo</button></form></td></tr>{% endfor %}</tbody></table></details>{% endif %}
   {% if ss.error %}<p class="err">{{ ss.error }}</p>{% endif %}
   <form method="post" action="{{ url_for('library_scan_settings') }}" class="row" style="gap:8px;margin-top:12px;flex-wrap:wrap">

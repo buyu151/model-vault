@@ -1394,6 +1394,27 @@ def owner(rel):
     return None
 
 
+def _helper_only(v):
+    """A file whose only findings are "Python code shipped with the model": the helper scripts
+    that vision and custom-architecture models ship. They run only when the model is loaded in
+    Python with trust_remote_code (LM Studio, Ollama, llama.cpp and GGUF files never run them)."""
+    return (v["level"] == "review" and v.get("owner") and v["findings"]
+            and all(f["check"] == "code" for f in v["findings"]))
+
+
+def helper_groups(flagged):
+    """Split the flagged files into ([one group per model of helper-script-only files], [the rest]),
+    so a model's routine helper scripts take one compact row instead of one row each."""
+    groups, rows = {}, []
+    for v in flagged:
+        if _helper_only(v):
+            g = groups.setdefault(tuple(v["owner"]), {"owner": v["owner"], "files": []})
+            g["files"].append(v)
+        else:
+            rows.append(v)
+    return sorted(groups.values(), key=lambda g: g["owner"][1].lower()), rows
+
+
 def status():
     with _lock:
         s = dict(_state)
@@ -1410,6 +1431,7 @@ def status():
     s["flagged"] = [v for v in flagged if not v["approved"]]
     s["approved"] = [v for v in flagged if v["approved"]]
     s["quarantined"] = sum(1 for v in s["flagged"] if v["level"] == "danger")
+    s["helpers"], s["rows"] = helper_groups(s["flagged"])
     with _db() as con:
         s["last"] = con.execute("SELECT MAX(scanned) FROM files").fetchone()[0]
         s["waiting_clam"] = con.execute("SELECT COUNT(*) FROM files WHERE clam IS NULL").fetchone()[0]

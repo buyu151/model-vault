@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- **Safety findings fit on a phone.** On narrow screens each flagged file shows as a card (path, finding, then the buttons) instead of a squeezed table with the path broken one letter group per line.
+- **Model helper scripts grouped per model.** Files whose only finding is "Python code shipped with the model" (the helper scripts vision models often ship for `trust_remote_code`; LM Studio, Ollama and llama.cpp never run them) now take one compact row per model with the file count, **Approve all** and **Delete model**; the files and what was found are one click away. Every other finding still has its own row.
 - **Safety scan progress bar.** The Safety tab shows a bar with the percentage done and an estimate of the time left (from the pace so far), and the header chip reads "Safety scan 12% · 2 h 10 min left" (hover it for the file count).
 - **ClamAV keeps itself up to date.** If you run Watchtower, it may now update the ClamAV container (only that one: the app stays excluded). Its `1.5_base` tag only moves to 1.5.x patch releases, and while it restarts, files that need ClamAV wait for the next scan. The signatures already updated themselves once a day.
 - The Safety tab's ClamAV box shows the engine version and the signatures' number and date, and warns when the signatures are more than 3 days old (usually no internet for the container).
