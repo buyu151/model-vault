@@ -30,6 +30,7 @@ import traceback
 
 import dedup
 import applog
+import runstate
 import storage
 from locks import dest_lock
 
@@ -48,6 +49,7 @@ _lock = threading.Lock()
 _stop = threading.Event()
 _state = {"running": False, "done": 0, "todo": 0, "bytes_done": 0, "bytes_todo": 0, "current": "",
           "started": None, "at": None, "error": None, "due_only": False, "result": None}
+_saved = runstate.Restorer("checksums", ("at", "result", "error"))   # last run, kept across restarts
 
 
 def _db():
@@ -354,6 +356,7 @@ def _run(due_only, restore=None):
         with _lock:
             _state.update(running=False, current="", at=time.time(),
                           result={"counts": counts, "stopped": _stop.is_set()})
+            _saved.save(_state)
         if restore is not None and storage.is_paused():   # a scheduled run cut short by a pause runs again after it
             try:
                 save_settings(last_auto=restore)
@@ -365,6 +368,7 @@ def _run(due_only, restore=None):
 
 def start(due_only=False, restore=None):
     with _lock:
+        _saved(_state)
         if _state["running"] or not storage.ok():
             return False
         _stop.clear()
@@ -399,6 +403,7 @@ def start_scheduler():
 # ---------- results ----------
 def status():
     with _lock:
+        _saved(_state)
         s = dict(_state)
     with _db() as con:
         s["counts"] = {r[0] or "unchecked": r[1] for r in con.execute("SELECT status, COUNT(*) FROM files GROUP BY status")}

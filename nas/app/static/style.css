@@ -2,11 +2,12 @@
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.45 "Schibsted Grotesk","Segoe UI",system-ui,sans-serif}
 a{color:var(--o)}
-header{background:var(--deep);border-bottom:3px solid var(--o);display:flex;align-items:center;gap:18px;padding:10px 24px}
+header{background:var(--deep);border-bottom:3px solid var(--o);display:flex;align-items:center;gap:18px;padding:10px 24px;flex-wrap:wrap}
 header img{height:46px}
 header h1{font-size:20px;margin:0}
 header .sub{color:var(--mu);font-size:13px}
-nav{margin-left:auto;display:flex;gap:6px;align-items:center}
+nav{margin-left:auto;display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
+.navlinks,.navacts{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 nav a{color:var(--tx);text-decoration:none;padding:7px 12px;border-radius:6px}
 nav a.on,nav a:hover{background:var(--card)}
 main{max-width:1100px;margin:22px auto;padding:0 20px}
@@ -120,4 +121,75 @@ nav a.scanchip.done{border-color:var(--mu);color:var(--mu)}
   .findings td{display:block;border:0;padding:3px 8px}
   .findings td.acts{white-space:normal;display:flex;gap:6px;flex-wrap:wrap}
   .hhead .hacts{margin-left:0;width:100%}
+}
+
+/* Phones and narrow windows (v5.15.7). Desktop layout is unchanged above 700px.
+   responsive.js labels every table cell with its column name (data-label), so on a phone each
+   row becomes a card of "Column: value" lines, and tables that can be sorted get a "Sort by" box. */
+.sortpick{display:none}
+/* big screens: use more of the width for the long tables */
+@media (min-width:1500px){main{max-width:1400px}}
+@media (min-width:1900px){main{max-width:1640px}}
+img,video,canvas{max-width:100%}
+pre{max-width:100%;overflow:auto}
+@media (max-width:1100px){
+  header{padding:8px 14px;gap:10px 14px}
+  nav{margin-left:0;width:100%;justify-content:space-between}
+}
+/* tablets: a table wider than its card scrolls sideways inside the card instead of spilling out */
+@media (min-width:701px) and (max-width:1100px){
+  .card:has(table):not(:has(.searchbox)){overflow-x:auto}
+}
+@media (max-width:700px){
+  body{font-size:15px}
+  header{padding:8px 12px 0;gap:6px 10px}
+  header img{height:34px}
+  header h1{font-size:17px}
+  .hidephone{display:none}
+  nav{gap:6px;flex-direction:column;align-items:stretch}
+  .navlinks{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;margin:0 -12px;padding:0 12px 6px;width:calc(100% + 24px);max-width:none}
+  .navlinks::-webkit-scrollbar{display:none}
+  .navlinks a{white-space:nowrap;padding:8px 12px;flex:0 0 auto}
+  .navacts{padding-bottom:8px;min-width:0;max-width:100%}
+  nav>div{min-width:0}
+  nav form.pauseall{flex-wrap:wrap}
+  .navacts:empty{display:none}
+  main{margin:12px auto;padding:0 10px}
+  .card{padding:12px;border-radius:8px;margin-bottom:12px}
+  .stats{gap:8px}
+  .stat{min-width:0;flex:1 1 130px;padding:6px 10px}
+  .stat b{font-size:16px}
+  main td input[type=text],main td input[type=number]:not([style*="width"]),main td textarea{width:100%}
+  .tabs{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;padding-bottom:4px}
+  .tabs a{white-space:nowrap;flex:0 0 auto}
+  /* inputs and buttons: never wider than the screen, big enough for a thumb */
+  input[type=text],input[type=password],input[type=number],select,textarea{font-size:16px;max-width:100%}
+  input[type=text],input[type=password],textarea{min-width:0 !important}
+  .row>input[type=text],.row>input[type=password],.row>div{flex:1 1 100% !important;min-width:0 !important;width:100%}
+  button,.btn{padding:8px 14px}
+  button.small,.btn.small{padding:6px 10px;font-size:13px}
+  .scrollbox{max-height:70vh}
+  .sortpick{display:flex;gap:6px;align-items:center;margin:6px 0;font-size:13px}
+  .scrollbox>.sortpick{margin:0;padding:6px 8px;position:sticky;top:0;z-index:2;background:var(--card);border-bottom:1px solid var(--line)}
+  .sortpick select{font-size:14px;padding:4px 6px}
+  /* tables become one card per row */
+  main table,main thead,main tbody,main tr,main td,main th{display:block;width:auto !important;max-width:100% !important}
+  main thead{display:none}
+  main tr{border-bottom:1px solid var(--line);padding:8px 0}
+  main tr:last-child{border-bottom:0}
+  main td{border:0;padding:2px 4px;white-space:normal !important;min-width:0 !important;text-align:left !important}
+  main td[data-label]::before{content:attr(data-label) ": ";color:var(--mu);font-family:"Schibsted Grotesk","Segoe UI",system-ui,sans-serif;font-size:12px;word-break:normal}
+  main td:empty{display:none}
+  /* a row's tick box sits at the start of its first line */
+  main tr:has(> td > input[type=checkbox]:only-child){position:relative;padding-left:30px}
+  main tr>td:has(> input[type=checkbox]:only-child){position:absolute;left:0;top:8px;padding:2px 4px}
+  main td .bar{min-width:0}
+  main td.mono{word-break:break-all}
+  main td>span[style*="flex-direction:column"]{flex-direction:row !important;flex-wrap:wrap}
+  main td form.row,main td .row{gap:6px}
+  .actionbar{box-shadow:0 -4px 12px rgba(0,0,0,.5)}
+  .searchbox .meta{margin-left:0;width:100%}
+  .findings td.acts{display:flex}
+  .md code,.help code{overflow-wrap:anywhere}
+  .md pre code{white-space:pre-wrap}
 }

@@ -633,6 +633,7 @@ def library_delete():
     integrity.forget(plan["files"])
     dedup.forget(plan["files"])
     scanner.forget(plan["files"])
+    completeness.forget(plan["files"])
     integrity.LOG.add(f"Deleted {library.STORE_NAMES[store]} model {plan['name']} from the NAS on request "
                       f"({n} file(s), {fmt_size(freed)}); its checksum records were dropped")
     flash(f"Deleted {plan['name']} from the NAS: {n} file(s), {fmt_size(freed)} freed.")
@@ -953,6 +954,7 @@ def library_complete_queue():
     else:
         f = completeness.finding(int(which)) if which.isdigit() else None
         picked = [f] if f and f.get("fix") else []
+    picked = completeness.current(picked)       # never recreate a model that was deleted since the check
     if not picked:
         flash("Nothing to queue. Run the check again.")
         return redirect(url_for("library_page") + "#complete")
@@ -1876,7 +1878,8 @@ def repos_token():
 
 
 LOGS = {"repos": lambda: repos.LOG, "installers": lambda: installers.LOG, "checksums": lambda: integrity.LOG,
-        "downloads": lambda: jobs.LOG, "scans": lambda: scanner.LOG}
+        "downloads": lambda: jobs.LOG, "scans": lambda: scanner.LOG, "duplicates": lambda: dedup.LOG,
+        "missing-files": lambda: completeness.LOG}
 
 
 @app.get("/logs/<name>.txt")

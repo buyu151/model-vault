@@ -21,6 +21,8 @@ import sqlite3
 import threading
 import time
 
+import applog
+import runstate
 import storage
 from locks import dest_lock
 
@@ -53,6 +55,8 @@ def is_model_file(path):
 _lock = threading.Lock()
 _state = {"running": False, "phase": "", "done": 0, "todo": 0, "groups": None, "at": None,
           "error": None, "freed": 0}
+_saved = runstate.Restorer("duplicates", ("groups", "at", "freed", "error"))   # last run, kept across restarts
+LOG = applog.Log(os.path.join(DATA_DIR, "logs", "duplicates.log"), keep=300)
 _supported = {"value": None}
 _files_cache = {"at": 0.0, "files": None}
 
@@ -307,6 +311,7 @@ def _scan(should_stop):
 
 def _run(do_share):
     stop = storage.is_paused         # Pause everything: stop between (and inside) file reads
+    LOG.add("Store once started" if do_share else "Check started")
     try:
         groups = _scan(stop)
         freed = 0
@@ -330,6 +335,10 @@ def _run(do_share):
             groups = _scan(stop)
         with _lock:
             _state.update(groups=groups, at=time.time(), freed=freed)
+        wasted = sum(g["wasted"] for g in groups)
+        LOG.add(f"Finished: {len(groups)} file(s) stored more than once"
+                + (f", {wasted / 1024 ** 3:.1f} GB extra space" if wasted else "")
+                + (f", {freed / 1024 ** 3:.1f} GB freed" if freed else ""))
     except InterruptedError:
         with _lock:
             _state["error"] = "Stopped: everything was paused. Run it again after the pause."
@@ -339,10 +348,15 @@ def _run(do_share):
     finally:
         with _lock:
             _state.update(running=False, phase="")
+            _saved.save(_state)
+            err = _state["error"]
+        if err:
+            LOG.add(err)
 
 
 def start(do_share=False):
     with _lock:
+        _saved(_state)
         if _state["running"] or not storage.ok():
             return False
         _state.update(running=True, phase="listing", done=0, todo=0, error=None, freed=0)
@@ -363,11 +377,27 @@ def forget(paths):
         con.executemany("DELETE FROM hashes WHERE path=?", rels)
         con.executemany("DELETE FROM shared WHERE path=?", rels)
     invalidate()
+    gone = {r for (r,) in rels}
+    with _lock:                       # take them off the last results too, so the list stays true
+        _saved(_state)
+        if not _state["groups"] or not any(p["path"] in gone for g in _state["groups"] for p in g["paths"]):
+            return
+        groups = []
+        for g in _state["groups"]:
+            rows = [p for p in g["paths"] if p["path"] not in gone]
+            if len(rows) > 1:
+                extra = sum(1 for r in rows if not r["shared"]) - 1
+                groups.append(dict(g, paths=rows, wasted=max(0, extra) * g["size"]))
+        _state["groups"] = sorted(groups, key=lambda g: -g["wasted"])
+        if not _state["running"]:
+            _saved.save(_state)
 
 
 def status():
     with _lock:
+        _saved(_state)
         s = dict(_state)
+    s["log"] = LOG.lines(30)
     s["supported"] = reflink_supported()
     s["wasted"] = sum(g["wasted"] for g in (s["groups"] or []))
     return s

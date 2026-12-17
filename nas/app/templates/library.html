@@ -80,6 +80,8 @@
   {% endfor %}</tbody></table>
   {% endif %}
   {% if cc.error %}<p class="err">{{ cc.error }}</p>{% endif %}
+  {% if cc.log %}<details style="margin:8px 0"><summary>Missing files log <span class="muted">(kept across restarts and updates)</span> <button type="button" class="small copylog" data-src="{{ url_for('log_file', name='missing-files') }}" title="Copy the whole missing files log">Copy log</button></summary>
+  <pre class="mono" style="max-height:240px;overflow:auto;background:var(--deep);padding:10px;border-radius:6px;margin:8px 0 0;white-space:pre-wrap;overflow-wrap:anywhere">{{ cc.log|join('\n') }}</pre></details>{% endif %}
   {% if vv.problems %}<p class="err">{{ vv.problems|length }} file(s) failed the checksum check: see <a href="#verify">Checksums</a>.</p>{% endif %}
 </div>
 </section>
@@ -214,6 +216,8 @@
   {% endfor %}</tbody></table>
   {% endif %}
   {% if dd.error %}<p class="err">{{ dd.error }}</p>{% endif %}
+  {% if dd.log %}<details style="margin:8px 0"><summary>Duplicates log <span class="muted">(kept across restarts and updates)</span> <button type="button" class="small copylog" data-src="{{ url_for('log_file', name='duplicates') }}" title="Copy the whole duplicates log">Copy log</button></summary>
+  <pre class="mono" style="max-height:240px;overflow:auto;background:var(--deep);padding:10px;border-radius:6px;margin:8px 0 0;white-space:pre-wrap;overflow-wrap:anywhere">{{ dd.log|join('\n') }}</pre></details>{% endif %}
 </div>
 </section>
 {% endblock %}
