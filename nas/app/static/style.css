@@ -108,3 +108,16 @@ footer.promo b{color:var(--tx)}
 nav a.scanchip{font-size:12px;padding:4px 10px;border:1px solid var(--o);border-radius:999px;color:var(--o)}
 nav a.scanchip.done{border-color:var(--mu);color:var(--mu)}
 .st.partial{color:#c9b37e}
+/* Safety findings: models' helper scripts grouped per model; on phones each finding is a card */
+.hgroup{border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:6px 0}
+.hhead{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.hhead .hacts{margin-left:auto;display:flex;gap:6px;flex-wrap:wrap}
+.hfile{border-top:1px solid #1a2c31;padding:6px 0}
+.findings td.acts{white-space:nowrap}
+@media (max-width:700px){
+  .findings thead{display:none}
+  .findings tr{display:block;border-bottom:1px solid var(--line);padding:6px 0}
+  .findings td{display:block;border:0;padding:3px 8px}
+  .findings td.acts{white-space:normal;display:flex;gap:6px;flex-wrap:wrap}
+  .hhead .hacts{margin-left:0;width:100%}
+}

@@ -801,8 +801,13 @@ def library_scan_settings():
 @app.post("/library/scan/approve")
 @login_required
 def library_scan_approve():
-    rel, on = request.form.get("path", ""), request.form.get("on") != "0"
-    if scanner.approve(rel, on):
+    rels, on = [r for r in request.form.getlist("path") if r], request.form.get("on") != "0"
+    done = [r for r in rels if scanner.approve(r, on)]
+    if len(rels) > 1 and done:              # "Approve all" on a model's helper scripts
+        flash(f"Approved {len(done)} of {len(rels)} files. If a file or its findings change, it is flagged again."
+              if on else f"Took back the approval of {len(done)} files.")
+    elif done:
+        rel = done[0]
         flash(f"Approved {rel}: Send to PC can copy it again. If the file or its findings change, it is "
               "flagged again." if on else f"Took back the approval of {rel}.")
     else:
