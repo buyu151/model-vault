@@ -378,7 +378,7 @@ Some AI model files can carry an attack. Old PyTorch files (`.pt`, `.pth`, `.bin
 - **Safetensors** can't run code, but extra bytes after the tensors or a broken header are listed. Python code that ships with a model is listed when it runs commands or reaches the network.
 - **ClamAV** checks installers, archives, scripts and other files that aren't big model weights for ordinary malware. Its signatures update themselves once a day: the ClamAV box shows their date and warns if they are more than 3 days old.
 
-**Safety scan library** at the top of the Library scans everything now, and **Scan** on a model's row scans just that model (its Safety cell updates in place; if another scan is running it waits its turn). While any scan runs, a **Safety scan 12/340** chip in the header shows its progress on every page.
+**Safety scan** at the top of the Library scans what's due now (after a stopped or interrupted scan it carries on where it stopped; **Scan everything** on the Safety tab reads every file again), and **Scan** on a model's row scans just that model (its Safety cell updates in place; if another scan is running it waits its turn). While any scan runs, a **Safety scan 12/340** chip in the header shows its progress on every page.
 
 Installers, archives and AppImages over 64 MB wait for a **deep scan** that ClamAV runs one by one straight after the main pass, so one slow archive can't hold up the rest. Until then, and for files ClamAV can't finish (over 2 GB, or an hour on one file), the model shows **Partly scanned**, never Clean. **Scan** on a model's row always runs the full check.
 - Files that no longer match Hugging Face's checksum, and files Hugging Face's own scan marks unsafe or suspicious, are listed too.
