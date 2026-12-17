@@ -4453,6 +4453,160 @@ def test_pages_ready_for_phones(c):
     assert b"td[data-label]::before" in css and b"@media (max-width:700px)" in css
 
 
+def test_library_search_box(c):
+    # v5.15.10: one search box filters every Library tab; rows keep their name in the first cell
+    lm = os.path.join(M, "LM_Studio", "models", "findpub", "find-me-GGUF")
+    os.makedirs(lm, exist_ok=True)
+    open(os.path.join(lm, "m-Q4_K_M.gguf"), "wb").write(b"g" * 64)
+    html = c.get("/library?refresh=1").data.decode()
+    assert 'id="lfilter"' in html and "libfind.js" in html
+    assert html.index('id="lfilter"') < html.index('class="tabs"')
+    assert '<td class="mono">findpub/find-me-GGUF</td>' in html
+    js = c.get("/static/libfind.js").data.decode()
+    assert "findhide" in js and "fithide" in js and "library-filter" in js
+    assert b"search box" in c.get("/help").data
+
+
+def test_from_pc_origins(c):
+    """v5.15.11: each pull notes which PC every model came from and which PCs still have it."""
+    import export
+    import origins
+    pc = os.path.join(IMP, "origpc")
+    lms = os.path.join(pc, "lms", "origpub", "origmod")
+    cmf = os.path.join(pc, "comfy", "loras")
+    os.makedirs(lms)
+    os.makedirs(cmf)
+    open(os.path.join(lms, "o-Q4_K_M.gguf"), "wb").write(b"o" * 3000)
+    open(os.path.join(cmf, "origlora.safetensors"), "wb").write(b"l" * 700)
+    open(os.path.join(cmf, "notes.txt"), "w").write("not a model")
+    c.post("/pcs/save", data={"csrf": c.token, "old_name": "", "name": "ORIGPC", "enabled": "on",
+                              "src_lms": os.path.join(pc, "lms"), "src_ollama": "", "src_comfy": os.path.join(pc, "comfy")})
+    assert puller.run(["ORIGPC"])
+    log = "\n".join(puller.status()["log"])
+    assert "[ORIGPC] LM Studio models: model(s) copied from ORIGPC: origpub/origmod" in log
+    assert "[ORIGPC] ComfyUI models: model(s) copied from ORIGPC: loras/origlora.safetensors" in log
+    look = origins.lookup()
+    e = look[("lms", "origpub/origmod")]
+    assert [x["pc"] for x in e] == ["ORIGPC"] and e[0]["copied"] and e[0]["on_pc"] is True
+    assert ("comfy", "loras/notes.txt") not in look
+    library.invalidate()
+    page = c.get("/library").data.decode()
+    assert "From PC" in page and 'class="frompc"' in page and "Copied from ORIGPC on" in page
+    msg = c.get("/library/delete?store=lms&name=origpub/origmod").json["message"]
+    assert "Still on ORIGPC at the last pull" in msg
+    # a second PC that also has the LM Studio model (nothing copied from it) shows up as still having it
+    pc2 = os.path.join(IMP, "origpc2", "lms", "origpub", "origmod")
+    os.makedirs(pc2)
+    shutil.copy(os.path.join(lms, "o-Q4_K_M.gguf"), pc2)
+    os.utime(os.path.join(pc2, "o-Q4_K_M.gguf"), (1, 1))     # older than the NAS copy: not copied again
+    c.post("/pcs/save", data={"csrf": c.token, "old_name": "", "name": "ORIGTWO", "enabled": "on",
+                              "src_lms": os.path.join(IMP, "origpc2", "lms"), "src_ollama": "", "src_comfy": ""})
+    assert puller.run(["ORIGTWO"])
+    s = origins.summary(origins.lookup()[("lms", "origpub/origmod")])
+    assert s["came"] == ["ORIGPC"] and set(s["still"]) == {"ORIGPC", "ORIGTWO"}
+    # gone from the first PC: struck through, and Delete only asks for the PC that still has it
+    shutil.rmtree(lms)
+    assert puller.run(["ORIGPC"])
+    library.invalidate()
+    page = c.get("/library").data.decode()
+    assert '<s class="muted">ORIGPC</s>' in page
+    msg = c.get("/library/delete?store=lms&name=origpub/origmod").json["message"]
+    assert "Still on ORIGTWO" in msg and "Already gone from ORIGPC" in msg and "Still on ORIGPC" not in msg
+    # CSV: Source names the PC, and a column lists who still has it
+    rows = export.rows(origins.annotate(main._with_checks(library.scan(M, max_age=0))))
+    hdr = rows[0]
+    row = dict(zip(hdr, next(r for r in rows if r[1] == "origpub/origmod")))
+    assert row["Source"] == "Copied from ORIGPC" and row["On PCs (last pull)"] == "ORIGTWO"
+    crow = dict(zip(hdr, next(r for r in rows if r[1] == "loras/origlora.safetensors")))
+    assert crow["Source"] == "Copied from ORIGPC" and crow["On PCs (last pull)"] == "ORIGPC"
+    # renaming the PC carries its records over
+    c.post("/pcs/save", data={"csrf": c.token, "old_name": "ORIGPC", "name": "ORIGNEW", "enabled": "on",
+                              "src_lms": os.path.join(pc, "lms"), "src_ollama": "", "src_comfy": os.path.join(pc, "comfy")})
+    assert origins.summary(origins.lookup()[("comfy", "loras/origlora.safetensors")])["came"] == ["ORIGNEW"]
+    # deleting reports where it still is
+    code = _code(c.get("/library/delete?store=comfy&name=loras/origlora.safetensors").json["message"])
+    r = c.post("/library/delete", data={"csrf": c.token, "store": "comfy", "name": "loras/origlora.safetensors",
+                                        "code": code}, follow_redirects=True)
+    assert "It is still on ORIGNEW: delete it there too" in r.data.decode()
+    for n in ("ORIGNEW", "ORIGTWO"):
+        c.post("/pcs/delete", data={"csrf": c.token, "name": n})
+    shutil.rmtree(os.path.join(M, "LM_Studio", "models", "origpub"))
+    library.invalidate()
+
+
+def test_from_pc_backfill_from_logs(tmp_path):
+    """Models copied before v5.15.11: from the pull log once, and from the PowerShell PC app's push logs."""
+    import origins
+    with origins._db() as con:
+        con.execute("DELETE FROM meta WHERE k='pull_log_backfilled'")
+    plog = tmp_path / "pull.log"
+    plog.write_text(
+        "2026-12-11 21:00:01  [PCONE] pull started\n"
+        "2026-12-11 21:00:02  [PCONE] LM Studio models: copying bfpub/bfmod/x-Q8_0.gguf (8.10 GB)\n"
+        "2026-12-11 21:00:03  [PCONE] Ollama models: copying blobs/sha256-" + "e" * 64 + " (4.00 GB)\n"
+        "2026-12-11 21:00:04  [PCONE] Ollama models: copying manifests/registry.ollama.ai/library/bfllama/8b (0.00 GB)\n"
+        "2026-12-11 21:00:05  [PCTWO] ComfyUI models: copying vae/bf.safetensors (0.30 GB)\n"
+        "2026-12-11 21:00:06  [PCTWO] ComfyUI models: FAILED vae/bf.safetensors: disk error\n"
+        "2026-12-11 21:00:07  [PCTWO] LM Studio models: copying bfpub/bfmod/x-Q8_0.gguf (8.10 GB)\n", encoding="utf-8")
+    assert origins.backfill_pull_log(str(plog)) == 3
+    assert origins.backfill_pull_log(str(plog)) == 0          # only once
+    look = origins.lookup()
+    assert [e["pc"] for e in look[("lms", "bfpub/bfmod")]] == ["PCONE", "PCTWO"]
+    assert look[("lms", "bfpub/bfmod")][0]["on_pc"] is None    # whether it's still there: after the next pull
+    assert [e["pc"] for e in look[("ollama", "bfllama:8b")]] == ["PCONE"]
+    assert ("comfy", "vae/bf.safetensors") not in look            # that copy failed
+    # push logs: the PC app's UTF-8 lines mixed with robocopy's UTF-16 ones; restores and dry runs don't count
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    big = 60 * 1024 * 1024
+    def u16(t):
+        return t.encode("utf-16-le")
+    raw = (b"2026-11-02 03:00:00  [LM Studio models] C:\\Users\\x\\.lmstudio\\models  ->  \\\\nas\\Local_AI_models\\LM_Studio\\models\r\n"
+           + u16("\ufeff  Options : *.* /S /E /XO /Z /MT:8 \r\n\t    New File  \t\t    5000\tpush-Q4_K_M.gguf\r\n"
+                 "\t    New File  \t\t     12\tREADME.md\r\n")
+           + b"2026-11-02 03:05:00  [Ollama models] C:\\Users\\x\\.ollama\\models  ->  \\\\nas\\Local_AI_models\\Ollama\\models\r\n"
+           + u16("\t    New File  \t\t %d\tsha256-%s\r\n" % (big, "f" * 64))
+           + b"2026-11-02 03:06:00  [ComfyUI extra models: loras] D:\\loras  ->  \\\\nas\\Local_AI_models\\ComfyUI\\models\\loras\r\n"
+           + u16("\t    Newer     \t\t    77\tpl.safetensors\r\n")
+           + b"2026-11-03 03:00:00  [LM Studio models] C:\\m  ->  \\\\nas\\Local_AI_models\\LM_Studio\\models\r\n"
+           + u16("  Options : *.* /S /E /L /XO \r\n\t    New File  \t\t    900\tdry-Q4_K_M.gguf\r\n")
+           + b"2026-11-04 03:00:00  [Restore: rs/rmod] \\\\nas\\Local_AI_models\\LM_Studio\\models\\rs\\rmod  ->  C:\\Users\\x\\.lmstudio\\models\\rs\\rmod\r\n"
+           + u16("\t    New File  \t\t    800\trestore-Q4_K_M.gguf\r\n"))
+    (logs / "OLDPC_2026-11.log").write_bytes(raw)
+    lists = {"lms": [{"name": "pushpub/pushmod", "weights": [("push-Q4_K_M.gguf", 5000)]},
+                     {"name": "dry/dry", "weights": [("dry-Q4_K_M.gguf", 900)]},
+                     {"name": "rs/rmod", "weights": [("restore-Q4_K_M.gguf", 800)]}],
+             "ollama": [{"name": "pushllama:7b", "blobs": ["Ollama/models/blobs/sha256-" + "f" * 64]}],
+             "comfy": [{"name": "loras/pl.safetensors", "size": 77}]}
+    calls = []
+    def lists_fn():
+        calls.append(1)
+        return lists
+    assert origins.import_push_logs(lists_fn, str(logs)) == 3
+    look = origins.lookup()
+    for k in (("lms", "pushpub/pushmod"), ("ollama", "pushllama:7b"), ("comfy", "loras/pl.safetensors")):
+        assert [(e["pc"], e["how"]) for e in look[k]] == [("OLDPC", "push")], k
+    assert ("lms", "dry/dry") not in look and ("lms", "rs/rmod") not in look
+    s = origins.summary(look[("lms", "pushpub/pushmod")])
+    assert "Pushed by OLDPC on 02 Nov 2026" in s["title"] and "isn't on the PCs page" in s["title"]
+    assert s["unlisted"] == ["OLDPC"] and not s["unknown"] and not s["gone"]
+    assert "can't check" in origins.delete_note("lms", "pushpub/pushmod")
+    # a push-only model that a full pull of that PC (on the PCs page as "Old-PC") didn't see stays "not known":
+    # the old PC app may push from folders that aren't shared
+    with puller.edit_cfg() as cfg:
+        cfg["pcs"].append({"name": "OLD-PC", "enabled": False, "sources": {"lms": "/nowhere"}})
+    origins.walked("OLD-PC", "lms", [], complete=True)
+    origins.copied("OLD-PC", "lms", "pushpub/pushmod2", 0, "push", 1765000000)
+    s = origins.summary(origins.lookup()[("lms", "pushpub/pushmod2")])
+    assert s["unknown"] == ["OLD-PC"] and not s["gone"] and not s["unlisted"]
+    assert "isn't known until its next pull" in origins.delete_note("lms", "pushpub/pushmod2")
+    assert origins.summary(origins.lookup()[("lms", "pushpub/pushmod")])["unknown"] == ["OLDPC"]  # "OLD-PC" = OLDPC
+    with puller.edit_cfg() as cfg:
+        cfg["pcs"] = [p for p in cfg["pcs"] if p["name"] != "OLD-PC"]
+    # read again only when the log has grown
+    assert origins.import_push_logs(lists_fn, str(logs)) == 0 and len(calls) == 1
+
+
 def _psi_dir(tmp_path, io, mem=0.0):
     d = tmp_path / "pressure"
     d.mkdir(exist_ok=True)

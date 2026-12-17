@@ -16,6 +16,8 @@ from datetime import datetime
 
 import dedup
 import applog
+import library
+import origins
 import storage
 import scanner
 from locks import dest_lock
@@ -312,6 +314,9 @@ def pull_source(pc, kind, src):
     if fs.errors:
         for e in fs.errors[:20]:
             _log(f"[{pc}] {label}: could not read {e}")
+    # which models this PC has right now (copied or not): the Library's "From PC" and the Delete question use it
+    origins.walked(pc, kind, filter(None, (origins.model_of(kind, f[0]) for f in files)), complete=not fs.errors)
+    new_models = set()
     if kind == "ollama":
         # blobs before manifests, so a manifest never points at a blob the NAS doesn't have yet
         files.sort(key=lambda f: (0 if f[0].startswith("blobs/") else 1, f[0]))
@@ -338,6 +343,10 @@ def pull_source(pc, kind, src):
             if _copy(fs, src_file, dest, size, mtime):
                 copied += 1
                 nbytes += size
+                model = origins.model_of(kind, rel)
+                if model:
+                    origins.copied(pc, kind, model, size)
+                    new_models.add(model)
                 dedup.after_copy(dest, log=lambda m: _log(f"[{pc}] {label}: {m}"))
             else:
                 skipped += 1
@@ -348,6 +357,10 @@ def pull_source(pc, kind, src):
             failed += 1
             _log(f"[{pc}] {label}: FAILED {rel}: {e}")
     failed += len(fs.errors)
+    if new_models:
+        names = sorted(new_models, key=str.lower)
+        _log(f"[{pc}] {label}: model(s) copied from {pc}: " + ", ".join(names[:50])
+             + (f" and {len(names) - 50} more" if len(names) > 50 else ""))
     _log(f"[{pc}] {label}: {copied} copied ({nbytes / 1e9:.1f} GB), {skipped} already {_where()}, "
          f"{failed} failed" + (f" ({len(fs.errors)} folder(s)/file(s) unreadable)" if fs.errors else ""))
     return failed
@@ -430,6 +443,13 @@ def _run_acquired(names=None):
         with _lock:
             _state["running"] = None
         dedup.start()      # refresh the Library's duplicate check (only same-size files are read)
+        _refresh_origins()
+
+
+def _refresh_origins():
+    """Fill in "From PC" from the logs: the pull log once, and pushes by the PowerShell PC app."""
+    if storage.ok():
+        origins.refresh(lambda: library.scan(MODELS_ROOT, max_age=600), log=_log)
 
 
 def update_address(name, address):
@@ -514,3 +534,4 @@ def _scheduler():
 def start():
     storage.on_back(_wake.set)
     threading.Thread(target=_scheduler, name="pull-scheduler", daemon=True).start()
+    threading.Thread(target=_refresh_origins, name="origins-backfill", daemon=True).start()
