@@ -42,6 +42,7 @@ import zipfile
 from datetime import datetime
 
 import applog
+import runstate
 import dedup
 import storage
 
@@ -78,6 +79,7 @@ _lock = threading.Lock()
 _stop = threading.Event()
 _state = {"running": False, "done": 0, "todo": 0, "current": "", "started": None, "at": None, "error": None,
           "full": False, "deep": False, "result": None, "current_size": 0, "current_since": None, "phase": "", "sent": 0}
+_saved = runstate.Restorer("safety-scan", ("at", "result", "error"))   # last run, kept across restarts
 _held = False            # Stop was pressed: no automatic deep scan or resume until a scan is started again
 _deep_tried = None       # 'deep' count at the last automatic deep scan: never retry while it hasn't gone down
 _wanted = set()          # files to scan soon (just downloaded); a worker picks them up
@@ -1065,6 +1067,7 @@ def _run(full, only=None, restore=None, deep=False):
     finally:
         with _lock:
             _state.update(running=False, current="", at=time.time(), result={"counts": counts, "stopped": _stop.is_set()})
+            _saved.save(_state)
         if restore is not None and storage.is_paused():
             try:
                 save_settings(last_auto=restore)
@@ -1108,6 +1111,7 @@ def _queued_next(after_deep=False):
 
 def start(full=False, only=None, restore=None, deep=False):
     with _lock:
+        _saved(_state)
         if _state["running"] or not storage.ok():
             return False
         _stop.clear()
@@ -1473,6 +1477,7 @@ def helper_groups(flagged):
 
 def status():
     with _lock:
+        _saved(_state)
         s = dict(_state)
     res = results()
     s["counts"] = {k: 0 for k in LEVELS}

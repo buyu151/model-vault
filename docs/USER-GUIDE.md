@@ -399,6 +399,8 @@ Installers, archives and AppImages over 64 MB wait for a **deep scan** that Clam
 
 **Check for duplicates** finds the same file stored under more than one path. On Btrfs (or XFS with reflinks), **Store once** makes them share their disk space while every path stays, so nothing breaks. On other file systems it lists them, so you can delete the copy you don't need.
 
+Duplicates, Missing files, Checksums and Safety remember their last results, and keep their logs, across restarts and updates (in `nas/data`), so you don't have to run them again after an update.
+
 ![Duplicates](images/guide/19-duplicates.png)
 
 ---

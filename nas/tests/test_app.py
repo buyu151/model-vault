@@ -4203,6 +4203,71 @@ def test_scanner_stop_holds_auto_deep_scan(monkeypatch):
     scanner._stop.clear()
 
 
+def _restart(mod, defaults):
+    """What an app restart does to a Library tool: its memory starts empty again."""
+    mod._state.update(defaults)
+    mod._saved.done = False
+
+
+def test_library_tool_results_survive_restart(c):
+    """Duplicates, Missing files, Checksums and Safety scan keep their last run across restarts."""
+    import completeness, integrity, runstate, scanner
+    for mod in (completeness, integrity, scanner, dedup):
+        wait_for(lambda: not mod._state["running"], timeout=60)
+    a = os.path.join(M, "HuggingFace", "keep", "x", "twin.gguf")
+    b = os.path.join(M, "LM_Studio", "models", "keep", "x", "twin.gguf")
+    for p in (a, b):
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "wb").write(b"K" * 7001)
+    dedup.invalidate()
+    assert dedup.start()
+    wait_for(lambda: not dedup.status()["running"])
+    before = dedup.status()
+    assert any(g["size"] == 7001 for g in before["groups"]) and before["at"]
+    assert completeness.start()
+    wait_for(lambda: not completeness.status()["running"], timeout=20)
+    cc_before = completeness.status()
+    assert integrity.start(due_only=True)
+    wait_for(lambda: not integrity.status()["running"], timeout=30)
+    vv_before = integrity.status()
+    assert scanner.start(only=[os.path.relpath(a, M).replace(os.sep, "/")])
+    wait_for(lambda: not scanner.running(), timeout=60)
+    ss_at = scanner._state["at"]
+
+    _restart(dedup, {"groups": None, "at": None, "freed": 0, "error": None})
+    _restart(completeness, {"findings": None, "at": None, "error": None, "checked": 0})
+    _restart(integrity, {"at": None, "result": None, "error": None})
+    _restart(scanner, {"at": None, "result": None, "error": None})
+    after = dedup.status()
+    assert after["at"] == before["at"] and after["groups"] == before["groups"]
+    assert any("Finished" in line for line in after["log"])
+    cc = completeness.status()
+    assert cc["at"] == cc_before["at"] and cc["checked"] == cc_before["checked"]
+    assert [f["model"] for f in cc["findings"]] == [f["model"] for f in cc_before["findings"]]
+    if cc["findings"]:
+        assert completeness.finding(cc["findings"][0]["id"])["model"] == cc["findings"][0]["model"]
+    vv = integrity.status()
+    assert vv["at"] == vv_before["at"] and vv["result"] == vv_before["result"]
+    assert scanner.status()["at"] == ss_at
+    page = c.get("/library").data
+    assert b"Not checked yet. Only model files" not in page and b"HuggingFace/keep/x/twin.gguf" in page
+    assert b"Duplicates log" in page and b"Missing files log" in page
+    assert b"Finished" in c.get("/logs/duplicates.txt").data
+    assert c.get("/logs/missing-files.txt").status_code == 200
+
+    # deleting one copy takes the pair off the saved list too
+    os.remove(b)
+    dedup.forget([b])
+    assert not any(g["size"] == 7001 for g in dedup.status()["groups"])
+    _restart(dedup, {"groups": None, "at": None, "freed": 0, "error": None})
+    assert not any(g["size"] == 7001 for g in dedup.status()["groups"])
+    os.remove(a)
+
+    # a damaged or missing state file just means "never run", never a crash
+    open(runstate._path("duplicates"), "w").write("{not json")
+    _restart(dedup, {"groups": None, "at": None, "freed": 0, "error": None})
+    assert dedup.status()["at"] is None
+    assert runstate.load("nothing-here") == {}
 def test_library_walk_runs_once_and_others_get_last_lists(monkeypatch):
     """While one request walks the archive, others get the last lists at once instead of walking too."""
     root = os.environ["MODELS_ROOT"]
@@ -4345,3 +4410,31 @@ def test_library_export_csv(c, monkeypatch):
     assert i["Checksum"] == "SHA-256 " + "ab" * 32 and i["Folder in the archive"] == "installers/Test App/Windows/2.1.0/setup.exe"
     assert c.get("/library/export.csv", headers={}).status_code == 200
     assert main.app.test_client().get("/library/export.csv").status_code == 302      # sign-in needed
+
+
+def test_deleted_model_drops_its_missing_files_finding(c):
+    """Delete for good (or any delete) must not leave a finding that Queue would download back."""
+    import completeness
+    wait_for(lambda: not completeness._state["running"], timeout=30)
+    folder = os.path.join(M, "LM_Studio", "models", "gonepub", "gone-model")
+    os.makedirs(folder, exist_ok=True)
+    open(os.path.join(folder, "gone-00001-of-00002.gguf"), "wb").write(b"g" * 10)
+    other = os.path.join(M, "LM_Studio", "models", "gonepub", "kept-model")
+    os.makedirs(other, exist_ok=True)
+    item = {"path": "x.gguf", "dest": "LM_Studio/models/gonepub/gone-model/x.gguf", "size": 1}
+    mk = lambda i, p: {"id": i, "store": "lms", "model": p, "missing": ["x"], "notes": [], "path": "LM_Studio/models/" + p,
+                       "fix": {"repo": "acme/split", "items": [dict(item)], "bytes": 1, "guessed": False}}
+    with completeness._lock:
+        completeness._state.update(findings=[mk(0, "gonepub/gone-model"), mk(1, "gonepub/kept-model")], at=time.time())
+        completeness._saved.save(completeness._state)
+    shutil.rmtree(folder)
+    completeness.forget([os.path.join(folder, "gone-00001-of-00002.gguf")])
+    assert [f["model"] for f in completeness.status()["findings"]] == ["gonepub/kept-model"]
+    _restart(completeness, {"findings": None, "at": None, "error": None, "checked": 0})
+    assert [f["model"] for f in completeness.status()["findings"]] == ["gonepub/kept-model"]
+    # deleted some other way (by hand): Queue skips it instead of recreating the folder
+    shutil.rmtree(other)
+    r = c.post("/library/complete/queue", data={"csrf": c.token, "id": "1"}, follow_redirects=True)
+    assert b"Nothing to queue" in r.data
+    assert not os.path.exists(other)
+    completeness._state.update(findings=[])
