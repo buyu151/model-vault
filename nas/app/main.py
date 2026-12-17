@@ -18,6 +18,7 @@ from flask import Flask, Response, abort, flash, jsonify, redirect, render_templ
 import completeness
 import dedup
 import delcode
+import export
 import hub
 import installers
 import integrity
@@ -527,6 +528,32 @@ def _model_safety(store, name, files=False):
     return scanner.summarize(res, paths=paths), paths
 
 
+def _with_checks(data, safe=None):
+    """A copy of the Library lists with each model's Checksum (verify) and Safety summaries added. Reads only
+    the checksum and scan databases; the cached lists themselves are never changed."""
+    results = integrity.by_path()
+    folders = integrity.by_folder(results)
+    safe = scanner.results() if safe is None else safe
+    sfolders = scanner.by_folder(safe)
+    roots = SAFETY_ROOTS
+    out = {}
+    for key, rows in data.items():
+        out[key] = []
+        for m in rows:
+            m = dict(m)
+            if key in roots:
+                m["verify"] = integrity.summarize(results, folders, prefix=roots[key] + m["name"])
+                m["safety"] = scanner.summarize(safe, sfolders, prefix=roots[key] + m["name"])
+            elif key == "comfy":
+                m["verify"] = integrity.summarize(results, paths=["ComfyUI/models/" + m["name"]])
+                m["safety"] = scanner.summarize(safe, paths=["ComfyUI/models/" + m["name"]])
+            elif key == "ollama":
+                m["verify"] = integrity.summarize(results, paths=m.get("blobs") or [])
+                m["safety"] = scanner.summarize(safe, paths=(m.get("blobs") or []) + ([m["manifest"]] if m.get("manifest") else []))
+            out[key].append(m)
+    return out
+
+
 @app.get("/library")
 @login_required
 def library_page():
@@ -537,32 +564,33 @@ def library_page():
     cc = completeness.status()
     queue_state(cc.get("findings"))
     vv = integrity.status()
-    results = integrity.by_path()
-    folders = integrity.by_folder(results)
     srv = servers.load()
     ss = scanner.status()
     safe = ss.pop("results")
-    sfolders = scanner.by_folder(safe)
-    roots = SAFETY_ROOTS
-    for key, rows in data.items():       # Checksum and Safety columns: one summary per model
+    data = _with_checks(data, safe)
+    for key, rows in data.items():       # which servers it runs on: the best of its quants / weights for each server
         for m in rows:
-            if key in roots:
-                m["verify"] = integrity.summarize(results, folders, prefix=roots[key] + m["name"])
-                m["safety"] = scanner.summarize(safe, sfolders, prefix=roots[key] + m["name"])
-            elif key == "comfy":
-                m["verify"] = integrity.summarize(results, paths=["ComfyUI/models/" + m["name"]])
-                m["safety"] = scanner.summarize(safe, paths=["ComfyUI/models/" + m["name"]])
-            elif key == "ollama":
-                m["verify"] = integrity.summarize(results, paths=m.get("blobs") or [])
-                m["safety"] = scanner.summarize(safe, paths=(m.get("blobs") or []) + ([m["manifest"]] if m.get("manifest") else []))
-            # which servers it runs on: the best of its quants / weights for each server
-            vs = servers.variants(m.get("weights") or []) if key in roots else [("", m["size"])]
+            vs = servers.variants(m.get("weights") or []) if key in SAFETY_ROOTS else [("", m["size"])]
             m["fits"] = servers.summary(vs, srv)
             m["fit_attr"] = servers.attr(m["fits"])
     inventory = os.path.exists(os.path.join(MODELS_ROOT, "inventory.csv"))    # only written by the old PowerShell PC app
     return render_template("library.html", data=data, totals=totals, disk=disk(), dd=dedup.status(), cc=cc, vv=vv, servers=srv,
                            inventory=inventory, ss=ss, ss_progress=scanner.progress(),
                            quick_mb=scanner.CLAMAV_QUICK // (1024 * 1024))
+
+
+EXPORT_MAX_AGE = 600      # Download CSV reuses the Library's lists up to 10 minutes old instead of walking again
+
+
+@app.get("/library/export.csv")
+@login_required
+def library_export():
+    """Every model, GitHub repo and kept installer as one CSV file, for a record outside the app."""
+    safe = scanner.results()
+    data = _with_checks(library.scan(MODELS_ROOT, max_age=EXPORT_MAX_AGE), safe)
+    return Response(export.csv_bytes(data, safe), mimetype="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{export.filename()}"',
+                             "Cache-Control": "no-store"})
 
 
 @app.get("/library/delete")

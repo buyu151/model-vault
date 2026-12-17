@@ -4284,3 +4284,64 @@ def test_clamav_path_scan_streams_links_and_stops_promptly(monkeypatch, tmp_path
     finally:
         scanner._stop.clear()
     os.remove(link), os.remove(real)
+
+
+def test_library_export_csv(c, monkeypatch):
+    import csv as _csv
+    import export
+    import installers
+    import repos
+    lm = os.path.join(M, "LM_Studio", "models", "csvpub", "csv-model-GGUF")
+    os.makedirs(lm, exist_ok=True)
+    open(os.path.join(lm, "m-Q4_K_M.gguf"), "wb").write(b"g" * 2048)
+    os.utime(os.path.join(lm, "m-Q4_K_M.gguf"), (1765000000, 1765000000))
+    hf = os.path.join(M, "HuggingFace", "csvorg", "CsvModel")
+    os.makedirs(hf, exist_ok=True)
+    open(os.path.join(hf, "model.safetensors"), "wb").write(b"s" * 100)
+    open(os.path.join(hf, "config.json"), "w").write("{}")
+    integrity.record_download(os.path.join(hf, "model.safetensors"), "csvorg/CsvModel", "abc123def",
+                              "model.safetensors", "hf", "0" * 64, None, checked=False)
+    cm = os.path.join(M, "ComfyUI", "models", "loras")
+    os.makedirs(cm, exist_ok=True)
+    open(os.path.join(cm, "=HYPERLINK(1).safetensors"), "wb").write(b"c" * 10)
+    assert b"/library/export.csv" in c.get("/installers").data and b"/library/export.csv" in c.get("/repos").data
+    monkeypatch.setattr(repos, "listing", lambda: {"repos": [
+        {"slug": "acme/tool", "present": True, "size": 3 * 1024 ** 3, "release_size": 1024 ** 3, "releases_count": 4,
+         "branches": 2, "tags": 7, "head": "0123456789abcdef0123", "changed": 1765000000, "checked": 1765100000},
+        {"slug": "acme/new", "present": False}]})
+    monkeypatch.setattr(installers, "listing", lambda: [
+        {"app": "Test App", "os": "Windows", "url": "https://example.com/latest", "versions": [
+            {"version": "2.1.0", "at": 1765000000, "url": "https://example.com/v2.1.0/setup.exe",
+             "files": [{"name": "setup.exe", "rel": "Test App/Windows/2.1.0/setup.exe", "size": 5000, "sha256": "ab" * 32}]}]}])
+    library.invalidate()
+    assert c.get("/library").status_code == 200       # the Library walks once and caches the lists
+    page = c.get("/library").data
+    assert b"/library/export.csv" in page and b"Download CSV" in page
+
+    def no_walk(root):
+        raise AssertionError("export walked the disks again")
+    monkeypatch.setattr(library, "_scan", no_walk)
+    r = c.get("/library/export.csv")
+    assert r.status_code == 200 and r.mimetype == "text/csv"
+    assert "attachment" in r.headers["Content-Disposition"] and ".csv" in r.headers["Content-Disposition"]
+    assert r.data.startswith("\ufeff".encode())
+    rows = list(_csv.reader(r.data.decode("utf-8-sig").splitlines()))
+    assert rows[0] == export.COLUMNS
+    by = {(x[0], x[1]): dict(zip(rows[0], x)) for x in rows[1:]}
+    m = by[("LM Studio", "csvpub/csv-model-GGUF")]
+    assert m["Size (bytes)"] == "2048" and m["Files"] == "1" and m["Source"] == "Copied from a PC"
+    assert m["Folder in the archive"] == "LM_Studio/models/csvpub/csv-model-GGUF" and m["Last changed"].startswith("2025-")
+    h = by[("Hugging Face copy", "csvorg/CsvModel")]
+    assert h["Source"] == "https://huggingface.co/csvorg/CsvModel" and h["Revision / version"] == "abc123def"
+    assert h["Files"] == "2" and h["Checksum"] and h["Safety"]
+    assert ("ComfyUI", "loras/=HYPERLINK(1).safetensors") in by          # starts with "l": left as it is
+    assert export._cell("=HYPERLINK(1)") == "'=HYPERLINK(1)" and export._cell("@x") == "'@x" and export._cell("a=b") == "a=b"
+    g = by[("GitHub repo", "acme/tool")]
+    assert g["Size (bytes)"] == str(4 * 1024 ** 3) and g["Size (GB)"] == "4.00" and g["Revision / version"] == "0123456789ab"
+    assert "2 branches, 7 tags" in g["Notes"] and "4 releases kept" in g["Notes"] and g["Folder in the archive"] == "GitHub/acme/tool.git"
+    assert "not copied yet" in by[("GitHub repo", "acme/new")]["Notes"]
+    i = by[("Installer", "Test App (Windows)")]
+    assert i["Revision / version"] == "2.1.0" and i["Source"] == "https://example.com/v2.1.0/setup.exe"
+    assert i["Checksum"] == "SHA-256 " + "ab" * 32 and i["Folder in the archive"] == "installers/Test App/Windows/2.1.0/setup.exe"
+    assert c.get("/library/export.csv", headers={}).status_code == 200
+    assert main.app.test_client().get("/library/export.csv").status_code == 302      # sign-in needed
