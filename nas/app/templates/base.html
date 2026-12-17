@@ -6,8 +6,9 @@
 <body>
 <header>
   <img src="{{ url_for('static', filename='logo.png') }}" alt="Pro Scientia">
-  <div><h1>AI Models NAS Sync</h1><div class="sub">&gt; models for every PC, kept {{ 'in your archive' if standalone else 'on the NAS' }}_</div></div>
+  <div><h1>AI Models NAS Sync</h1><div class="sub hidephone">&gt; models for every PC, kept {{ 'in your archive' if standalone else 'on the NAS' }}_</div></div>
   <nav>
+    <div class="navlinks">
     <a href="{{ url_for('downloads') }}" class="{{ 'on' if request.endpoint in ('downloads','browse') }}">Downloads</a>
     <a href="{{ url_for('pcs') }}" class="{{ 'on' if request.endpoint == 'pcs' }}">PCs</a>
     <a href="{{ url_for('library_page') }}" class="{{ 'on' if request.endpoint == 'library_page' }}">Library</a>
@@ -16,6 +17,8 @@
     <a href="{{ url_for('repos_page') }}" class="{{ 'on' if request.endpoint == 'repos_page' }}">Repos</a>
     <a href="{{ url_for('help_page') }}" class="{{ 'on' if request.endpoint == 'help_page' }}">Help</a>
     {% if standalone %}<a href="{{ url_for('setup_page') }}" class="{{ 'on' if request.endpoint == 'setup_page' }}">Settings</a>{% endif %}
+    </div>
+    <div class="navacts">
     {% if scan and scan.running and request.endpoint not in ('login',) %}<a id="scanchip" class="scanchip" href="{{ url_for('library_page') }}#safety" title="{{ scan.done }} of {{ scan.todo }} files. A safety scan is running at low priority. Click for details or to stop it.">{{ 'Deep scan' if scan.deep else 'Safety scan' }} {% if scan.todo %}{{ scan.pct|round|int }}%{% if scan.eta %} · {{ (scan.eta // 3600) ~ ' h ' if scan.eta >= 3600 else '' }}{{ ((scan.eta % 3600) // 60) if scan.eta >= 60 else '<1' }} min left{% endif %}{% else %}listing files...{% endif %}</a>{% endif %}
     {% if not setup_needed and request.endpoint not in ('login',) %}
     {% if archive and archive.paused %}
@@ -31,6 +34,7 @@
     {% if has_password and session.get('ok') %}
     <form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="small">Log out</button></form>
     {% endif %}
+    </div>
   </nav>
 </header>
 <main>
@@ -69,6 +73,7 @@
   <a href="mailto:info@proscientia.ai">info@proscientia.ai</a> · <a href="tel:+442039166151">+44 (0) 203 916 6151</a> · <a href="https://proscientia.ai/" target="_blank" rel="noopener">proscientia.ai</a>
 </footer>
 <script src="{{ url_for('static', filename='sorttable.js') }}" defer></script>
+<script src="{{ url_for('static', filename='responsive.js') }}" defer></script>
 {% if scan and scan.running and request.endpoint not in ('login',) %}<script>
 (function(){const c=document.getElementById('scanchip');if(!c)return;const t=setInterval(async()=>{try{
   const d=await (await fetch('/api/scan')).json();

@@ -399,6 +399,8 @@ Installers, archives and AppImages over 64 MB wait for a **deep scan** that Clam
 
 **Check for duplicates** finds the same file stored under more than one path. On Btrfs (or XFS with reflinks), **Store once** makes them share their disk space while every path stays, so nothing breaks. On other file systems it lists them, so you can delete the copy you don't need.
 
+Duplicates, Missing files, Checksums and Safety remember their last results, and keep their logs, across restarts and updates (in `nas/data`), so you don't have to run them again after an update.
+
 ![Duplicates](images/guide/19-duplicates.png)
 
 ---
@@ -475,6 +477,8 @@ The **Help** page has quick answers (add a Windows PC, add an Ubuntu machine, wh
 ![Help page](images/guide/24-help.png)
 
 At the bottom of every page, and in the Help page's **Want apps like this built?** card, are Pro Scientia's contact details.
+
+**On a phone or tablet**, open the same address in the phone's browser while it's on your home network. Every page fits the screen: the menu is a row you swipe sideways, and each list shows one card per row (`Size: 4.0 GB`, `Status: queued`, then the buttons), with a **Sort by** box above it. On a big monitor the pages use more of the width.
 
 ---
 

@@ -22,7 +22,9 @@ import threading
 import time
 import traceback
 
+import applog
 import hub
+import runstate
 import servers
 
 MODELS_ROOT = os.environ.get("MODELS_ROOT", "/models")
@@ -69,6 +71,8 @@ COMFY_LOOK = {"text_encoders": ["text_encoders", "clip"], "clip_l": ["text_encod
 
 _lock = threading.Lock()
 _state = {"running": False, "done": 0, "todo": 0, "findings": None, "at": None, "error": None, "checked": 0}
+_saved = runstate.Restorer("missing-files", ("findings", "at", "error", "checked"))   # last run, kept across restarts
+LOG = applog.Log(os.path.join(os.environ.get("DATA_DIR", "/data"), "logs", "missing-files.log"), keep=300)
 
 
 # ---------- helpers ----------
@@ -276,7 +280,7 @@ def _check_weights_folder(store, name, folder, repo_hint, cache, searched, onlin
             fix = _fix(repo, by_path, [(p, f"{base}/{d}") for p, d in picks], guessed)
     if not missing:
         return None
-    return {"store": store, "model": name, "missing": missing, "notes": notes, "fix": fix}
+    return {"store": store, "model": name, "missing": missing, "notes": notes, "fix": fix, "path": _rel(folder)}
 
 
 def _check_ollama(root):
@@ -300,7 +304,7 @@ def _check_ollama(root):
             if gone:
                 rel = os.path.relpath(fp, mbase).replace(os.sep, "/").split("/")
                 name = f"{rel[2]}:{rel[3]}" if len(rel) >= 4 and rel[1] == "library" else "/".join(rel)
-                out.append({"store": "ollama", "model": name, "missing": gone, "fix": None,
+                out.append({"store": "ollama", "model": name, "missing": gone, "fix": None, "path": _rel(fp),
                             "notes": ["Ollama models come from the PCs: press Pull now for the PC that has it."]})
     return out
 
@@ -356,7 +360,7 @@ def _check_comfy(root, cache, online):
                     if fx:
                         fixes.append(fx)
             out.append({"store": "comfy", "model": f"{dm_folder}/{rel} ({fam['name']})", "missing": missing, "notes": [],
-                        "fix": _merge_fixes(fixes)})
+                        "fix": _merge_fixes(fixes), "path": _rel(os.path.join(cbase, dm_folder, rel))})
     return out
 
 
@@ -403,18 +407,26 @@ def _run(online):
 
 
 def _worker(online):
+    LOG.add("Check started")
     try:
         findings, n = _run(online)
         _state.update(findings=findings, at=time.time(), error=None, checked=n)
+        LOG.add(f"Finished: {n} model folder(s) checked, plus ComfyUI and Ollama; "
+                + (f"{len(findings)} model(s) missing files: " + ", ".join(f["model"] for f in findings[:20])
+                   + (" and more" if len(findings) > 20 else "") if findings else "nothing missing"))
     except Exception as e:
         traceback.print_exc()
         _state.update(error=f"{type(e).__name__}: {e}")
+        LOG.add("Stopped: " + _state["error"])
     finally:
-        _state["running"] = False
+        with _lock:
+            _state["running"] = False
+            _saved.save(_state)
 
 
 def start(online=True):
     with _lock:
+        _saved(_state)
         if _state["running"]:
             return False
         _state.update(running=True, done=0, todo=0, error=None)
@@ -423,10 +435,48 @@ def start(online=True):
 
 
 def status():
-    return dict(_state)
+    with _lock:
+        _saved(_state)
+        s = dict(_state)
+    s["log"] = LOG.lines(30)
+    return s
+
+
+def _gone(f, deleted=()):
+    """True when the model a finding is about was deleted (its folder or file is no longer on the NAS)."""
+    p = f.get("path")
+    if not p:
+        return False
+    if any(d == p or d.startswith(p + "/") for d in deleted):
+        return True
+    return not os.path.exists(os.path.join(MODELS_ROOT, *p.split("/")))
+
+
+def forget(paths):
+    """Delete for good: drop the findings of deleted models (absolute file paths), so Queue missing
+    files can't download them again into a folder that was just deleted."""
+    deleted = {_rel(p) for p in paths}
+    if not deleted:
+        return
+    with _lock:
+        _saved(_state)
+        old = _state.get("findings") or []
+        keep = [f for f in old if not _gone(f, deleted)]
+        if len(keep) == len(old):
+            return
+        _state["findings"] = keep
+        if not _state["running"]:
+            _saved.save(_state)
+
+
+def current(findings):
+    """Findings whose model is still on the NAS (one deleted some other way is left out)."""
+    return [f for f in findings or [] if not _gone(f)]
 
 
 def finding(fid):
+    with _lock:
+        _saved(_state)
     for f in _state.get("findings") or []:
         if f["id"] == fid:
             return f
