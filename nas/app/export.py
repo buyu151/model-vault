@@ -18,7 +18,7 @@ import scanner
 STORE_TYPES = [("lms", "LM Studio", "LM_Studio/models/"), ("ollama", "Ollama", "Ollama/models/manifests/"),
                ("comfy", "ComfyUI", "ComfyUI/models/"), ("hf", "Hugging Face copy", "HuggingFace/"),
                ("colibri", "Colibri test", "Colibri_test/")]
-COLUMNS = ["Type", "Name", "Source", "Revision / version", "Folder in the archive", "Size (bytes)", "Size (GB)",
+COLUMNS = ["Type", "Name", "Source", "On PCs (last pull)", "Revision / version", "Folder in the archive", "Size (bytes)", "Size (GB)",
            "Files", "Last changed", "Checksum", "Safety", "Notes"]
 
 
@@ -72,25 +72,34 @@ def rows(models, safe=None):
     out = [COLUMNS]
     for key, label, base in STORE_TYPES:
         for m in models.get(key, []):
+            o = m.get("origin")
+            pcs = ("Copied from " + ", ".join(o["came"])) if o and o["came"] else "Copied from a PC"
             if key == "ollama":
                 folder = m.get("manifest") or ""
-                source, rev = "Ollama (copied from a PC)", ""
+                source, rev = "Ollama (" + pcs[0].lower() + pcs[1:] + ")", ""
                 files = len(set(m.get("blobs") or [])) + 1
             elif key == "comfy":
                 folder = base + m["name"]
                 source, rev = _source_of(srcs, folder)
-                source = source or "Copied from a PC"
+                source = source or pcs
                 files = 1
             else:
                 folder = base + m["name"]
                 source, rev = _source_of(srcs, folder)
                 if not source and key == "lms":
-                    source = "Copied from a PC"
+                    source = pcs
                 files = m.get("files", "")
+            on_pcs = ""
+            if o:
+                on_pcs = ", ".join(o["still"]) or ("none" if not (o["unknown"] or o["unlisted"]) else "")
+                if o["unknown"]:
+                    on_pcs += ("; " if on_pcs else "") + "not known yet: " + ", ".join(o["unknown"])
+                if o["unlisted"]:
+                    on_pcs += ("; " if on_pcs else "") + "not checked (not on the PCs page): " + ", ".join(o["unlisted"])
             notes = []
             if m.get("status"):
                 notes.append("PC app status: " + m["status"])
-            out.append([label, m["name"], source, rev, folder, m["size"], f"{m['size'] / 1024 ** 3:.2f}", files,
+            out.append([label, m["name"], source, on_pcs, rev, folder, m["size"], f"{m['size'] / 1024 ** 3:.2f}", files,
                         _date(m.get("modified")), (m.get("verify") or {}).get("label", ""),
                         (m.get("safety") or {}).get("label", ""), "; ".join(notes)])
     safe = scanner.results() if safe is None else safe
@@ -111,7 +120,7 @@ def rows(models, safe=None):
             notes.append("last checked " + _date(r["checked"]))
         rel = f"{repos.FOLDER}/{slug}.releases"
         safety = scanner.summarize(safe, sfolders, prefix=rel)["label"] if r.get("release_size") else ""
-        out.append(["GitHub repo", slug, "https://github.com/" + slug, (r.get("head") or "")[:12],
+        out.append(["GitHub repo", slug, "https://github.com/" + slug, "", (r.get("head") or "")[:12],
                     f"{repos.FOLDER}/{slug}.git", size, f"{size / 1024 ** 3:.2f}", "",
                     _date(r.get("changed") or r.get("head_date")), "", safety, "; ".join(notes)])
     for it in installers.listing():
@@ -122,7 +131,7 @@ def rows(models, safe=None):
             folder = os.path.dirname(paths[0]) if len(paths) > 1 else (paths[0] if paths else "")
             safety = scanner.summarize(safe, paths=paths)["label"] if paths else ""
             shas = [f["sha256"] for f in fs if f.get("sha256")]
-            out.append(["Installer", f"{it['app']} ({it['os']})", v.get("url") or it.get("url") or "",
+            out.append(["Installer", f"{it['app']} ({it['os']})", v.get("url") or it.get("url") or "", "",
                         v.get("version") or "", folder, size, f"{size / 1024 ** 3:.2f}", len(fs), _date(v.get("at")),
                         ("SHA-256 " + shas[0]) if len(shas) == 1 else (f"SHA-256 of {len(shas)} files kept" if shas else ""),
                         safety, ""])

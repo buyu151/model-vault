@@ -24,6 +24,7 @@ import installers
 import integrity
 import jobs
 import library
+import origins
 import pairing
 import puller
 import repos
@@ -567,7 +568,7 @@ def library_page():
     srv = servers.load()
     ss = scanner.status()
     safe = ss.pop("results")
-    data = _with_checks(data, safe)
+    data = origins.annotate(_with_checks(data, safe))      # "From PC": which PC(s) each model came from
     for key, rows in data.items():       # which servers it runs on: the best of its quants / weights for each server
         for m in rows:
             vs = servers.variants(m.get("weights") or []) if key in SAFETY_ROOTS else [("", m["size"])]
@@ -587,7 +588,7 @@ EXPORT_MAX_AGE = 600      # Download CSV reuses the Library's lists up to 10 min
 def library_export():
     """Every model, GitHub repo and kept installer as one CSV file, for a record outside the app."""
     safe = scanner.results()
-    data = _with_checks(library.scan(MODELS_ROOT, max_age=EXPORT_MAX_AGE), safe)
+    data = origins.annotate(_with_checks(library.scan(MODELS_ROOT, max_age=EXPORT_MAX_AGE), safe))
     return Response(export.csv_bytes(data, safe), mimetype="text/csv",
                     headers={"Content-Disposition": f'attachment; filename="{export.filename()}"',
                              "Cache-Control": "no-store"})
@@ -605,8 +606,9 @@ def library_delete_preview():
     msg = (f"Delete {library.STORE_NAMES[store]} model {plan['name']} from the NAS for good?\n\n"
            f"{len(plan['files'])} file(s), {fmt_size(plan['bytes'])}."
            + (f" {plan['kept']} blob(s) that other Ollama models also use are kept." if plan["kept"] else "")
-           + ("\n\nIf a PC still has this model, the next pull from that PC copies it back: delete it on the PC "
-              "too." if store in library.FROM_PCS else "")
+           + (("\n\n" + (origins.delete_note(store, plan["name"])
+                           or "If a PC still has this model, the next pull from that PC copies it back: delete it on "
+                              "the PC too.")) if store in library.FROM_PCS else "")
            + f"\n\nThis can't be undone. To delete it, type this code: {code}")
     return jsonify(ok=True, message=msg, code_len=len(code))
 
@@ -629,14 +631,19 @@ def library_delete():
     if why:
         flash(f"Not deleted: {why}")
         return back
+    where = origins.summary(origins.lookup().get((store, plan["name"].lower()))) if store in library.FROM_PCS else None
     n, freed = library.delete(MODELS_ROOT, plan)
     integrity.forget(plan["files"])
     dedup.forget(plan["files"])
     scanner.forget(plan["files"])
     completeness.forget(plan["files"])
     integrity.LOG.add(f"Deleted {library.STORE_NAMES[store]} model {plan['name']} from the NAS on request "
-                      f"({n} file(s), {fmt_size(freed)}); its checksum records were dropped")
-    flash(f"Deleted {plan['name']} from the NAS: {n} file(s), {fmt_size(freed)} freed.")
+                      f"({n} file(s), {fmt_size(freed)}); its checksum records were dropped"
+                      + (f". Came from {', '.join(where['came'])}" if where and where["came"] else "")
+                      + (f"; still on {', '.join(where['still'])} at the last pull" if where and where["still"] else ""))
+    flash(f"Deleted {plan['name']} from the NAS: {n} file(s), {fmt_size(freed)} freed."
+          + (f" It is still on {', '.join(where['still'])}: delete it there too, or the next pull copies it back."
+             if where and where["still"] else ""))
     return back
 
 
@@ -1063,6 +1070,8 @@ def pcs_save():
                 raise ValueError(f"{name} is already in the list.")
             others = [p for p in cfg["pcs"] if p["name"] not in (old, name)]
             cfg["pcs"] = sorted(others + [pc], key=lambda p: p["name"])
+        if old and old != name:
+            origins.rename_pc(old, name)        # "From PC" follows the new name
         flash(f"Saved {name}.")
     except ValueError as e:
         flash(str(e))

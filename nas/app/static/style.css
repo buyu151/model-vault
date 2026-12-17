@@ -29,6 +29,11 @@ td{border-bottom:1px solid #1a2c31;padding:6px 8px;vertical-align:middle}
 td.num,th.num{text-align:right;white-space:nowrap}
 tr.hide{display:none}
 tr.fithide{display:none}
+/* Library search (v5.15.10) */
+.findhide{display:none !important}
+.libfind{gap:10px;margin:0 0 10px;flex-wrap:wrap}
+.libfind input{flex:1 1 320px;max-width:520px}
+.tabs a.nomatch{opacity:.5}
 .fitc{font-size:11px;margin:1px 0;display:inline-block}
 .fitc.r3{color:#9fdcbf}
 .fitc.r2{color:#f0c674}

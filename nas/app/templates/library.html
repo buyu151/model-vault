@@ -19,6 +19,10 @@
   <p class="muted" style="margin:10px 0 0">{% if inventory %}The Status column comes from the old PowerShell PC app's last completeness check (inventory.csv). {% endif %}The <b>Missing files</b> tab checks that every model has all its files. To copy models to a PC, use <b>Send models to this PC</b> on <a href="{{ url_for('pcs') }}">PCs</a>.</p>
   {% include "_fitbar.html" %}
 </div>
+<div class="row libfind" role="search">
+  <input type="text" id="lfilter" placeholder="Search the Library: model name or owner" aria-label="Search the Library by model name or owner" autocomplete="off" spellcheck="false">
+  <span class="muted" id="lcount" aria-live="polite"></span>
+</div>
 <div class="tabs" role="tablist">
   {% for key, title in [('lms','LM Studio'),('ollama','Ollama'),('comfy','ComfyUI'),('hf','Hugging Face copies'),('colibri','Colibri test')] %}<a href="#tab-{{ key }}" role="tab" data-tab="tab-{{ key }}">{{ title }} <span class="muted">{{ data[key]|length }}</span></a>{% endfor %}
   <a href="#complete" role="tab" data-tab="complete">Missing files{% if cc.findings %} <span class="muted">{{ cc.findings|length }}</span>{% endif %}</a>
@@ -31,9 +35,10 @@
   <h2>{{ title }}</h2>
   {% if key == 'colibri' %}<p class="muted" style="margin:0 0 10px">GGUF quants saved for trying with <a href="https://justvugg.github.io/colibri/" target="_blank" rel="noopener">Colibri</a>, kept apart from the original-weight archive. Copy a model to a fast local NVMe drive on the PC before running it: Colibri streams weights from disk, and the network is far slower.</p>{% endif %}
   {% if data[key] %}
-  <table class="sortable"><thead><tr><th>Model</th>{% if key in ('lms','hf','colibri') %}<th class="num">Files</th>{% endif %}<th class="num">Size</th><th>Status</th><th>Checksum</th><th>Safety</th>{% if servers %}<th>Fits on</th>{% endif %}<th class="nosort"></th></tr></thead><tbody>
+  <table class="sortable"><thead><tr><th>Model</th>{% if key in ('lms','ollama','comfy') %}<th title="The PC(s) this model was copied from. Struck through: no longer on that PC at its last pull. Hover for dates.">From PC</th>{% endif %}{% if key in ('lms','hf','colibri') %}<th class="num">Files</th>{% endif %}<th class="num">Size</th><th>Status</th><th>Checksum</th><th>Safety</th>{% if servers %}<th>Fits on</th>{% endif %}<th class="nosort"></th></tr></thead><tbody>
   {% for m in data[key] %}
-  <tr data-fit="{{ m.fit_attr }}"><td class="mono">{{ m.name }}</td>{% if key in ('lms','hf','colibri') %}<td class="num">{{ m.files }}</td>{% endif %}
+  <tr data-fit="{{ m.fit_attr }}"><td class="mono">{{ m.name }}</td>{% if key in ('lms','ollama','comfy') %}{% set o = m.origin %}
+    <td class="frompc" data-sort="{{ o.sort if o else '~' }}">{% if o %}<span title="{{ o.title }}">{% for e in o.entries %}{% if e.on_pc is sameas false %}<s class="muted">{{ e.pc }}</s>{% else %}{{ e.pc }}{% if e.on_pc is none %}<span class="muted">?</span>{% endif %}{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% else %}<span class="muted" style="font-size:12px" title="Shows after the next pull from the PCs">not known yet</span>{% endif %}</td>{% endif %}{% if key in ('lms','hf','colibri') %}<td class="num">{{ m.files }}</td>{% endif %}
     <td class="num" data-sort="{{ m.size }}">{{ m.size|size }}</td>
     <td>{% if m.status %}<span class="st {{ 'complete' if m.status.lower().startswith('complete') else 'problem' }}">{{ m.status }}</span>{% endif %}</td>
     <td data-sort="{{ {'bad': 0, 'none': 1, 'ok': 2}[m.verify.state] if m.verify else 1 }}">{% if m.verify %}{% if m.verify.state == 'none' %}<span class="muted" style="font-size:12px">{{ m.verify.label }}</span>{% else %}<a href="#verify" class="st {{ 'complete' if m.verify.state == 'ok' else 'problem' }}">{{ m.verify.label }}</a>{% endif %}{% endif %}</td>
@@ -226,6 +231,7 @@
 <script src="{{ url_for('static', filename='logtools.js') }}"></script>
 <script src="{{ url_for('static', filename='fits.js') }}"></script>
 <script src="{{ url_for('static', filename='delete.js') }}"></script>
+<script src="{{ url_for('static', filename='libfind.js') }}"></script>
 {% if cc.running %}<script>
 setInterval(async()=>{try{const d=await (await fetch('/api/complete')).json();
   if(!d.running)location.reload();else{const p=document.getElementById('ccprog');if(p)p.textContent='Checking: '+d.done+' of '+d.todo+'...'}}catch(e){}},3000);
