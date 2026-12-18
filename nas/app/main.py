@@ -29,6 +29,7 @@ import offline
 import origins
 import pairing
 import puller
+import quarantine
 import repos
 import scanner
 import servers
@@ -570,6 +571,8 @@ def library_page():
     srv = servers.load()
     ss = scanner.status()
     safe = ss.pop("results")
+    ss["vt"] = quarantine.results()
+    ss["vt_status"] = quarantine.status()
     data = origins.annotate(_with_checks(data, safe))      # "From PC": which PC(s) each model came from
     for key, rows in data.items():       # which servers it runs on: the best of its quants / weights for each server
         for m in rows:
@@ -638,6 +641,7 @@ def library_delete():
     integrity.forget(plan["files"])
     dedup.forget(plan["files"])
     scanner.forget(plan["files"])
+    quarantine.forget(plan["files"])
     completeness.forget(plan["files"])
     integrity.LOG.add(f"Deleted {library.STORE_NAMES[store]} model {plan['name']} from the NAS on request "
                       f"({n} file(s), {fmt_size(freed)}); its checksum records were dropped"
@@ -851,6 +855,85 @@ def library_scan_approve():
     else:
         flash("That file hasn't been scanned (or is no longer on the NAS), so there is nothing to approve.")
     return redirect(url_for("library_page") + "#safety")
+
+
+@app.post("/library/scan/virustotal")
+@login_required
+def library_scan_virustotal():
+    """Save or remove the VirusTotal API key, or look one quarantined file up again now."""
+    action = request.form.get("action")
+    if action == "clear":
+        quarantine.clear_key()
+        flash("Removed the saved VirusTotal API key." + (" The one in .env is used again." if quarantine.key() else ""))
+    elif action == "check":
+        rel = request.form.get("path", "")
+        if not quarantine.key():
+            flash("Add a VirusTotal API key first (under the list of flagged files).")
+        elif rel in scanner.results():
+            quarantine.check_now(rel)
+            flash(f"Looking {rel} up on VirusTotal. Reload the page in a minute for the answer.")
+    else:
+        try:
+            quarantine.save_key(request.form.get("key"))
+            flash("Saved the VirusTotal API key. Quarantined files are looked up within a few minutes (only their "
+                  "SHA-256 is sent; files are never uploaded).")
+        except ValueError as e:
+            flash(f"Not saved: {e}")
+    return redirect(url_for("library_page") + "#safety")
+
+
+@app.get("/library/scan/dispose")
+@login_required
+def library_scan_dispose_preview():
+    rel = request.args.get("path", "")
+    try:
+        plan = quarantine.dispose_plan(rel)
+    except quarantine.DisposeError as e:
+        return jsonify(ok=False, message=f"Can't dispose of it: {e}")
+    code = delcode.issue(("dispose", rel))
+    vt = quarantine.results().get(rel) or {}
+    seen = (f"\n\nVirusTotal: {vt['malicious']} of {vt['engines']} engines flag it." if vt.get("state") == "found" else "")
+    msg = (f"Safely dispose of {rel} ({fmt_size(plan['size'])})?\n\nIt is deleted from the NAS for good, straight "
+           "away (not into the recycle bin) and without being opened."
+           + (" Its .sha256 file goes too." if plan["extra"] else "")
+           + " The installers and Repos checks won't download this exact file again." + seen
+           + "\n\nIf it came from a PC, delete it there too, or the next pull copies it back."
+           + f"\n\nThis can't be undone. To dispose of it, type this code: {code}")
+    return jsonify(ok=True, message=msg, code_len=len(code))
+
+
+@app.post("/library/scan/dispose")
+@login_required
+def library_scan_dispose():
+    rel = request.form.get("path", "")
+    back = redirect(url_for("library_page") + "#safety")
+    try:
+        plan = quarantine.dispose_plan(rel)
+    except quarantine.DisposeError as e:
+        flash(f"Not disposed of: {e}")
+        return back
+    if not delcode.take(("dispose", rel), request.form.get("code")):
+        flash(f"Not disposed of: the code didn't match (or it was more than 5 minutes old). {rel} is still on the "
+              "NAS; press Safely dispose again for a new code.")
+        return back
+    full = os.path.join(MODELS_ROOT, *rel.split("/"))
+    if any(j["dest"] == full for j in jobs.unfinished()):
+        flash("Not disposed of: this file is still in the download queue. Cancel it on Downloads first, or it "
+              "would download again.")
+        return back
+    try:
+        quarantine.dispose(plan)
+    except OSError as e:
+        flash(f"Not disposed of: {e.strerror or e}")
+        return back
+    files = [full] + [os.path.join(MODELS_ROOT, *x.split("/")) for x in plan["extra"]]
+    integrity.forget(files)
+    dedup.forget(files)
+    scanner.forget(files)
+    completeness.forget(files)
+    library.invalidate()
+    flash(f"Disposed of {rel}: deleted from the NAS for good ({fmt_size(plan['size'])}).")
+    return back
 
 
 @app.get("/api/scan")
@@ -2356,6 +2439,7 @@ if not SETUP_NEEDED:
         integrity.start_scheduler()   # re-checks files that are due, once a day at the set time
     if os.environ.get("SCAN_AUTO", "1") != "0":
         scanner.start_scheduler()     # scans new downloads and PC copies, plus what is due once a day
+        quarantine.start()            # looks each quarantined file up on VirusTotal (hash only)
     installers.start_auto()
     repos.start_auto()          # brings the GitHub copies up to date at the set interval
     offline.start_auto()        # the Offline kit's monthly update, only once it is turned on

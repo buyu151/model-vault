@@ -74,8 +74,14 @@ def busy(dest):
 
 def add(batch, repo, revision, items, target):
     """items: [{path, dest, size, sha256, git_oid}]. Skips a file already queued or running for the same dest."""
+    import quarantine
     now = time.time()
     added = 0
+    disposed = [it for it in items if quarantine.is_disposed(it.get("sha256"))]
+    if disposed:       # disposed of as malware on the Safety tab: never downloaded again
+        LOG.add(f"{repo}: not queued, disposed of as malware: " + ", ".join(it["path"] for it in disposed[:5])
+                + (f" and {len(disposed) - 5} more" if len(disposed) > 5 else ""))
+        items = [it for it in items if it not in disposed]
     with _lock, _db() as con:
         for it in items:
             busy = con.execute("SELECT 1 FROM jobs WHERE dest=? AND status IN ('queued','running')", (it["dest"],)).fetchone()

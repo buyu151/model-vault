@@ -350,7 +350,11 @@ def listing():
     off = set(cfg["off"])
     out = []
     for s in SOURCES:
-        vers = idx.get(s["id"], [])
+        vers = []
+        for v in idx.get(s["id"], []):          # files disposed of as malware stay in the index only
+            files = [f for f in v["files"] if not f.get("disposed")]
+            if files:
+                vers.append(dict(v, files=files))
         out.append(dict(s, versions=vers, on=s["id"] not in off, tab=TAB_OF.get(s["app"], s["app"]),
                         size=sum(f["size"] for v in vers for f in v["files"]), limit=limit_of(s["id"], cfg)))
     return out
@@ -377,7 +381,7 @@ def tabs(items):
 
 def safe_file(rel):
     """Absolute path of a kept installer, or None. Only files in the index are served (never staging files)."""
-    kept = {f["rel"] for vers in index().values() for v in vers for f in v.get("files", [])}
+    kept = {f["rel"] for vers in index().values() for v in vers for f in v.get("files", []) if not f.get("disposed")}
     if rel not in kept:
         return None
     base = os.path.realpath(root())
@@ -838,7 +842,7 @@ def _publish(src, version, got, tmp_dir, at=None):
             # forget files deleted by hand (and versions with none left); files still on disk stay listed
             pruned = []
             for v in idx.get(src["id"], []):
-                left = [f for f in v["files"] if os.path.isfile(os.path.join(root(), *f["rel"].split("/")))]
+                left = [f for f in v["files"] if f.get("disposed") or os.path.isfile(os.path.join(root(), *f["rel"].split("/")))]
                 if left:
                     pruned.append(dict(v, files=left, partial=v.get("partial") or len(left) < len(v["files"])))
             idx[src["id"]] = pruned
@@ -862,8 +866,11 @@ def check_one(src, http=None):
     """Fetch the latest of one source if it isn't kept yet. Returns a short result line."""
     http = http or _session()
     idx = index(strict=True)
-    kept = [v for v in idx.get(src["id"], [])          # a version with files deleted by hand doesn't count
-            if not v.get("partial") and all(os.path.isfile(os.path.join(root(), *f["rel"].split("/"))) for f in v["files"])]
+    # a version with files deleted by hand doesn't count; one disposed of as malware (Safety tab) does, so it
+    # isn't downloaded again
+    kept = [v for v in idx.get(src["id"], [])
+            if not v.get("partial") and all(f.get("disposed") or os.path.isfile(os.path.join(root(), *f["rel"].split("/")))
+                                            for f in v["files"])]
     if src.get("keep"):
         lines = []
         n = limit_of(src["id"])
@@ -900,6 +907,9 @@ def _fetch(src, http, kept, version, files, known):
     if version and any(_same_version(v["version"], version) and (not v.get("imported") or len(v["files"]) >= len(files))
                        for v in kept):
         return f"{src['app']} {src['os']}: {version} already kept"
+    bad = _disposed(known)
+    if bad:
+        return f"{src['app']} {src['os']}: {version} not downloaded: {bad}"
     if known and all(known):
         # GitHub gives each file's SHA-256: a new tag with the same bytes isn't downloaded again
         same = next((v for v in kept if sorted(f["sha256"] for f in v["files"]) == sorted(known)), None)
@@ -919,6 +929,9 @@ def _fetch(src, http, kept, version, files, known):
             # no tag, or the file changed between HEAD and GET: name it after what was really downloaded
             # (or by date if its name has no version)
             version = got_version
+        bad = _disposed([g["sha256"] for g in got])
+        if bad:
+            return f"{src['app']} {src['os']}: {version or got[0]['name']} not kept: {bad}"
         shas = sorted(g["sha256"] for g in got)
         same = next((v for v in kept if sorted(f["sha256"] for f in v["files"]) == shas), None)
         if same:
@@ -935,6 +948,33 @@ def _fetch(src, http, kept, version, files, known):
             os.rmdir(tmp_dir)
         except OSError:
             pass
+
+
+def _disposed(shas):
+    """Why one of these SHA-256s must not be kept (disposed of as malware on the Safety tab), or None."""
+    import quarantine
+    for sha in shas or []:
+        d = quarantine.is_disposed(sha)
+        if d:
+            return f"the same file ({d['path']}) was disposed of as malware on {time.strftime('%Y-%m-%d', time.localtime(d['at']))}"
+    return None
+
+
+def mark_disposed(rel):
+    """rel (inside installers/) was disposed of as malware: keep its index entry, marked, so the check doesn't
+    download that version again, but leave it off the page."""
+    with _lock:
+        idx = index(strict=True)
+        hit = False
+        for vers in idx.values():
+            for v in vers:
+                for f in v.get("files", []):
+                    if f.get("rel") == rel:
+                        f["disposed"] = time.time()
+                        hit = True
+        if hit:
+            _save_index(idx)
+    return hit
 
 
 def _imported_path():

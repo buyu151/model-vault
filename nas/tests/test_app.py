@@ -4698,6 +4698,121 @@ def test_scan_pauses_while_nas_busy(monkeypatch):
     os.remove(f)
 
 
+class _VTResp:
+    def __init__(self, code, data=None):
+        self.status_code, self._data = code, data or {}
+        self.ok = 200 <= code < 300
+
+    def json(self):
+        return self._data
+
+
+def test_quarantine_virustotal_lookup_and_safely_dispose(c, monkeypatch, tmp_path):
+    import hashlib as _hl
+    import quarantine
+    inst = os.path.join(M, "installers")
+    os.makedirs(inst, exist_ok=True)
+    bad, other = os.path.join(inst, "vt-bad-1.0.exe"), os.path.join(inst, "vt-fp-1.0.exe")
+    open(bad, "wb").write(b"MZ" + EICAR + b" one")
+    open(other, "wb").write(b"MZ" + EICAR + b" two")
+    open(bad + ".sha256", "w").write("x  vt-bad-1.0.exe\n")
+    assert scanner.start(only=["installers/vt-bad-1.0.exe", "installers/vt-fp-1.0.exe"])
+    wait_for(lambda: not scanner.running(), timeout=30)
+    rb, ro = "installers/vt-bad-1.0.exe", "installers/vt-fp-1.0.exe"
+    assert {rb, ro} <= set(quarantine.quarantined())
+    sha_b = _hl.sha256(open(bad, "rb").read()).hexdigest()
+    sha_o = _hl.sha256(open(other, "rb").read()).hexdigest()
+    # no key: the SHA-256 is still worked out (for the link), nothing is sent
+    calls = []
+
+    def fake_get(url, headers=None, timeout=None):
+        calls.append((url, headers.get("x-apikey")))
+        sha = url.rsplit("/", 1)[1]
+        if sha == sha_b:
+            return _VTResp(200, {"data": {"attributes": {
+                "last_analysis_stats": {"malicious": 41, "suspicious": 2, "undetected": 20, "harmless": 0, "timeout": 3},
+                "meaningful_name": "vt-bad.exe"}}})
+        return _VTResp(200, {"data": {"attributes": {
+            "last_analysis_stats": {"malicious": 0, "suspicious": 0, "undetected": 69},
+            "signature_info": {"verified": "Signed", "signers": "Example Corp; DigiCert"}}}})
+    monkeypatch.setattr(quarantine.requests, "get", fake_get)
+    monkeypatch.delenv("VIRUSTOTAL_API_KEY", raising=False)
+    quarantine.clear_key()
+    assert quarantine.check_once([rb, ro], sleep=lambda s: None) == 0 and not calls
+    vt = quarantine.results()
+    assert vt[rb]["sha256"] == sha_b and vt[rb]["link"].endswith(sha_b) and vt[rb]["checked"] is None
+    page = c.get("/library").data
+    assert b"Add a VirusTotal API key below" in page and sha_b.encode() in page and b"Safely dispose" in page
+    # a key: saved from the page (bad ones refused), then each file is looked up, spaced out
+    r = c.post("/library/scan/virustotal", data={"csrf": c.token, "key": "nope"}, follow_redirects=True)
+    assert b"doesn&#39;t look like a VirusTotal API key" in r.data
+    key = "ab" * 32
+    c.post("/library/scan/virustotal", data={"csrf": c.token, "key": key, "action": "save"})
+    assert quarantine.key() == key and quarantine.key_info()["tail"] == key[-4:]
+    naps = []
+    assert quarantine.check_once([rb, ro], sleep=naps.append) == 2 and naps == [quarantine.SPACING]
+    assert all(k == key for _u, k in calls)
+    vt = quarantine.results()
+    assert (vt[rb]["state"], vt[rb]["malicious"], vt[rb]["engines"]) == ("found", 41, 63)
+    assert (vt[ro]["malicious"], vt[ro]["signed"], vt[ro]["signer"]) == (0, "Signed", "Example Corp")
+    assert quarantine.check_once([rb, ro]) == 0              # fresh answers aren't asked for again
+    page = c.get("/library").data
+    assert b"VirusTotal: 41 of 63 flag it" in page and b"VirusTotal: 0 of 69 flag it" in page and b"Signed by Example Corp" in page
+    assert any("VirusTotal: 0 of 69 engines flag it; signed by Example Corp" in l for l in scanner.LOG.lines(20))
+    # never seen by VirusTotal; a refused key stops lookups until a new key is saved
+    monkeypatch.setattr(quarantine.requests, "get", lambda *a, **k: _VTResp(404))
+    assert quarantine.check_once([ro], force=True) == 1 and quarantine.results()[ro]["state"] == "unknown"
+    monkeypatch.setattr(quarantine.requests, "get", lambda *a, **k: _VTResp(401))
+    quarantine.check_once([ro], force=True)
+    assert "refused the API key" in quarantine.key_info()["error"]
+    assert quarantine.check_once([ro], force=True) == 0
+    quarantine.save_key(key)
+    assert quarantine.key_info()["error"] is None
+    monkeypatch.setattr(quarantine.requests, "get", lambda *a, **k: _VTResp(429))
+    assert quarantine.check_once([ro], force=True) == 0 and quarantine.status()["limited"]
+    assert quarantine.check_once([ro], force=True) == 0          # waits an hour before asking again
+    quarantine._state["limited_until"] = 0.0
+    # Safely dispose: the code is needed, the file and its .sha256 go, its SHA-256 is remembered
+    p = c.get("/library/scan/dispose", query_string={"path": rb}).get_json()
+    assert p["ok"] and "41 of 63" in p["message"] and "not into the recycle bin" in p["message"]
+    code = p["message"].rsplit(" ", 1)[1]
+    c.post("/library/scan/dispose", data={"csrf": c.token, "path": rb, "code": "WRONG"})
+    assert os.path.exists(bad)
+    p = c.get("/library/scan/dispose", query_string={"path": rb}).get_json()
+    code = p["message"].rsplit(" ", 1)[1]
+    r = c.post("/library/scan/dispose", data={"csrf": c.token, "path": rb, "code": code}, follow_redirects=True)
+    assert b"Disposed of installers/vt-bad-1.0.exe" in r.data
+    assert not os.path.exists(bad) and not os.path.exists(bad + ".sha256")
+    assert quarantine.is_disposed(sha_b)["path"] == rb and quarantine.is_disposed("sha256:" + sha_b.upper())
+    assert rb not in scanner.results() and rb not in quarantine.results()
+    # a Hugging Face download (Queue missing files, Download again) of the same bytes is never queued again
+    n = jobs.add("t", "org/vt", "main", [{"path": "x.bin", "dest": os.path.join(M, "HuggingFace", "org", "vt", "x.bin"),
+                                          "size": 5, "sha256": sha_b}], "fix")
+    assert n == 0 and any("not queued, disposed of as malware: x.bin" in l for l in jobs.LOG.lines(5))
+    import completeness
+    assert completeness._fix("org/vt", {"x.bin": {"size": 5, "sha256": sha_b}}, [("x.bin", "x.bin")], False) is None
+    # hashing for Safely dispose never waits for a busy NAS (it runs in the web request)
+    monkeypatch.setattr(quarantine.nasload, "wait_quiet", lambda *a, **k: (_ for _ in ()).throw(AssertionError("waited")))
+    assert quarantine._hash(ro, os.stat(other), wait=False) == sha_o
+    assert not c.get("/library/scan/dispose", query_string={"path": "LM_Studio/clean.gguf"}).get_json()["ok"]
+    # an installer disposed of stays in the index (so that version isn't fetched again) but off the page
+    import installers
+    idx = installers.index()
+    idx["vt-test"] = [{"version": "1.0", "at": 1, "files": [{"name": "vt-fp-1.0.exe", "rel": "vt-fp-1.0.exe", "size": 1, "sha256": sha_o}]}]
+    installers._save_index(idx)
+    assert installers.mark_disposed("vt-fp-1.0.exe")
+    assert installers.index()["vt-test"][0]["files"][0]["disposed"]
+    assert installers._disposed([sha_b]).startswith("the same file (installers/vt-bad-1.0.exe)")
+    assert installers._disposed([sha_o]) is None
+    idx = installers.index()
+    del idx["vt-test"]
+    installers._save_index(idx)
+    os.remove(other)
+    scanner.forget([other])
+    quarantine.forget([other])
+    quarantine.clear_key()
+
+
 # ---------- Offline kit ----------
 def _offline_server(port, served):
     """Fake Kiwix mirror, Ubuntu releases, NVIDIA redist folders and VS Code Marketplace."""
