@@ -2098,6 +2098,13 @@ def _readiness(sm):
     ])
 
 
+def _offline_auto_note(cfg):
+    nxt = offline.next_auto(cfg)
+    if cfg["auto"] and nxt:
+        return "Next " + (fmt_ts(int(nxt)) if cfg["last_auto"] else "within 10 minutes") + "."
+    return "Only when you press Get everything now (or Get now on a tab)."
+
+
 def _offline_ctx():
     cfg = offline.settings()
     sm = offline.summary(cfg)
@@ -2107,7 +2114,8 @@ def _offline_ctx():
                 books=offline.BOOKS, book_names=[b[0] for b in offline.BOOKS], ubuntu_kinds=offline.UBUNTU_KINDS,
                 nv_platforms=offline.NV_PLATFORMS, pythons=offline.PYTHONS, wheel_systems=offline.WHEEL_SYSTEMS,
                 cuda_choices=offline.CUDA_CHOICES, wheel_sets=offline.WHEEL_SETS, comfy_nodes=offline.COMFY_NODES, comfy_have=len(known & on_list),
-                starter=offline.STARTER, targets=TARGETS, next_auto=offline.next_auto(cfg), min_free=offline.MIN_FREE,
+                starter=offline.STARTER, targets=TARGETS, next_auto=offline.next_auto(cfg), auto_note=_offline_auto_note(cfg),
+                min_free=offline.MIN_FREE,
                 disk=disk(), ready=_readiness(sm))
 
 
@@ -2363,11 +2371,24 @@ def offline_settings():
             keep(s, "vscode")
             if bad:
                 msgs.append("Not extension ids (publisher.name), left out: " + ", ".join(bad[:10]))
+    bad_file = "The Offline kit settings (data/offline.json) couldn't be read. Nothing was changed; fix or remove the file."
+    if request.headers.get("X-Requested-With") == "fetch":     # the main row saves in place as soon as a box changes
+        if what != "main":
+            return jsonify(ok=False, error="Unknown setting."), 400
+        try:
+            was = offline.settings(strict=True)["auto"]
+            offline.update_settings(ch)
+        except ValueError:
+            return jsonify(ok=False, error=bad_file), 500
+        cfg = offline.settings()
+        if cfg["auto"] != was:
+            offline.LOG.add("Looking for new versions by itself: " + (f"on, every {cfg['every_days']} days." if cfg["auto"] else "off."))
+        return jsonify(ok=True, auto=cfg["auto"], next=_offline_auto_note(cfg))
     try:
         offline.update_settings(ch)
         flash("Saved." + (" " + " ".join(msgs) if msgs else ""))
     except ValueError:
-        flash("The Offline kit settings (data/offline.json) couldn't be read. Nothing was changed; fix or remove the file.")
+        flash(bad_file)
     anchor = {"kiwix": "kiwix", "ubuntu": "os", "nvidia": "nvidia", "vscode": "vscode", "wheels": "wheels",
               "docker": "docker"}.get(what, "")
     return redirect(url_for("offline_page") + ("#" + anchor if anchor else ""))
