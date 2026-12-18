@@ -3665,6 +3665,82 @@ def test_repos_no_step_hangs_silently(monkeypatch, tmp_path):
     assert sum("The app restarted" in x for x in repos.LOG.lines(5)) == 1
 
 
+def test_installers_keep_for_all(c, monkeypatch):
+    import re as _re
+    import installers
+    srcs = [{"id": f"all-{k}", "app": f"All {k.upper()}", "os": "Linux", "kind": "url", "url": "http://x/t"} for k in "abc"]
+    monkeypatch.setattr(installers, "SOURCES", installers.SOURCES + srcs)
+
+    def add(src, v, at, size=1000):
+        tmp = os.path.join(M, "installers", src["app"].replace(" ", "_"), "Linux", ".incoming")
+        os.makedirs(tmp, exist_ok=True)
+        part = os.path.join(tmp, f"t-{v}.bin.part")
+        open(part, "wb").write(b"x" * size)
+        installers._publish(src, v, [{"name": f"t-{v}.bin", "part": part, "size": size, "sha256": v * 8, "url": None}], tmp, at=at)
+
+    for src in srcs:
+        for i in range(1, 5):
+            add(src, f"2.{i}", 2000 + i)
+    vers = lambda sid: [v["version"] for v in installers.index()[sid]]
+    try:
+        # all-c has its own setting (every version), so the setting for all leaves it alone
+        r = c.post("/installers/limit", data={"csrf": c.token, "id": "all-c", "keep": "all"},
+                   headers={"X-Requested-With": "fetch"}).get_json()
+        assert r["ok"] and installers.own_limit("all-c") is None and installers.own_limit("all-a") == "default"
+        page = c.get("/installers").data.decode()
+        assert 'id="kall"' in page and "Keep for all installers" in page and "as for all (every version)" in page
+
+        p = c.get("/installers/limit-all?keep=2&override=0").get_json()
+        mine = {e["id"]: e for e in p["installers"] if e["id"].startswith("all-")}
+        assert p["ok"] and p["code_needed"] and set(mine) == {"all-a", "all-b"}
+        assert mine["all-a"]["versions"] == ["2.2", "2.1"] and mine["all-a"]["files"] == 2
+        assert "with their own setting keep it" in p["message"]
+        code = _re.search(r"type ([A-Z0-9]{5})\.", p["message"]).group(1)
+        assert vers("all-a") == ["2.4", "2.3", "2.2", "2.1"]          # nothing deleted by the preview
+        # no code, a wrong code or a stale plan delete nothing
+        for data in ({"code": ""}, {"code": "ZZZZZ"}, {"code": code, "plan": "nope"}):
+            d = dict({"csrf": c.token, "keep": "2", "override": "0", "plan": p["plan"]}, **data)
+            r = c.post("/installers/limit-all", data=d, headers={"X-Requested-With": "fetch"}).get_json()
+            assert not r["ok"] and len(vers("all-a")) == 4 and installers.settings()["keep_all"] is None
+        r = c.post("/installers/limit-all", data={"csrf": c.token, "keep": "2", "override": "0", "plan": p["plan"], "code": code},
+                   headers={"X-Requested-With": "fetch"}).get_json()
+        assert r["ok"] and "Deleted" in r["message"], r
+        assert vers("all-a") == ["2.4", "2.3"] and vers("all-b") == ["2.4", "2.3"] and len(vers("all-c")) == 4
+        assert installers.settings()["keep_all"] == 2 and installers.limit_of("all-a") == 2
+        assert not os.path.exists(os.path.join(M, "installers", "All_A", "Linux", "2.1"))
+        # the code works once
+        r = c.post("/installers/limit-all", data={"csrf": c.token, "keep": "1", "override": "0", "plan": p["plan"], "code": code},
+                   headers={"X-Requested-With": "fetch"}).get_json()
+        assert not r["ok"] and installers.settings()["keep_all"] == 2
+        page = c.get("/installers").data.decode()
+        assert "as for all (newest 2)" in page and "(setting for all installers)" in page
+
+        # a new version: the oldest goes by itself for installers following the setting for all
+        add(srcs[0], "2.5", 2005)
+        installers.apply_limits()
+        assert vers("all-a") == ["2.5", "2.4"]
+        # an installer can go back to following the setting for all (with the usual preview)
+        pv = c.get("/installers/limit?id=all-c&keep=default").get_json()
+        assert pv["files"] == 2 and "setting for all installers" in pv["message"]
+        r = c.post("/installers/limit", data={"csrf": c.token, "id": "all-c", "keep": "default", "plan": pv["plan"]},
+                   headers={"X-Requested-With": "fetch"}).get_json()
+        assert r["ok"] and vers("all-c") == ["2.4", "2.3"] and installers.own_limit("all-c") == "default"
+
+        # override: own settings are dropped too; raising the number deletes nothing and needs no code
+        installers.set_limit("all-b", 1, installers.limit_preview("all-b", 1)["plan"])
+        p = c.get("/installers/limit-all?keep=all&override=1").get_json()
+        assert p["ok"] and not p["code_needed"] and p["files"] == 0 and "nothing is deleted" in p["message"]
+        r = c.post("/installers/limit-all", data={"csrf": c.token, "keep": "all", "override": "1", "plan": p["plan"]},
+                   headers={"X-Requested-With": "fetch"}).get_json()
+        assert r["ok"] and installers.settings()["keep_all"] is None and installers.settings()["keep"] == {}
+        assert installers.limit_of("all-b") is None
+        # bad numbers are refused
+        assert c.get("/installers/limit-all?keep=0").status_code == 400
+        assert c.get("/installers/limit-all?keep=x").status_code == 400
+    finally:
+        installers.update_settings(lambda s: s.update(keep_all=None, keep={}))
+
+
 def test_installer_sizes_and_keep_newest_n(c, monkeypatch):
     import installers
     src = {"id": "limit-test", "app": "Limit Test", "os": "Windows", "kind": "url", "url": "http://x/t"}
@@ -3692,7 +3768,7 @@ def test_installer_sizes_and_keep_newest_n(c, monkeypatch):
     # sizes: per installer, per tab and in total
     page = c.get("/installers").data.decode()
     assert "15.1 KB" in page or "15 KB" in page          # 1+2+3+4+5 KB + 500 B for Limit Test
-    assert "Installers use" in page and 'class="ikeep"' in page and "Keeps every version." in page
+    assert "Installers use" in page and 'class="ikeep"' in page and "Keeps every version" in page
     items = installers.listing()
     assert installers.totals(items)["size"] == sum(i["size"] for i in items) and installers.totals(items)["versions"] >= 6
 

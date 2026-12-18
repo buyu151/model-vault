@@ -1670,21 +1670,30 @@ def installers_page():
                            choices=installers.LIMIT_CHOICES)
 
 
-def _limit_arg(v):
-    """"all" or empty = every version; else a whole number (bad input raises LimitError)."""
+def _limit_arg(v, follow_ok=False):
+    """"all" or empty = every version; "default" (follow_ok) = as set for all installers; else a whole number
+    (bad input raises LimitError). Returns (n, follow)."""
     v = (v or "").strip().lower()
+    if follow_ok and v == "default":
+        return None, True
     if v in ("", "all"):
-        return None
+        return None, False
     if not v.isdigit():
         raise installers.LimitError("Keep must be a number from 1 to 999, or every version.")
-    return int(v)
+    return int(v), False
+
+
+def _keep_words(n):
+    return f"the newest {n}" if n else "every version"
 
 
 @app.get("/installers/limit")
 @login_required
 def installers_limit_preview():
     try:
-        sid, n = request.args.get("id") or "", _limit_arg(request.args.get("keep"))
+        sid, (n, follow) = request.args.get("id") or "", _limit_arg(request.args.get("keep"), True)
+        if follow:
+            n = installers.settings()["keep_all"]
         p = installers.limit_preview(sid, n)
     except installers.LimitError as e:
         return jsonify(ok=False, message=str(e)), 400
@@ -1692,7 +1701,9 @@ def installers_limit_preview():
     name = f"{src['app']} {src['os']}"
     if p["files"]:
         vs = ", ".join(p["versions"][:6]) + (f" and {len(p['versions']) - 6} more" if len(p["versions"]) > 6 else "")
-        msg = (f"Keep only the newest {n} version(s) of {name}? This deletes {len(p['versions'])} older version(s) "
+        msg = (f"Keep only the newest {n} version(s) of {name}"
+               + (" (the setting for all installers)" if follow else "")
+               + f"? This deletes {len(p['versions'])} older version(s) "
                f"({vs}), {p['files']} file(s), {fmt_size(p['bytes'])}, from the NAS now, and from now on the oldest "
                "goes each time a new version is kept. This can't be undone.")
     else:
@@ -1705,14 +1716,16 @@ def installers_limit_preview():
 def installers_limit():
     fetch = request.headers.get("X-Requested-With") == "fetch"
     try:
-        sid, n = request.form.get("id") or "", _limit_arg(request.form.get("keep"))
-        gone = installers.set_limit(sid, n, request.form.get("plan") or None)
+        sid, (n, follow) = request.form.get("id") or "", _limit_arg(request.form.get("keep"), True)
+        gone = installers.set_limit(sid, n, request.form.get("plan") or None, follow=follow)
+        if follow:
+            n = installers.settings()["keep_all"]
         if gone["files"]:
             stuck = len(installers.index().get(sid, [])) > n
             msg = (f"Saved. Deleted {gone['versions']} older version(s), {fmt_size(gone['bytes'])}."
                    + (" Some files couldn't be deleted; the next check tries again." if stuck else ""))
         else:
-            msg = f"Saved: keeps the newest {n}." if n else "Saved: keeps every version."
+            msg = f"Saved: keeps {_keep_words(n)}" + (", as set for all installers." if follow else ".")
         ok = True
     except installers.LimitError as e:
         msg, ok = str(e), False
@@ -1723,6 +1736,73 @@ def installers_limit():
         it = next((x for x in items if x["id"] == request.form.get("id")), None)
         return jsonify(ok=ok, message=msg, size=fmt_size(it["size"]) if it else "",
                        versions=len(it["versions"]) if it else 0, total=fmt_size(installers.totals(items)["size"]))
+    flash(msg)
+    return redirect(url_for("installers_page"))
+
+
+def _all_code_key(p):
+    return ("installers-keep-all", p["keep"], p["override"], p["plan"])
+
+
+@app.get("/installers/limit-all")
+@login_required
+def installers_limit_all_preview():
+    """Preview of Keep for all installers: what each installer would lose, the totals, and (if anything is
+    deleted) a one-time code to type back."""
+    try:
+        n, _f = _limit_arg(request.args.get("keep"))
+        p = installers.all_preview(n, request.args.get("override") == "1")
+    except installers.LimitError as e:
+        return jsonify(ok=False, message=str(e)), 400
+    except ValueError:
+        return jsonify(ok=False, message="The installer settings file couldn't be read. Press Save above to fix it, "
+                                         "then try again."), 400
+    who = "every installer" if p["override"] else "every installer without its own setting"
+    if p["files"]:
+        code = delcode.issue(_all_code_key(p))
+        msg = (f"Keeping {_keep_words(n)} of {who} deletes {p['versions']} older version(s) of "
+               f"{len(p['installers'])} installer(s), {p['files']} file(s), {fmt_size(p['bytes'])}, from the NAS now. "
+               "From then on the oldest goes each time a new version is kept. This can't be undone. "
+               f"To go ahead, type {code}.")
+    else:
+        code = ""
+        msg = (f"Keep {_keep_words(n)} of {who}: nothing is deleted now"
+               + (" (none has more versions than that)." if n else ".")
+               + ("" if p["changes"] else " Nothing changes."))
+    if not p["override"] and p["own"]:
+        msg += f" {p['own']} installer(s) with their own setting keep it."
+    items = [dict(e, size=fmt_size(e["bytes"])) for e in sorted(p["installers"], key=lambda e: -e["bytes"])]
+    return jsonify(ok=True, message=msg, files=p["files"], versions=p["versions"], bytes=p["bytes"],
+                   size=fmt_size(p["bytes"]), installers=items, plan=p["plan"], code_needed=bool(code))
+
+
+@app.post("/installers/limit-all")
+@login_required
+def installers_limit_all():
+    fetch = request.headers.get("X-Requested-With") == "fetch"
+    try:
+        n, _f = _limit_arg(request.form.get("keep"))
+        override = request.form.get("override") == "1"
+        p = installers.all_preview(n, override)
+        if p["files"]:
+            if request.form.get("plan") != p["plan"]:
+                raise installers.LimitError("What would be deleted changed since you looked (a check ran or a setting "
+                                            "changed). Nothing was deleted; press Preview again to see what goes.")
+            if not delcode.take(_all_code_key(p), request.form.get("code")):
+                raise installers.LimitError("That isn't the code shown (or it ran out after 5 minutes or 5 tries). "
+                                            "Nothing was deleted; press Preview again for a new code.")
+        gone = installers.set_all(n, override, request.form.get("plan") or None)
+        msg = (f"Saved: all installers{'' if override else ' without their own setting'} keep {_keep_words(n)}."
+               + (f" Deleted {gone['versions']} older version(s) of {gone['installers']} installer(s), "
+                  f"{fmt_size(gone['bytes'])}." if gone["files"] else "")
+               + (" Some files couldn't be deleted; the next check tries again." if gone["files"] < p["files"] else ""))
+        ok = True
+    except installers.LimitError as e:
+        msg, ok = str(e), False
+    except ValueError:
+        msg, ok = "The installer settings file couldn't be read. Press Save above to fix it, then try again.", False
+    if fetch:
+        return jsonify(ok=ok, message=msg)
     flash(msg)
     return redirect(url_for("installers_page"))
 
@@ -1753,7 +1833,7 @@ def installers_settings():
         flash("Saved.")
     except ValueError:      # the file was unreadable: what you just saved replaces it
         with installers._settings_lock:
-            installers.save_settings({"auto": auto, "last_auto": 0, "off": off})
+            installers.save_settings({"auto": auto, "last_auto": 0, "off": off})     # Keep settings start over
         flash("The settings file couldn't be read, so it was replaced with what you just saved.")
     return redirect(url_for("installers_page"))
 
