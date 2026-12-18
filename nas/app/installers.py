@@ -18,7 +18,7 @@ import shutil
 import struct
 import threading
 import time
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 from xml.etree import ElementTree
 
 import requests
@@ -36,6 +36,7 @@ NVIDIA_LINUX = os.environ.get("NVIDIA_LINUX", "https://download.nvidia.com/XFree
 NVIDIA_WIN_LOOKUP = os.environ.get(
     "NVIDIA_WIN_LOOKUP", "https://gfwsl.geforce.com/services_toolkit/services/com/nvidia/services/AjaxDriverService.php"
     "?func=DriverManualLookup&psid=120&pfid=929&osID=57&languageCode=1033&isWHQL=1&dch=1&sort1=0&numberOfResults=1")
+PYTHON_FTP = os.environ.get("PYTHON_FTP", "https://www.python.org/ftp/python").rstrip("/")
 GIT_KERNEL = os.environ.get("GIT_KERNEL", "https://mirrors.edge.kernel.org/pub/software/scm/git")
 UA = "ai-models-nas-sync/1.0"
 CHUNK = 4 * 1024 * 1024
@@ -141,6 +142,35 @@ SOURCES = [
     {"id": "git-lfs-linux", "app": "Git LFS", "os": "Linux", "kind": "github", "repo": "git-lfs/git-lfs", "keep": 4,
      "tag_re": r"^v\d", "assets": [r"^git-lfs-linux-amd64-v[\d.]+\.tar\.gz$"],
      "note": "amd64 (.tar.gz). Install: tar xzf <file>, then sudo ./git-lfs-*/install.sh"},
+    # VS Code, so the extensions kept on the Offline kit page have something to go into
+    {"id": "vscode-win", "app": "VS Code", "os": "Windows", "kind": "url",
+     "url": "https://update.code.visualstudio.com/latest/win32-x64-user/stable", "note": "User installer (.exe)"},
+    {"id": "vscode-win-zip", "app": "VS Code", "os": "Windows zip", "kind": "url",
+     "url": "https://update.code.visualstudio.com/latest/win32-x64-archive/stable", "note": "Portable (.zip, no install needed)"},
+    {"id": "vscode-linux", "app": "VS Code", "os": "Linux", "kind": "url",
+     "url": "https://update.code.visualstudio.com/latest/linux-deb-x64/stable", "note": "amd64 .deb. Install: sudo apt install ./<file>"},
+    # Kiwix, to read the offline Wikipedia, Stack Overflow ... kept on the Offline kit page
+    {"id": "kiwix-win", "app": "Kiwix", "os": "Windows", "kind": "listing", "url": "https://download.kiwix.org/release/kiwix-desktop/",
+     "pattern": r"^kiwix-desktop_windows_x64_(\d+(?:\.\d+)+)\.zip$", "note": "Kiwix desktop app (.zip). Unzip and run kiwix-desktop.exe"},
+    {"id": "kiwix-tools-linux", "app": "Kiwix", "os": "Linux", "kind": "listing", "url": "https://download.kiwix.org/release/kiwix-tools/",
+     "pattern": r"^kiwix-tools_linux-x86_64-(\d+(?:\.\d+)+)\.tar\.gz$",
+     "note": "kiwix-serve and tools (.tar.gz): kiwix-serve --port 8090 *.zim serves them to a browser"},
+    # Rufus: makes a bootable USB stick from the Windows or Ubuntu ISO kept on the Offline kit page, with no internet.
+    # Its options can also drop Windows 11's Microsoft-account and TPM demands, for an install with no network at all
+    {"id": "rufus-win", "app": "Rufus", "os": "Windows", "kind": "github", "repo": "pbatard/rufus",
+     "assets": [r"^rufus-\d+(\.\d+)+\.exe$", r"^rufus-\d+(\.\d+)+p\.exe$"], "need": 1,
+     "note": "USB stick maker (.exe, and the portable p.exe). Pick the ISO from Local_AI_models\\offline\\os"},
+    # 7-Zip opens ComfyUI's portable .7z and most archives here
+    {"id": "7zip-win", "app": "7-Zip", "os": "Windows", "kind": "github", "repo": "ip7z/7zip",
+     "assets": [r"^7z\d+-x64\.exe$"], "note": "Installer (.exe). Opens the ComfyUI portable .7z"},
+    # Python itself, for the wheels kept on the Offline kit page (python.org's Windows installers; Ubuntu has Python)
+    {"id": "python312-win", "app": "Python", "os": "Windows 3.12", "kind": "python-org", "series": "3.12",
+     "note": "python.org installer (.exe). 3.12 is what ComfyUI and most AI tools expect"},
+    {"id": "python313-win", "app": "Python", "os": "Windows 3.13", "kind": "python-org", "series": "3.13",
+     "note": "python.org installer (.exe)"},
+    # Microsoft's C++ runtime: PyTorch and many Windows AI apps need it and would otherwise download it
+    {"id": "vcredist-win", "app": "VC++ runtime", "os": "Windows", "kind": "url",
+     "url": "https://aka.ms/vs/17/release/vc_redist.x64.exe", "note": "Microsoft Visual C++ Redistributable x64 (.exe)"},
     # this project's own PC app, as saved by the PC app; no online check
     {"id": "nas-sync-pc", "app": "AI Models NAS Sync (PC app)", "os": "Windows", "kind": "local",
      "note": "This project's PC app (.zip), kept from the installers folder"},
@@ -155,7 +185,7 @@ SOURCES = [
 IMPORT_RULES = [
     (r"^LM-Studio-.*\.exe$", "lmstudio-win"), (r"^LM-Studio-.*\.AppImage$", "lmstudio-linux"),
     (r"^Bionic-.*\.exe$", "bionic-win"), (r"^Bionic-.*\.AppImage$", "bionic-linux"),
-    (r"^OllamaSetup.*\.exe$", "ollama-win"), (r"^ollama-linux-amd64.*\.(tar\.zst|tgz)$", "ollama-linux"),
+    (r"^VSCodeUserSetup-.*\.exe$", "vscode-win"), (r"^OllamaSetup.*\.exe$", "ollama-win"), (r"^ollama-linux-amd64.*\.(tar\.zst|tgz)$", "ollama-linux"),
     (r"^ComfyUI.*\.7z$", "comfy-portable-win"), (r"^Comfy.*\.exe$", "comfy-desktop-win"),
     (r"^Cline_.*\.exe$", "cline-desktop-win"), (r"^Cline_.*\.deb$", "cline-desktop-linux"),
     (r"^cline-.*\.vsix$", "cline-vscode"),
@@ -310,7 +340,7 @@ TAB_OF = {"LM Studio Bionic": "Bionic", "Cline Desktop": "Cline", "Cline CLI": "
           "OpenCode Desktop": "OpenCode", "Hermes Desktop": "Hermes", "Hermes Agent": "Hermes",
           "AI Models NAS Sync (PC app)": "NAS Sync PC app", "Other installers": "Other",
           "nvdriver": "nvdriver (experimental)",
-          "Git LFS": "Git"}
+          "Git LFS": "Git", "7-Zip": "Tools", "VC++ runtime": "Tools", "Rufus": "Rufus (USB stick)"}
 
 
 def listing():
@@ -702,6 +732,34 @@ def _latest(src, http):
         if scheme not in ("https", urlparse(src["url"]).scheme) or not urlparse(uri).netloc or not re.fullmatch(r"\d+(\.\d+){1,3}", ver):
             raise RuntimeError("appinstaller: no package link or version in the feed")
         return ver, [(None, uri)], [None]
+    if src["kind"] == "python-org":
+        # python.org/ftp/python/<x.y.z>/python-<x.y.z>-amd64.exe; late patch releases of an older series are source
+        # only, so take the newest release folder that has a Windows installer
+        r = http.get(PYTHON_FTP + "/", timeout=30)
+        r.raise_for_status()
+        rx = re.compile(r"^" + re.escape(src["series"]) + r"\.\d+$")
+        vers = sorted({h.rstrip("/").rsplit("/", 1)[-1] for h in re.findall(r'href="([^"?#]+)"', r.text)
+                       if rx.match(h.rstrip("/").rsplit("/", 1)[-1])}, key=_vkey, reverse=True)
+        for v in vers[:12]:
+            url = f"{PYTHON_FTP}/{v}/python-{v}-amd64.exe"
+            h = http.head(url, timeout=30, allow_redirects=True)
+            if h.ok:
+                return v, [(f"python-{v}-amd64.exe", url)], [None]
+        raise RuntimeError(f"python.org: no Windows installer for Python {src['series']}")
+    if src["kind"] == "listing":
+        # a web server's folder listing: the newest file whose name matches the pattern (version in group 1)
+        r = http.get(src["url"], timeout=30)
+        r.raise_for_status()
+        found = {}
+        for href in re.findall(r'href="([^"?#]+)"', r.text):
+            n = unquote(href.rsplit("/", 1)[-1])
+            m = re.match(src["pattern"], n)
+            if m:
+                found[m.group(1)] = n
+        if not found:
+            raise RuntimeError(f"no file matching {src['pattern']} in {src['url']}")
+        ver = max(found, key=_vkey)
+        return ver, [(found[ver], src["url"].rstrip("/") + "/" + quote(found[ver]))], [None]
     urls = src.get("urls") or [src["url"]]
     return None, [(None, u) for u in urls], [None] * len(urls)
 

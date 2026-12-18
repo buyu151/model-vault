@@ -30,6 +30,8 @@ The container is hardened: read-only root filesystem, all capabilities dropped, 
 
 **Limits:** ClamAV stops after an hour on one file (`MaxScanTime`) and reports the limit it hit (`AlertExceedsMax`), so the app shows **Partly scanned** instead of Clean. Non-model files over 64 MB (`CLAMAV_QUICK_MB` in the app's environment) wait for the deep scan that runs after each main pass.
 
+**Docker images for the Offline kit:** `compose.nas.yaml` also starts `docker-proxy` (`tecnativa/docker-socket-proxy`). It has the Docker socket read-only and lets through only GET requests to `/images` (`IMAGES=1`, `POST=0`), so the app can list images and export them (`docker save`) but can't start, stop, pull or delete anything. Not on the LAN; the app reaches it at `DOCKER_API=http://docker-proxy:2375`. To do without it, delete the `docker-proxy:` service and the `DOCKER_API` line; the Docker images tab then says it isn't set up.
+
 **Updating:** see Part 5 of the setup guide (back up `nas/data`, `git pull`, `docker compose up -d --build`).
 
 **HTTPS:** see "Optional extras" in the setup guide.

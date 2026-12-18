@@ -15,6 +15,8 @@ services:
       TZ: ${TZ:-UTC}
       CLAMAV_ADDRESS: clamav:3310       # the ClamAV container below (Library > Safety); remove to scan without ClamAV
       CLAMAV_MODELS_PATH: /models       # where ClamAV sees the archive: it reads files itself, no temporary copies
+      DOCKER_API: http://docker-proxy:2375   # Offline kit > Docker images, through the read-only proxy below
+    networks: [default, dockerapi]   # default: LAN and ClamAV; dockerapi: the docker-proxy below
     ports:
       - "${BIND_ADDRESS:-0.0.0.0}:${APP_PORT:-3104}:8080"
     volumes:
@@ -59,3 +61,27 @@ services:
       # Watchtower may update this one (the app stays excluded): 1.5_base only moves to 1.5.x patch releases,
       # and while it restarts, files that need ClamAV simply wait for the next scan. Signatures update by themselves.
       com.centurylinklabs.watchtower.enable: "true"
+
+  # Lets the app list the NAS's Docker images and save them (docker save) for the Offline kit, and nothing else:
+  # only GET requests to /images are let through, so it can't start, stop or change any container or image.
+  # Not published on the LAN: only the app talks to it.
+  docker-proxy:
+    # pinned (it holds the Docker socket): bump the tag and digest on purpose, never follow :latest
+    image: tecnativa/docker-socket-proxy:v0.5.0@sha256:1f5038b54f06c3e18422902cf00ba21803d1c97805aae032e5e6673d532d3459
+    container_name: ai-models-nas-sync-docker-proxy
+    restart: unless-stopped
+    environment:
+      IMAGES: 1       # list and export images
+      POST: 0         # read only: no create, delete, pull, start or stop
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    mem_limit: 128m
+    networks: [dockerapi]           # only the app can reach it (not ClamAV)
+    security_opt:
+      - no-new-privileges:true
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+
+networks:
+  dockerapi:
+    internal: true                  # the app <-> docker-proxy link: nothing else on it, no way out

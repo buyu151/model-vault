@@ -1,0 +1,216 @@
+{% extends "base.html" %}
+{% block title %}Offline kit · AI Models NAS Sync{% endblock %}
+{% block body %}
+{% macro run_button(part) %}<form method="post" action="{{ url_for('offline_run') }}#{{ 'os' if part == 'ubuntu' else part }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="small" name="part" value="{{ part }}" {{ 'disabled' if st.running }}>Get now</button></form>{% endmacro %}
+{% macro file_table(files) %}{% if files %}<table style="margin-top:10px"><thead><tr><th>File</th><th>Kept on</th><th class="num">Size</th></tr></thead><tbody>
+  {% for f in files %}<tr><td class="mono">{{ f.name }}{% if f.partial %} <span class="st partial">part downloaded</span>{% endif %}</td><td>{{ f.at|int|timestamp }}</td><td class="num">{{ f.size|size }}</td></tr>{% endfor %}
+  </tbody></table>{% else %}<p class="muted" style="margin:10px 0 0">Nothing there yet.</p>{% endif %}{% endmacro %}
+<div class="card">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">Offline kit</h2>
+    <span class="row" style="gap:8px">
+    {% if st.running %}<form method="post" action="{{ url_for('offline_stop') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="small">Stop</button></form>{% endif %}
+    <form method="post" action="{{ url_for('offline_run') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="primary" {{ 'disabled' if st.running }} title="Download everything ticked below that is missing or has a newer version. Big: the first run can be several hundred GB">Get everything now</button></form></span></div>
+  <p class="muted">Everything you'd need to set your AI machines up again <b>if the internet were gone tomorrow</b>, kept next to your models in <code>{{ 'offline' if standalone else 'Local_AI_models\\offline' }}</code>: offline Wikipedia and Stack Overflow, Ubuntu install media, NVIDIA's CUDA and cuDNN, Python packages (PyTorch, ComfyUI, vLLM, Unsloth){{ '' if standalone else ", the NAS's Docker images" }}, your VS Code extensions, your ComfyUI custom nodes and a starter pack of helper models. The app installers (with VS Code, Kiwix and the NVIDIA driver) are on the <a href="{{ url_for('installers_page') }}">Installers</a> page, and GitHub code on <a href="{{ url_for('repos_page') }}">Repos</a>.
+    Downloads <b>carry on where they stopped</b> after a pause or restart, wait while the {{ 'computer' if standalone else 'NAS' }} is busy, and keep {{ min_free|size }} free for models. An older version is deleted only once the newer one is complete and checked.</p>
+  <p style="margin:0 0 12px">The offline kit uses <b>{{ sm.total|size }}</b> <span class="muted">({{ disk.free|size }} free)</span></p>
+  {% if st.running %}<p id="oprog" style="margin:0 0 10px"><span class="st running">{{ st.part or 'Starting' }}</span> <span id="ofile" class="mono">{{ st.file or '' }}</span> <span id="opct" class="muted"></span> <span id="owait" class="warn">{{ ('Waiting: the NAS is busy (' ~ st.waiting ~ ')') if st.waiting else '' }}</span></p>{% endif %}
+  <form method="post" action="{{ url_for('offline_settings') }}" class="row" style="gap:14px;flex-wrap:wrap">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="what" value="main">
+    <label><input type="checkbox" name="auto" {{ 'checked' if cfg.auto }}> Look for new versions by itself every</label>
+    <select name="every_days">{% for d in every %}<option value="{{ d }}" {{ 'selected' if cfg.every_days == d }}>{{ d }} days</option>{% endfor %}</select>
+    {% for p, label in parts if not (p == 'docker' and standalone) %}<label class="muted"><input type="checkbox" name="part_{{ p }}" {{ 'checked' if cfg.parts[p] }}> {{ label }}</label>{% endfor %}
+    <button class="small">Save</button>
+    <span class="muted">{% if cfg.auto and next_auto %}Next {{ next_auto|int|timestamp if cfg.last_auto else 'within 10 minutes' }}.{% else %}Only when you press Get everything now (or Get now on a tab).{% endif %}</span>
+  </form>
+  <div class="row" style="justify-content:flex-end;margin-top:12px"><button type="button" class="small copylog" data-src="{{ url_for('log_file', name='offline') }}" title="Copy the whole Offline kit log">Copy log</button></div>
+  <pre id="olog" class="mono" style="max-height:240px;overflow:auto;background:var(--deep);padding:10px;border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0 0{{ '' if st.log else ';display:none' }}">{{ st.log[-40:]|join('\n') }}</pre>
+</div>
+
+<div class="card">
+  {% set ok = ready|selectattr(1)|list|length %}
+  <h2 style="margin:0">Ready for a day without internet? <span class="muted" style="font-size:14px;font-weight:normal">{{ ok }} of {{ ready|length }}</span></h2>
+  <ul style="margin:10px 0 0;padding-left:0;list-style:none;columns:2 340px">
+  {% for what, done, link in ready %}<li style="margin:2px 0">{% if done %}<span class="st complete">kept</span>{% else %}<span class="st failed">missing</span>{% endif %} {% if done %}{{ what }}{% else %}<a href="{{ link }}">{{ what }}</a>{% endif %}</li>{% endfor %}
+  </ul>
+</div>
+
+<div class="tabs" role="tablist">
+  <a href="#kiwix" data-tab="kiwix">Kiwix <span class="muted">{{ sm.sizes.kiwix|size if sm.sizes.kiwix else '' }}</span></a>
+  <a href="#os" data-tab="os">Operating systems <span class="muted">{{ (sm.sizes.ubuntu + sm.sizes.manual)|size if sm.sizes.ubuntu + sm.sizes.manual else '' }}</span></a>
+  <a href="#nvidia" data-tab="nvidia">CUDA and cuDNN <span class="muted">{{ sm.sizes.nvidia|size if sm.sizes.nvidia else '' }}</span></a>
+  <a href="#vscode" data-tab="vscode">VS Code <span class="muted">{{ sm.sizes.vscode|size if sm.sizes.vscode else '' }}</span></a>
+  <a href="#wheels" data-tab="wheels">Python packages <span class="muted">{{ sm.sizes.wheels|size if sm.sizes.wheels else '' }}</span></a>
+  {% if not standalone %}<a href="#docker" data-tab="docker">Docker images <span class="muted">{{ sm.sizes.docker|size if sm.sizes.docker else '' }}</span></a>{% endif %}
+  <a href="#comfyui" data-tab="comfyui">ComfyUI nodes</a>
+  <a href="#starter" data-tab="starter">Starter models</a>
+</div>
+
+<section class="tabpane" id="kiwix">
+<div class="card">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">Kiwix: offline knowledge</h2>{{ run_button('kiwix') }}</div>
+  <p class="muted">Whole websites as single <code>.zim</code> files from <a href="https://library.kiwix.org" target="_blank" rel="noopener">Kiwix</a>, readable with no internet: open them with the Kiwix app (on the <a href="{{ url_for('installers_page') }}#tab-kiwix">Installers</a> page), or serve them to every device on your network with <code>docker run -d -p 8090:8080 -v &lt;your models folder&gt;/offline/kiwix:/data ghcr.io/kiwix/kiwix-serve '*.zim'</code>. Kiwix updates most of them every month or two.</p>
+  <form method="post" action="{{ url_for('offline_settings') }}#kiwix">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="what" value="kiwix">
+    <table><thead><tr><th></th><th>Book</th><th>What it is</th><th>Kept</th><th class="num">Size</th></tr></thead><tbody>
+    {% for name, label, approx, _ in books %}{% set k = sm.kiwix|selectattr('book', 'equalto', name)|first %}
+    <tr><td><input type="checkbox" name="book" value="{{ name }}" {{ 'checked' if name in cfg.books }} aria-label="Keep {{ label }}"></td>
+      <td class="mono">{{ name }}</td><td>{{ label }} <span class="muted">{{ approx }}</span></td>
+      <td>{% if k and k.files %}<span class="st complete">{{ k.files[0].date }}</span>{% if k.files|length > 1 %} <span class="muted">+{{ k.files|length - 1 }} older</span>{% endif %}{% elif k and k.partial %}<span class="st partial">part downloaded</span>{% elif k %}<span class="muted">not yet</span>{% endif %}</td>
+      <td class="num">{% if k %}{{ (k.files|sum(attribute='size') + k.partial|sum(attribute='size'))|size if k.files or k.partial else '' }}{% endif %}</td></tr>
+    {% endfor %}
+    {% for k in sm.kiwix if k.book not in book_names %}
+    <tr><td><input type="checkbox" name="book" value="{{ k.book }}" checked aria-label="Keep {{ k.book }}"></td><td class="mono">{{ k.book }}</td><td class="muted">added by you</td>
+      <td>{% if k.files %}<span class="st complete">{{ k.files[0].date }}</span>{% elif k.partial %}<span class="st partial">part downloaded</span>{% else %}<span class="muted">not yet</span>{% endif %}</td>
+      <td class="num">{{ (k.files|sum(attribute='size') + k.partial|sum(attribute='size'))|size if k.files or k.partial else '' }}</td></tr>
+    {% endfor %}
+    </tbody></table>
+    <div class="row" style="gap:10px;flex-wrap:wrap;margin-top:10px">
+      <input type="text" name="more_books" placeholder="More books by name, e.g. wikipedia_de_all_maxi, gutenberg_en_all" style="flex:1;min-width:300px">
+      <label class="muted">Keep <select name="keep_kiwix">{% for n in (1, 2, 3) %}<option value="{{ n }}" {{ 'selected' if cfg.keep.kiwix == n }}>newest {{ n }}</option>{% endfor %}</select> per book</label>
+      <button class="small">Save</button></div>
+    <p class="muted" style="margin:6px 0 0">Find more names on <a href="https://library.kiwix.org" target="_blank" rel="noopener">library.kiwix.org</a> or <a href="https://download.kiwix.org/zim/" target="_blank" rel="noopener">download.kiwix.org/zim</a> (the file name without its date and <code>.zim</code>). Untick a book to stop updating it; its file stays.</p>
+  </form>
+</div>
+</section>
+
+<section class="tabpane" id="os">
+<div class="card">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">Ubuntu install media</h2>{{ run_button('ubuntu') }}</div>
+  <p class="muted">The newest point release of each Ubuntu version, as <code>.iso</code> files checked against Ubuntu's <code>SHA256SUMS</code>, in <code>offline\os\ubuntu</code>. Write one to a USB stick with Rufus, from the <a href="{{ url_for('installers_page') }}#tab-rufus-usb-stick">Installers</a> page.</p>
+  <form method="post" action="{{ url_for('offline_settings') }}#os" class="row" style="gap:12px;flex-wrap:wrap">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="what" value="ubuntu">
+    <label>Versions <input type="text" name="ubuntu" value="{{ cfg.ubuntu|join(', ') }}" style="width:140px"></label>
+    {% for k, label in ubuntu_kinds.items() %}<label class="muted"><input type="checkbox" name="ubuntu_kind" value="{{ k }}" {{ 'checked' if k in cfg.ubuntu_kinds }}> {{ label }}</label>{% endfor %}
+    <label class="muted">Keep <select name="keep_ubuntu">{% for n in (1, 2) %}<option value="{{ n }}" {{ 'selected' if cfg.keep.ubuntu == n }}>newest {{ n }}</option>{% endfor %}</select> of each</label>
+    <button class="small">Save</button>
+  </form>
+  {{ file_table(sm.ubuntu) }}
+</div>
+{% for m in sm.manual %}
+<div class="card">
+  <h2 style="margin:0">{{ m.what }} <span class="muted" style="font-size:14px;font-weight:normal">by hand</span></h2>
+  <p class="muted">{% if m.url %}Download it from <a href="{{ m.url }}" target="_blank" rel="noopener">{{ m.url }}</a>. {% endif %}{{ m.note }} Put it in <code>{{ m.path.replace('/', '\\') }}</code> on the share{{ '' if standalone else ' (\\\\NAS\\Local_AI_models\\' ~ m.path.replace('/', '\\') ~ ')' }} and it's listed here.</p>
+  {{ file_table(m.files) }}
+</div>
+{% endfor %}
+</section>
+
+<section class="tabpane" id="nvidia">
+<div class="card">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">NVIDIA CUDA toolkit and cuDNN</h2>{{ run_button('nvidia') }}</div>
+  <p class="muted">The newest CUDA toolkit and cuDNN as NVIDIA's offline archives (the same files as the installers, unpacked by hand; each checked against NVIDIA's SHA-256), in <code>offline\nvidia</code>. Each version folder has a <code>HOW-TO-INSTALL.txt</code>. PyTorch already brings its own CUDA, so you need these to <b>build</b> things like llama.cpp or flash-attn. The GPU driver is on the <a href="{{ url_for('installers_page') }}#tab-nvidia-driver">Installers</a> page.</p>
+  <form method="post" action="{{ url_for('offline_settings') }}#nvidia" class="row" style="gap:12px;flex-wrap:wrap">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="what" value="nvidia">
+    {% for k, label in nv_platforms.items() %}<label class="muted"><input type="checkbox" name="nv_platform" value="{{ k }}" {{ 'checked' if k in cfg.nv_platforms }}> {{ label }}</label>{% endfor %}
+    <label class="muted">Keep <select name="keep_nvidia">{% for n in (1, 2, 3, 4) %}<option value="{{ n }}" {{ 'selected' if cfg.keep.nvidia == n }}>newest {{ n }}</option>{% endfor %}</select> versions</label>
+    <button class="small">Save</button>
+  </form>
+  <table style="margin-top:10px"><thead><tr><th>What</th><th>Version</th><th class="num">Archives</th><th class="num">Size</th></tr></thead><tbody>
+  {% for sub, label in (('cuda', 'CUDA toolkit'), ('cudnn', 'cuDNN')) %}{% for v in sm.nvidia[sub] %}
+    <tr><td>{{ label }}</td><td class="mono">{{ v.version }}{% if loop.first %} <span class="st complete">newest</span>{% endif %}{% if v.partial %} <span class="st partial">{{ v.partial }} part-downloaded</span>{% endif %}</td><td class="num">{{ v.files }}</td><td class="num">{{ v.size|size }}</td></tr>
+  {% else %}<tr><td>{{ label }}</td><td class="muted" colspan="3">None kept yet</td></tr>{% endfor %}{% endfor %}
+  </tbody></table>
+</div>
+</section>
+
+<section class="tabpane" id="vscode">
+<div class="card">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">VS Code extensions</h2>{{ run_button('vscode') }}</div>
+  <p class="muted">Your extensions as <code>.vsix</code> files (Windows and Linux builds where an extension has them), in <code>offline\vscode\extensions</code>. Extensions they need (like Pylance for Python) and the contents of extension packs are kept too. Install one offline with <code>code --install-extension &lt;file&gt;.vsix</code> (the ones it needs first). VS Code itself is on the <a href="{{ url_for('installers_page') }}#tab-vs-code">Installers</a> page. To get your list, run this on each PC and paste what it prints: <code>code --list-extensions</code></p>
+  <form method="post" action="{{ url_for('offline_settings') }}#vscode">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="what" value="vscode">
+    <textarea name="extensions" rows="6" style="width:100%" placeholder="ms-python.python&#10;ms-toolsai.jupyter&#10;continue.continue" spellcheck="false">{{ cfg.extensions|join('\n') }}</textarea>
+    <div class="row" style="gap:10px;margin-top:8px"><label class="muted">Keep <select name="keep_vscode">{% for n in (1, 2, 3, 5) %}<option value="{{ n }}" {{ 'selected' if cfg.keep.vscode == n }}>newest {{ n }}</option>{% endfor %}</select> versions</label>
+      <button class="small">Save list</button></div>
+  </form>
+  {% if sm.extensions %}<table style="margin-top:10px"><thead><tr><th>Extension</th><th>Files kept</th><th class="num">Size</th></tr></thead><tbody>
+  {% for e in sm.extensions %}<tr><td class="mono">{{ e.id }}{% if e.needed %} <span class="muted">(needed by another)</span>{% endif %}</td><td class="mono muted">{{ e.files|map(attribute='name')|join(', ') or 'not yet' }}</td><td class="num">{{ e.size|size if e.size else '' }}</td></tr>{% endfor %}
+  </tbody></table>{% endif %}
+</div>
+</section>
+
+<section class="tabpane" id="wheels">
+<div class="card">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">Python packages</h2>{{ run_button('wheels') }}</div>
+  <p class="muted">ComfyUI, vLLM, Unsloth and most AI tools install their Python packages from the internet with <code>pip</code>. These are kept as wheels in <code>offline\python-wheels\&lt;system&gt;-py&lt;version&gt;</code>, for Linux and Windows, so <code>pip install --no-index --find-links &lt;that folder&gt; &lt;package&gt;</code> works with no internet (see <code>HOW-TO-INSTALL.txt</code> there). Each run brings them up to date; wheels that newer versions replaced are deleted after the next {{ cfg.keep.wheels }} good run(s). PyTorch with CUDA is several GB per system and Python version. Python itself is on the <a href="{{ url_for('installers_page') }}#tab-python">Installers</a> page.</p>
+  <form method="post" action="{{ url_for('offline_settings') }}#wheels">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="what" value="wheels">
+    <div class="row" style="gap:12px;flex-wrap:wrap">
+      <span>Python</span>{% for v in pythons %}<label class="muted"><input type="checkbox" name="python" value="{{ v }}" {{ 'checked' if v in cfg.wheels.pythons }}> {{ v }}</label>{% endfor %}
+      <span style="margin-left:10px">For</span>{% for k, v in wheel_systems.items() %}<label class="muted"><input type="checkbox" name="system" value="{{ k }}" {{ 'checked' if k in cfg.wheels.systems }}> {{ v[0] }}</label>{% endfor %}
+      <label style="margin-left:10px" title="Which CUDA build of PyTorch. Newest = the newest CUDA that PyTorch publishes; pick an older one for older GPUs or drivers">PyTorch CUDA <select name="cuda">{% for c in cuda_choices %}<option value="{{ c }}" {{ 'selected' if cfg.wheels.cuda == c }}>{{ 'newest' if c == 'auto' else c }}</option>{% endfor %}</select></label>
+    </div>
+    <div style="margin-top:8px">{% for k, label, _ in wheel_sets %}<label class="muted" style="display:block"><input type="checkbox" name="set_{{ k }}" {{ 'checked' if cfg.wheels.sets[k] }}> {{ label }}</label>{% endfor %}</div>
+    <div class="row" style="gap:10px;flex-wrap:wrap;margin-top:8px">
+      <input type="text" name="extra" value="{{ cfg.wheels.extra|join(' ') }}" placeholder="More packages, e.g. llama-cpp-python open-webui numpy<2" style="flex:1;min-width:300px">
+      <label class="muted">Keep replaced wheels for <select name="keep_wheels">{% for n in (1, 2, 3) %}<option value="{{ n }}" {{ 'selected' if cfg.keep.wheels == n }}>{{ n }} run{{ 's' if n > 1 }}</option>{% endfor %}</select></label>
+      <button class="small">Save</button></div>
+  </form>
+  {% if sm.wheels %}<table style="margin-top:10px"><thead><tr><th>Folder</th><th>System</th><th>Python</th><th class="num">Wheels</th><th>Updated</th><th class="num">Size</th></tr></thead><tbody>
+  {% for x in sm.wheels %}<tr><td class="mono">{{ x.folder }}</td><td>{{ x.system }}</td><td>{{ x.python }}</td><td class="num">{{ x.files }}</td><td>{{ x.at|int|timestamp if x.at else 'not yet' }}</td><td class="num">{{ x.size|size if x.size else '' }}</td></tr>{% endfor %}
+  </tbody></table>{% endif %}
+</div>
+</section>
+
+{% if not standalone %}
+<section class="tabpane" id="docker">
+<div class="card">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">Docker images</h2>{% if sm.docker_ready %}{{ run_button('docker') }}{% endif %}</div>
+  <p class="muted">Every image the NAS's Docker has (this app, ClamAV, Plex, Open WebUI ...), saved with <code>docker save</code> as <code>.tar.gz</code> in <code>offline\docker-images</code>, so a project can be started again with no internet: <code>gunzip -c &lt;file&gt;.tar.gz | docker load</code>, then <code>docker compose up -d --pull never</code> (see <code>HOW-TO-RESTORE.txt</code> there). An image is saved again when it changes; older saves past the newest {{ cfg.keep.docker }} are deleted. To keep an image Docker doesn't have yet (e.g. <code>ghcr.io/kiwix/kiwix-serve</code>), pull it on the NAS first. The saved images can be read by anyone with access to the share: leave out any image you built with passwords or tokens inside.</p>
+  {% if not sm.docker_ready %}<p class="warn">Not set up yet: this needs the small <b>docker-proxy</b> container from <code>compose.nas.yaml</code>, which lets the app list and save images and nothing else. Update the app with the usual commands (they start it), then reload this page.</p>{% endif %}
+  <form method="post" action="{{ url_for('offline_settings') }}#docker" class="row" style="gap:10px;flex-wrap:wrap">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="what" value="docker">
+    <input type="text" name="skip" value="{{ cfg.docker.skip|join(' ') }}" placeholder="Images to leave out, e.g. *test* plexinc/pms-docker:*" style="flex:1;min-width:300px">
+    <label class="muted">Keep <select name="keep_docker">{% for n in (1, 2, 3) %}<option value="{{ n }}" {{ 'selected' if cfg.keep.docker == n }}>newest {{ n }}</option>{% endfor %}</select> of each</label>
+    <button class="small">Save</button>
+  </form>
+  {% if sm.docker %}<table style="margin-top:10px"><thead><tr><th>Image</th><th>File</th><th>Saved</th><th class="num">Size</th></tr></thead><tbody>
+  {% for f in sm.docker %}<tr><td class="mono">{{ f.image }}</td><td class="mono muted">{{ f.name }}{% if f.partial %} <span class="st partial">saving</span>{% endif %}</td><td>{{ f.at|int|timestamp }}</td><td class="num">{{ f.size|size }}</td></tr>{% endfor %}
+  </tbody></table>{% endif %}
+</div>
+</section>
+{% endif %}
+
+<section class="tabpane" id="comfyui">
+<div class="card">
+  <h2 style="margin:0">ComfyUI custom nodes</h2>
+  <p class="muted">Custom nodes install from GitHub, so a ComfyUI without internet can't get them. Adding them here puts each on the <a href="{{ url_for('repos_page') }}">Repos</a> page, where the NAS keeps a full Git copy and updates it. Restore one offline with <code>git clone \\NAS\Local_AI_models\GitHub\&lt;owner&gt;\&lt;name&gt;.git</code> inside <code>ComfyUI\custom_nodes</code>; its Python packages come from <b>Python packages</b> on this page, which also keeps what each ComfyUI repo on Repos lists in its <code>requirements.txt</code> (<code>pip install --no-index --find-links … -r requirements.txt</code>). For ComfyUI itself, keep the <b>portable</b> version from Installers: it brings its own Python and PyTorch, while Comfy Desktop downloads PyTorch the first time it starts.
+    The list below starts with widely used nodes. To list the nodes a PC has, run this in PowerShell in its <code>ComfyUI\custom_nodes</code> folder and paste the result:
+    <code>Get-ChildItem -Directory | % { git -C $_.FullName remote get-url origin }</code></p>
+  <form method="post" action="{{ url_for('offline_comfy_nodes') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <textarea name="repos" rows="10" style="width:100%" spellcheck="false">{{ comfy_nodes|join('\n') }}</textarea>
+    <div class="row" style="gap:10px;margin-top:8px"><button class="primary">Add these to Repos</button><span class="muted">Ones already on Repos are left as they are. {{ comfy_have }} of the {{ comfy_nodes|length }} suggested are there already.</span></div>
+  </form>
+</div>
+</section>
+
+<section class="tabpane" id="starter">
+<div class="card">
+  <h2 style="margin:0">Starter models</h2>
+  <p class="muted">Small helper models that make a set of local AI tools work without internet, queued on <a href="{{ url_for('downloads') }}">Downloads</a> like any other. Files already in the archive aren't downloaded again.</p>
+  <table><thead><tr><th>Model</th><th>What for</th><th>Files</th><th>Kept as</th></tr></thead><tbody>
+  {% for s in starter %}<tr><td class="mono"><a href="https://huggingface.co/{{ s.repo }}" target="_blank" rel="noopener">{{ s.repo }}</a></td><td>{{ s.what }}</td><td class="mono muted">{{ s.files|join(', ') if s.files else 'all' }}</td><td class="muted">{{ targets[s.target] }}</td></tr>{% endfor %}
+  </tbody></table>
+  <form method="post" action="{{ url_for('offline_starter') }}" style="margin-top:10px"><input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="primary">Queue the starter models</button> <span class="muted">About 15 GB.</span></form>
+</div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='tabs.js') }}"></script>
+<script src="{{ url_for('static', filename='logtools.js') }}"></script>
+{% if st.running %}
+<script>
+const fmt=n=>n>=1073741824?(n/1073741824).toFixed(1)+' GB':(n/1048576).toFixed(0)+' MB';
+const t=setInterval(async()=>{try{const d=await (await fetch('{{ url_for('api_offline') }}')).json();
+  const el=document.getElementById('olog');el.style.display='';el.textContent=d.log.slice(-40).join('\n');
+  document.getElementById('ofile').textContent=d.file||'';
+  document.getElementById('opct').textContent=d.file&&d.total?fmt(d.done)+' of '+fmt(d.total)+(d.speed?' · '+fmt(d.speed)+'/s':''):'';
+  document.getElementById('owait').textContent=d.waiting?'Waiting: the NAS is busy ('+d.waiting+')':'';
+  if(!d.running){clearInterval(t);location.reload()}}catch(e){}},2000);
+</script>
+{% endif %}
+{% endblock %}

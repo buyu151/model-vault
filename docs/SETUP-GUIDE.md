@@ -722,6 +722,34 @@ git switch -c rescued refs/archived/<date>/heads/<branch>
 
 Open the same address (`http://<nas-ip>:3104`) in the phone's browser while it is on the home network. Every page fits the screen: the menu becomes a row you can swipe sideways, **Pause everything** and **Log out** sit under it, and every list shows one card per row (for example `Size: 4.0 GB`, `Status: queued`, then the buttons). Column headers are hidden on a phone, so lists that can be sorted have a **Sort by** box above them instead. Tablets keep the normal tables; a table wider than the screen scrolls sideways inside its box. On a big monitor the pages use more of the width.
 
+### 9.12 Offline kit: rebuild with no internet
+
+The **Offline kit** page keeps what you'd need to set your AI machines up again if the internet were gone tomorrow, in `Local_AI_models\offline` on the share. Models, installers and GitHub repos already have their own pages; this page adds the rest.
+
+| Tab | What it keeps | Where |
+|---|---|---|
+| Kiwix | Offline Wikipedia (about 110 GB with pictures), Stack Overflow (about 75 GB), Ask Ubuntu, Super User, Unix and Linux, iFixit, DevDocs (Python, PyTorch, NumPy, Docker, Git, Bash). Tick more, or add any book by name from library.kiwix.org | `offline\kiwix` |
+| Operating systems | Ubuntu ISOs (newest point release of each version you list), checked against `SHA256SUMS`. Folders for the Windows ISO and NAS firmware, which you download by hand | `offline\os` |
+| CUDA and cuDNN | NVIDIA's offline archives for Windows and Linux, each checked against NVIDIA's SHA-256, with `HOW-TO-INSTALL.txt` | `offline\nvidia` |
+| Python packages | Wheels for Linux and Windows (Python 3.12 to start): PyTorch with CUDA, ComfyUI's requirements, vLLM, Unsloth, everyday tools and any you add. Install with `pip install --no-index --find-links <folder> <package>` | `offline\python-wheels` |
+| Docker images | Every image the NAS's Docker has, saved with `docker save` (through the read-only `docker-proxy` container). Restore with `gunzip -c <file> \| docker load` | `offline\docker-images` |
+| VS Code | Your extensions as `.vsix` (paste `code --list-extensions`) | `offline\vscode\extensions` |
+| ComfyUI nodes | Adds custom node repos to the Repos page in one go | `GitHub\<owner>\<name>.git` |
+| Starter models | Queues Whisper large v3, Kokoro, BGE-M3 and Qwen3 4B GGUF (about 15 GB) on Downloads | the usual model folders |
+
+- **Get everything now** fetches whatever is missing or has a newer version; **Get now** on a tab does just that tab. The first run is several hundred GB, mostly Kiwix.
+- **Resumes**: a stopped, paused or interrupted download carries on where it stopped next time (the half-file is `<name>.part`). Downloads wait while the NAS is busy, and stop for **Pause everything**.
+- **Monthly updates**: tick **Look for new versions by itself** (every 7 to 90 days, 30 by default). Off until you tick it.
+- **Old versions**: each tab has a **Keep newest** number. An older version is deleted only after the newer one is complete and checked.
+- **Space**: it leaves 100 GB free for models (`OFFLINE_MIN_FREE_GB` in `.env`); a file that doesn't fit is left for later and the log says so.
+- **Windows 11 ISO**: Microsoft only gives it to a browser, so download it from microsoft.com/software-download/windows11 (or with Rufus's Download button) into `offline\os\windows`. Do it again once or twice a year. Rufus is on the Installers page; when you write the USB stick, tick its options to remove the online Microsoft account requirement and create a local account, so setup works with no network.
+- **Drivers**: put each PC's network, Wi-Fi and chipset drivers in `offline\drivers\<PC>`. A fresh Windows without its network driver can't download anything else.
+- **ComfyUI**: keep the **portable** version (Installers › ComfyUI); it brings its own Python and PyTorch, while Comfy Desktop downloads PyTorch on its first start.
+- **This app**: its image is among the saved Docker images. With no internet, load it and start it without building: `docker compose -f compose.nas.yaml up -d --no-build --pull never` (see `offline/docker-images/HOW-TO-RESTORE.txt`).
+- **Ready for a day without internet?** at the top of the page lists what is kept and what is still missing, each with a link to fix it.
+
+To rebuild a PC from all this, see the app's Help page, **Rebuild with no internet**.
+
 ## Part 10: Run on a PC or laptop (no NAS)
 
 The app doesn't need a NAS or Docker. It can run on any Windows 10/11, macOS or Linux computer and keep the archive (models, Hugging Face downloads, installers, repos) on that computer's own disk or on a USB / external drive. Everything in Part 9 works the same way. The only difference is that "the NAS" is now the archive folder you pick.
