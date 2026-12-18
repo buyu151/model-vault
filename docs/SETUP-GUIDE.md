@@ -753,6 +753,31 @@ The **Offline kit** page keeps what you'd need to set your AI machines up again 
 
 To rebuild a PC from all this, see the app's Help page, **Rebuild with no internet**.
 
+### 9.13 Mirror: a second copy on another NAS
+
+The **Mirror** page keeps a second copy of the parts of the archive you choose on another NAS (or any SMB share), in case this NAS is lost. A small 2-bay NAS can't hold every model, so mirror what is hard to get again: the `offline` folder, `installers`, `GitHub`, **This app's data** and your favourite models. It is **off until you set it up**, and only what you tick goes across.
+
+**On the second NAS** (once): make a shared folder (for example `Backup`), turn on SMB, and give one user read and write permission on it. On a UGREEN NAS: Control Panel › Shared folder › Create, then Control Panel › File service › SMB, then give the user Read/Write on the folder.
+
+**On the Mirror page:**
+
+1. **Second NAS**: where the copy goes, as `\\<second NAS IP>\Backup\Local_AI_models` (the last folder is made if it isn't there), with that user and password. **Check the connection** shows the space free there. The password is saved in `nas/data/secrets`, readable only by the app.
+2. **What to mirror**: tabs for whole **Folders** (each top-level folder of the archive, plus **This app's data**: its settings, lists and logs), **LM Studio**, **Ollama**, **ComfyUI** and **Hugging Face** models one by one, and **Repos** one by one. The line at the top adds up what is ticked against the space free on the second NAS. **Save what to mirror**.
+3. **Check what needs copying** walks the ticked items and the copy, and says how much needs copying and whether it fits. It writes nothing.
+4. **Mirror now** copies what is new or changed. Tick **Mirror by itself every day / N days at HH:MM** for a scheduled run.
+
+How it behaves:
+
+- **Same layout**: the copy looks like `Local_AI_models` (`offline\...`, `LM_Studio\models\...`), with the app's data in `_app-data`. To restore, copy the folders back into `Local_AI_models` and `_app-data` into `nas/data`.
+- **Only new and changed files** (by size and date) are copied. A file is written as `<name>.mirror-part` and renamed only when complete; with **Check each copy** (on by default) it is read back from the second NAS and compared with the original's SHA-256 first.
+- **Carries on where it stopped** after **Stop**, a restart, **Pause everything**, or the second NAS going away (it tries again by itself every 30 minutes, up to 6 times, then waits for the next scheduled run). It waits while this NAS is busy, like the safety scan, and has an optional **speed limit**.
+- **Space**: it keeps the space you set free on the second NAS (50 GB to start); a file that doesn't fit is left out and the run says so.
+- **Deletions**: a file deleted here stays on the second NAS. With **Keep it exact** it is moved into `.mirror-removed\<date>` there and deleted after 30 days (`MIRROR_REMOVED_DAYS` in `.env`). Unticking an item never deletes its copy.
+- **Saved keys** (GitHub token, VirusTotal key, the sign-in secret, `nas/.env`) only go with the app's data when you tick **Include saved keys**.
+- **Safety**: a `.model-mirror.json` file at the top of the copy makes sure it only ever writes to the folder it was set up in. If it's missing (a different share, an emptied folder), the run stops and writes nothing until you press **Use this folder**.
+- Instead of an SMB address, a folder of the second NAS mounted on this NAS (UGOS Remote Mount) can be mounted into the app under `/mirror` (see the comment in `compose.nas.yaml`) and given as `/mirror/<name>`. The app refuses a `/mirror` folder that is on this NAS's own disk (an unmounted share).
+- Log: `nas/data/logs/mirror.log`, with **Copy log** on the page.
+
 ## Part 10: Run on a PC or laptop (no NAS)
 
 The app doesn't need a NAS or Docker. It can run on any Windows 10/11, macOS or Linux computer and keep the archive (models, Hugging Face downloads, installers, repos) on that computer's own disk or on a USB / external drive. Everything in Part 9 works the same way. The only difference is that "the NAS" is now the archive folder you pick.

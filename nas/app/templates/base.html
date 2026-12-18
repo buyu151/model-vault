@@ -16,6 +16,7 @@
     <a href="{{ url_for('installers_page') }}" class="{{ 'on' if request.endpoint == 'installers_page' }}">Installers</a>
     <a href="{{ url_for('repos_page') }}" class="{{ 'on' if request.endpoint == 'repos_page' }}">Repos</a>
     <a href="{{ url_for('offline_page') }}" class="{{ 'on' if request.endpoint == 'offline_page' }}">Offline kit</a>
+    <a href="{{ url_for('mirror_page') }}" class="{{ 'on' if request.endpoint == 'mirror_page' }}">Mirror</a>
     <a href="{{ url_for('help_page') }}" class="{{ 'on' if request.endpoint == 'help_page' }}">Help</a>
     {% if standalone %}<a href="{{ url_for('setup_page') }}" class="{{ 'on' if request.endpoint == 'setup_page' }}">Settings</a>{% endif %}
     </div>

@@ -1,0 +1,156 @@
+{% extends "base.html" %}
+{% block title %}Mirror · AI Models NAS Sync{% endblock %}
+{% block body %}
+{% set where = 'computer' if standalone else 'NAS' %}
+{% macro onmirror(item) %}{% set i = by_item.get(item) %}{% if i %}{% if not i.found %}<span class="muted">not here any more</span>{% elif i.todo == 0 %}<span class="st complete">copied</span>{% else %}<span class="st partial">{{ i.todo }} file{{ 's' if i.todo != 1 }} to copy</span> <span class="muted">{{ i.todo_bytes|size }}</span>{% endif %}{% else %}<span class="muted">not yet</span>{% endif %}{% endmacro %}
+{% macro row(item, name, size, extra='') %}{% set i = by_item.get(item) %}{% set sz = size if size is not none else (i.bytes if i else none) %}
+<tr data-name="{{ name|lower }}"><td><input type="checkbox" name="item" value="{{ item }}" data-size="{{ sz if sz is not none else '' }}" {{ 'checked' if item in cfg['items'] }} aria-label="Mirror {{ name }}"></td>
+  <td class="mono">{{ name }}{% if extra %} <span class="muted">{{ extra }}</span>{% endif %}</td>
+  <td class="num">{{ sz|size if sz is not none else '' }}</td><td>{{ onmirror(item) }}</td></tr>{% endmacro %}
+{% macro table(rows_html) %}<table class="mtable"><thead><tr><th></th><th>Name</th><th class="num">Size</th><th>On the second {{ where }}</th></tr></thead><tbody>{{ rows_html }}</tbody></table>{% endmacro %}
+
+<div class="card">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">Mirror to a second {{ where }}</h2>
+    <span class="row" style="gap:8px">
+    {% if st.running %}<form method="post" action="{{ url_for('mirror_stop') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="small">Stop</button></form>{% endif %}
+    <form method="post" action="{{ url_for('mirror_run') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="mode" value="preview">
+      <button class="small" {{ 'disabled' if st.running or not cfg.target or not cfg['items'] }} title="Look at what is ticked and at the second {{ where }}, and say how much needs copying and whether it fits. Copies nothing">Check what needs copying</button></form>
+    <form method="post" action="{{ url_for('mirror_run') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="primary" {{ 'disabled' if st.running or not cfg.target or not cfg['items'] }} title="Copy what is new or changed in the ticked items to the second {{ where }}">Mirror now</button></form></span></div>
+  <p class="muted">A second copy of the parts of the archive you choose, on another NAS (or any other place you can reach), in case this one is lost.
+    Nothing is copied until you say where it goes and tick what goes across. The copy keeps the archive's folder layout, so it can be used the same way.
+    Only new and changed files are copied; a file is only given its real name once it is complete{{ ' and read back' if cfg.verify }}.
+    It carries on from where it stopped after a stop, a restart, Pause everything or the second {{ where }} going away, waits while this {{ where }} is busy, and leaves {{ cfg.keep_free_gb }} GB free on the second {{ where }}.</p>
+
+  {% if cfg.target %}<p style="margin:0 0 8px">To <b class="mono">{{ cfg.target }}</b>
+    {% if chk and chk.target == cfg.target %}{% if chk.ok %}<span class="muted">· {{ chk.free|size }} free of {{ chk.total|size }} (checked {{ chk.at|int|timestamp }})</span>{% else %}<span class="warn">· {{ chk.msg }}</span>{% endif %}{% endif %}</p>{% endif %}
+
+  {% set p = prev if prev.get('at', 0) > last.get('at', 0) else none %}
+  {% if p and p.get('finished') %}<p style="margin:0 0 8px">Checked {{ p.at|int|timestamp }}: <b>{{ (p.need or 0)|size }}</b> to copy
+    {% if p.free is not none %}· {{ p.free|size }} free there · {% if p.fits %}<span class="st complete">fits</span>{% else %}<span class="st failed">doesn't fit</span> <span class="muted">(keeping {{ cfg.keep_free_gb }} GB free: untick something, or lower the space to keep free)</span>{% endif %}{% endif %}
+    {% if p.gone %}<span class="muted">· {{ p.gone }} file{{ 's' if p.gone != 1 }} there are no longer here{{ ' (moved aside next run)' if cfg.remove_gone else ' (left there)' }}</span>{% endif %}</p>{% endif %}
+
+  {% if st.running %}<div id="mprog" style="margin:0 0 10px">
+    <p style="margin:0"><span class="st running">{{ 'Checking' if st.mode == 'preview' else 'Mirroring' }}</span> <span id="mfile" class="mono">{{ st.file or st.item or 'connecting...' }}</span> <span id="mwait" class="warn">{{ ('Waiting: ' ~ st.waiting) if st.waiting else '' }}</span></p>
+    <div class="bar" style="margin-top:6px"><i id="mbar" style="width:{{ (100 * st.done / st.total) if st.total else 0 }}%"></i></div>
+    <p id="mpct" class="muted" style="margin:4px 0 0"></p></div>
+  {% elif last.get('at') %}<p style="margin:0 0 8px">Last mirror {{ last.at|int|timestamp }}:
+    {% if last.finished %}<span class="st complete">done</span>{% else %}<span class="st failed">{{ 'stopped' if (last.error or '').startswith('Stopped') else 'not finished' }}</span>{% endif %}
+    {{ last.copied }} file{{ 's' if last.copied != 1 }}, {{ last.copied_bytes|size }} copied
+    {% if last.left_out %}· <span class="warn">{{ last.left_out }} left out ({{ last.left_out_bytes|size }}): not enough space there</span>{% endif %}
+    {% if last.failed %}· <span class="warn">{{ last.failed|length }} failed</span>{% endif %}
+    {% if last.removed %}· {{ last.removed }} moved aside{% endif %}
+    {% if last.error %}<br><span class="muted">{{ last.error }}{% if last.unfinished %} It tries again by itself.{% endif %}</span>{% endif %}</p>
+    {% if last.failed %}<details><summary class="muted">What failed</summary><ul class="mono" style="font-size:12px">{% for x in last.failed[:20] %}<li>{{ x }}</li>{% endfor %}</ul></details>{% endif %}{% endif %}
+
+  <form method="post" action="{{ url_for('mirror_settings') }}" class="row" style="gap:12px;flex-wrap:wrap;margin-top:6px">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="what" value="schedule">
+    <label><input type="checkbox" name="auto" {{ 'checked' if cfg.auto }}> Mirror by itself every</label>
+    <select name="every_days" aria-label="How often">{% for d in every %}<option value="{{ d }}" {{ 'selected' if cfg.every_days == d }}>{{ 'day' if d == 1 else d ~ ' days' }}</option>{% endfor %}</select>
+    <label>at <input type="time" name="at" value="{{ cfg.at }}" style="width:110px"></label>
+    <button class="small">Save</button>
+    <span class="muted">{% if next_auto %}Next {{ next_auto|int|timestamp }}.{% else %}Only when you press Mirror now.{% endif %}</span>
+  </form>
+  <div class="row" style="justify-content:flex-end;margin-top:12px"><button type="button" class="small copylog" data-src="{{ url_for('log_file', name='mirror') }}" title="Copy the whole Mirror log">Copy log</button></div>
+  <pre id="mlog" class="mono" style="max-height:240px;overflow:auto;background:var(--deep);padding:10px;border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0 0{{ '' if st.log else ';display:none' }}">{{ st.log[-40:]|join('\n') }}</pre>
+</div>
+
+<div class="card" id="target">
+  <h2 style="margin:0">Second {{ where }}</h2>
+  <p class="muted">The shared folder the copy goes into, as <code>\\server\share\folder</code> (the folder is made if it isn't there), with a user on that {{ where }} who may write to it.
+    {% if not standalone %}Use the second NAS's IP address. {% endif %}Or a folder path{{ ' on this computer (a USB drive, a mapped drive)' if standalone else ' mounted into the app under /mirror' }}.</p>
+  <form method="post" action="{{ url_for('mirror_settings') }}" autocomplete="off">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="what" value="target">
+    <div class="row" style="gap:10px;flex-wrap:wrap">
+      <label style="flex:2;min-width:260px">Where <input type="text" name="target" value="{{ cfg.target }}" placeholder="\\192.168.1.20\Backup\Local_AI_models" style="width:100%" spellcheck="false"></label>
+      <label style="flex:1;min-width:160px">User <input type="text" name="user" value="{{ cfg.user }}" style="width:100%" autocomplete="off"></label>
+      <label style="flex:1;min-width:160px">Password <input type="password" name="password" placeholder="{{ 'saved (leave empty to keep)' if has_pw else '' }}" style="width:100%" autocomplete="new-password"></label>
+    </div>
+    <div class="row" style="gap:14px;flex-wrap:wrap;margin-top:10px">
+      <label>Keep <input type="number" name="keep_free_gb" value="{{ cfg.keep_free_gb }}" min="0" max="100000" style="width:90px"> GB free there</label>
+      <label>Speed limit <input type="number" name="max_mbps" value="{{ cfg.max_mbps }}" min="0" max="10000" style="width:80px"> MB/s <span class="muted">(0 = none)</span></label>
+      <label title="After copying a file, read it back from the second {{ where }} and compare its SHA-256 with the original's. Slower, but proves the copy is good"><input type="checkbox" name="verify" {{ 'checked' if cfg.verify }}> Check each copy (read it back)</label>
+      <label title="Files deleted here (inside ticked items) are moved into {{ removed }}/&lt;date&gt; on the second {{ where }} and deleted there after {{ removed_days }} days. Off: they stay there"><input type="checkbox" name="remove_gone" {{ 'checked' if cfg.remove_gone }}> Keep it exact (set aside what was deleted here)</label>
+      <label title="This app's saved keys and passwords (data/secrets, the sign-in secret{{ '' if standalone else ' and nas/.env' }}) go with This app's data. Off: they are left out"><input type="checkbox" name="secrets" {{ 'checked' if cfg.secrets }}> Include saved keys with the app's data</label>
+      {% if has_pw %}<label class="muted"><input type="checkbox" name="clear_password"> Forget the password</label>{% endif %}
+    </div>
+    <div class="row" style="gap:10px;margin-top:10px"><button class="primary">Save</button></div>
+  </form>
+  <div class="row" style="gap:10px;margin-top:10px;flex-wrap:wrap">
+    <form method="post" action="{{ url_for('mirror_check') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="small" {{ 'disabled' if not cfg.target }}>Check the connection</button></form>
+    {% if chk and chk.target == cfg.target and chk.marker in ('missing', 'other') %}
+    <form method="post" action="{{ url_for('mirror_check') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="adopt" value="1">
+      <button class="small" onclick="return confirm({{ ('Use ' ~ cfg.target ~ ' for the mirror from now on? Files already there that match are kept; new ones are added next to them.')|tojson|forceescape }})">Use this folder</button></form>{% endif %}
+    <span class="muted">The password is kept in <code>{{ 'data' if standalone else 'nas/data' }}/secrets</code>, readable only by the app.</span>
+  </div>
+</div>
+
+<div class="card" id="what">
+  <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px"><h2 style="margin:0">What to mirror</h2>
+    <span id="mtotal" class="muted"></span></div>
+  <p class="muted">Tick whole folders, single models or repos, and this app's own data (its settings, lists and logs, to set it up again). Sizes of folders show after <b>Check what needs copying</b>.
+    Unticking something leaves its copy on the second {{ where }} as it is.</p>
+  <input type="text" id="mfind" placeholder="Find by name" style="width:100%;max-width:360px;margin-bottom:8px" aria-label="Find by name">
+  <form method="post" action="{{ url_for('mirror_settings') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="what" value="items">
+    <div class="tabs" role="tablist">
+      <a href="#m-folders" data-tab="m-folders">Folders</a>
+      <a href="#m-lms" data-tab="m-lms">LM Studio <span class="muted">{{ (data.lms or [])|length }}</span></a>
+      <a href="#m-ollama" data-tab="m-ollama">Ollama <span class="muted">{{ (data.ollama or [])|length }}</span></a>
+      <a href="#m-comfy" data-tab="m-comfy">ComfyUI <span class="muted">{{ (data.comfy or [])|length }}</span></a>
+      <a href="#m-hf" data-tab="m-hf">Hugging Face <span class="muted">{{ (data.hf or [])|length }}</span></a>
+      {% if data.colibri %}<a href="#m-colibri" data-tab="m-colibri">Colibri test <span class="muted">{{ data.colibri|length }}</span></a>{% endif %}
+      <a href="#m-repos" data-tab="m-repos">Repos <span class="muted">{{ slugs|length }}</span></a>
+    </div>
+    <section class="tabpane" id="m-folders">
+      {% set rows %}{% for n in folders %}{{ row('dir:' ~ n, n, none, {'offline': 'Offline kit', 'installers': 'Installers', 'GitHub': 'every repo', 'machines': "each PC's runtime backups", 'LM_Studio': 'every LM Studio model', 'Ollama': 'every Ollama model', 'ComfyUI': 'every ComfyUI model', 'HuggingFace': 'every Hugging Face copy'}.get(n, '')) }}{% endfor %}
+      {{ row('data', "This app's data", none, ('settings, lists and logs' ~ (', with saved keys' if cfg.secrets else ', without saved keys'))) }}
+      {% for i in gone_items %}{{ row(i, label(i), none, '(no longer in the archive; its copy stays)') }}{% endfor %}{% endset %}
+      {{ table(rows) }}
+    </section>
+    {% for k in ('lms', 'ollama', 'comfy', 'hf', 'colibri') %}{% if k != 'colibri' or data.colibri %}
+    <section class="tabpane" id="m-{{ k }}">
+      {% set rows %}{% for m in data[k] or [] %}{{ row(k ~ ':' ~ m.name, m.name, m.size) }}{% endfor %}{% endset %}
+      {% if data[k] %}{{ table(rows) }}{% else %}<p class="muted">None in the archive.</p>{% endif %}
+    </section>{% endif %}{% endfor %}
+    <section class="tabpane" id="m-repos">
+      {% set rows %}{% for s in slugs %}{{ row('repo:' ~ s, s, none, '') }}{% endfor %}{% endset %}
+      {% if slugs %}{{ table(rows) }}{% else %}<p class="muted">No repos on the <a href="{{ url_for('repos_page') }}">Repos</a> page yet.</p>{% endif %}
+    </section>
+    <div class="row" style="gap:10px;margin-top:10px;position:sticky;bottom:0;background:var(--card);padding:8px 0;z-index:3"><button class="primary">Save what to mirror</button><span class="muted">{{ cfg['items']|length }} ticked now.</span></div>
+  </form>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='tabs.js') }}"></script>
+<script src="{{ url_for('static', filename='logtools.js') }}"></script>
+<script>
+(function(){
+  const fmt = n => { const u=['B','KB','MB','GB','TB']; let i=0; while(n>=1024&&i<4){n/=1024;i++} return (i<2?n.toFixed(0):n.toFixed(1))+' '+u[i]; };
+  const where = {{ ('computer' if standalone else 'NAS')|tojson }};
+  const free = {{ (chk.free if chk and chk.ok and chk.target == cfg.target else none)|tojson }};
+  const boxes = [...document.querySelectorAll('input[name=item]')], out = document.getElementById('mtotal');
+  function total(){
+    let n=0, sum=0, unknown=0;
+    boxes.forEach(b=>{ if(!b.checked) return; n++; if(b.dataset.size==='') unknown++; else sum+=+b.dataset.size; });
+    out.textContent = n ? `Ticked: ${n}, ${fmt(sum)}${unknown ? ` + ${unknown} not sized yet` : ''}` + (free!==null ? ` · ${fmt(free)} free on the second ${where}` : '') : 'Nothing ticked yet';
+  }
+  boxes.forEach(b=>b.addEventListener('change', total)); total();
+  const find = document.getElementById('mfind');
+  find.addEventListener('input', ()=>{ const q=find.value.toLowerCase().replace(/[\s._-]+/g,'');
+    document.querySelectorAll('.mtable tbody tr').forEach(tr=>{ tr.hidden = q && !tr.dataset.name.replace(/[\s._-]+/g,'').includes(q); }); });
+  {% if st.running %}
+  const bar=document.getElementById('mbar'), file=document.getElementById('mfile'), pct=document.getElementById('mpct'), wait=document.getElementById('mwait'), log=document.getElementById('mlog');
+  const left = s => { const h=Math.floor(s/3600), m=Math.floor(s%3600/60); return (h?h+' h ':'')+(h||m?m+' min':'<1 min')+' left'; };
+  const t=setInterval(async()=>{ try{ const d=await (await fetch('{{ url_for('api_mirror') }}')).json();
+    if(!d.running){ clearInterval(t); location.reload(); return; }
+    file.textContent = d.file || d.item || 'connecting...';
+    wait.textContent = d.waiting ? 'Waiting: ' + d.waiting : '';
+    if(d.total){ bar.style.width = (100*d.done/d.total)+'%'; pct.textContent = `${fmt(d.done)} of ${fmt(d.total)} · ${d.files_done} of ${d.files_total} files` + (d.speed ? ` · ${fmt(d.speed)}/s` : '') + (d.eta ? ' · ' + left(d.eta) : ''); }
+    if(d.log){ log.style.display=''; log.textContent = d.log.slice(-40).join('\n'); }
+  }catch(e){} }, 3000);
+  {% endif %}
+})();
+</script>
+{% endblock %}
