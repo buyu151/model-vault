@@ -4762,6 +4762,12 @@ def test_quarantine_virustotal_lookup_and_safely_dispose(c, monkeypatch, tmp_pat
     # never seen by VirusTotal; a refused key stops lookups until a new key is saved
     monkeypatch.setattr(quarantine.requests, "get", lambda *a, **k: _VTResp(404))
     assert quarantine.check_once([ro], force=True) == 1 and quarantine.results()[ro]["state"] == "unknown"
+    def boom(*a, **k):
+        raise TypeError("odd answer")
+    monkeypatch.setattr(quarantine.requests, "get", boom)          # anything unexpected: on the row and in the log
+    assert quarantine.check_once([ro], force=True) == 1
+    assert quarantine.results()[ro]["state"] == "error" and "TypeError: odd answer" in quarantine.results()[ro]["error"]
+    assert any("VirusTotal lookup failed: unexpected answer (TypeError" in l for l in scanner.LOG.lines(50))
     monkeypatch.setattr(quarantine.requests, "get", lambda *a, **k: _VTResp(401))
     quarantine.check_once([ro], force=True)
     assert "refused the API key" in quarantine.key_info()["error"]
