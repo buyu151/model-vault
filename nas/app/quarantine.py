@@ -43,7 +43,7 @@ _lock = threading.Lock()
 _wake = threading.Event()
 _stop = threading.Event()        # never set by the app; tests use it
 _saved = {"loaded": False, "key": ""}
-_state = {"key_error": None, "limited_until": 0.0, "current": None}
+_state = {"key_error": None, "limited_until": 0.0, "current": None, "asking": None, "round": None}
 
 
 def _db():
@@ -175,7 +175,7 @@ def lookup(sha):
     VirusTotal refuses, QuotaUsed when the key's quota is used up, OSError for network trouble."""
     try:
         r = requests.get(f"{VT_API}/files/{sha}", headers={"x-apikey": key(), "Accept": "application/json",
-                                                           "User-Agent": "ai-models-nas-sync/1.0"}, timeout=30)
+                                                           "User-Agent": "ai-models-nas-sync/1.0"}, timeout=(10, 30))
     except requests.RequestException as e:
         raise OSError(f"VirusTotal couldn't be reached: {e.__class__.__name__}") from None
     if r.status_code == 404:
@@ -214,6 +214,21 @@ def _due(row, st, now):
     return now - row["checked"] >= RECHECK_DAYS * 86400
 
 
+class _Seen:
+    def __init__(self, size, mtime):
+        self.st_size, self.st_mtime = size, mtime
+
+
+def _scanned(rel):
+    """Size and date of the file when the safety scan last read it, or None."""
+    try:
+        with scanner._db() as con:
+            r = con.execute("SELECT size, mtime FROM files WHERE path=?", (rel,)).fetchone()
+    except sqlite3.Error:
+        return None
+    return _Seen(r["size"], r["mtime"]) if r and r["size"] is not None and r["mtime"] is not None else None
+
+
 def quarantined(res=None):
     """Paths of the files that are quarantined now (danger, not approved)."""
     res = scanner.results() if res is None else res
@@ -229,10 +244,14 @@ def check_once(paths=None, force=False, sleep=time.sleep):
     for rel in paths:
         if _stop.is_set():
             break
-        try:
-            st = os.stat(_abs(rel))
-        except OSError:
-            continue
+        # the file as the safety scan last saw it (scan.db): no disk access, so a lookup never waits on busy
+        # or sleeping archive disks; the scan itself notices when a file changes
+        st = _scanned(rel)
+        if st is None:
+            try:
+                st = os.stat(_abs(rel))
+            except OSError:
+                continue
         with _db() as con:
             row = con.execute("SELECT * FROM vt WHERE path=?", (rel,)).fetchone()
         if not force and not _due(row, st, now):
@@ -251,10 +270,18 @@ def check_once(paths=None, force=False, sleep=time.sleep):
                 continue
             if done:
                 sleep(SPACING)
+            _state["asking"] = rel
             try:
                 r = lookup(sha)
-            except OSError as e:
-                r = {"state": "error", "error": str(e)}
+            except (KeyRefused, QuotaUsed):
+                raise
+            except Exception as e:      # whatever goes wrong shows on the row and in the log, never a silent stop
+                if not isinstance(e, OSError):
+                    traceback.print_exc()
+                r = {"state": "error", "error": (str(e) if isinstance(e, OSError) else
+                                                 f"unexpected answer ({e.__class__.__name__}: {str(e)[:120]})")}
+            finally:
+                _state["asking"] = None
             done += 1
             r = {k: r.get(k) for k in ("state", "malicious", "suspicious", "engines", "signed", "signer", "names", "error")}
             with _db() as con:
@@ -268,6 +295,8 @@ def check_once(paths=None, force=False, sleep=time.sleep):
                         + (f"; {r['signed'].lower()}" + (f" by {r['signer']}" if r["signer"] else "") if r["signed"] else ""))
             elif r["state"] == "unknown":
                 LOG.add(f"{rel}: VirusTotal has never seen this file (SHA-256 {sha})")
+            else:
+                LOG.add(f"{rel}: VirusTotal lookup failed: {r['error']}; tries again within the hour")
         except KeyRefused as e:
             _state["key_error"] = str(e)
             LOG.add(f"VirusTotal lookups stopped: {e}")
@@ -294,9 +323,13 @@ def _worker():
         _wake.clear()
         try:
             if storage.ok():
+                _state["round"] = time.time()
                 check_once()
-        except Exception:
+            else:
+                _state["round"] = None          # paused, or the archive is offline: lookups wait
+        except Exception as e:
             traceback.print_exc()
+            LOG.add(f"VirusTotal lookups hit a problem: {e.__class__.__name__}: {str(e)[:120]}; trying again in 2 minutes")
 
 
 def start():
@@ -305,7 +338,13 @@ def start():
 
 def check_now(rel):
     """The Check again button: look this one file up now (in the background)."""
-    threading.Thread(target=lambda: check_once([rel], force=True), name="virustotal-one", daemon=True).start()
+    def run():
+        try:
+            check_once([rel], force=True)
+        except Exception as e:
+            traceback.print_exc()
+            LOG.add(f"{rel}: VirusTotal lookup failed: {e.__class__.__name__}: {str(e)[:120]}")
+    threading.Thread(target=run, name="virustotal-one", daemon=True).start()
 
 
 def results():
@@ -407,5 +446,5 @@ def disposed():
 
 def status():
     return {"key": key_info(), "limited": _state["limited_until"] > time.time(), "current": _state["current"],
-            "spacing": SPACING}
+            "asking": _state["asking"], "spacing": SPACING, "paused": storage.is_paused()}
 
