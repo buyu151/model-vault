@@ -163,11 +163,18 @@ def _search_repo(filename, cache, searched):
     return None, None
 
 
+def _disposed(sha):
+    import quarantine
+    return quarantine.is_disposed(sha)
+
+
 def _fix(repo, files_by_path, picks, guessed):
     """picks: [(repo_path, dest_rel)] -> fix dict with sizes and checksums from the repo."""
     items = []
     for p, dest in picks:
         f = files_by_path.get(p)
+        if f and _disposed(f.get("sha256")):
+            continue            # disposed of as malware on the Safety tab: not offered again
         if f:
             items.append({"path": p, "dest": dest, "size": f["size"], "sha256": f["sha256"], "git_oid": f.get("git_oid")})
     if not items:

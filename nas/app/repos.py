@@ -36,6 +36,7 @@ import requests
 
 import applog
 import nasload
+import quarantine
 import storage
 
 MODELS_ROOT = os.environ.get("MODELS_ROOT", "/models")
@@ -1245,6 +1246,9 @@ def sync_releases(slug, newest_files=5, flt=""):
                 if _stop.is_set():
                     raise RepoError("stopped")
                 name = _safe_name(a.get("name"), f"asset-{a.get('id')}")
+                bad = quarantine.is_disposed(a.get("digest"))
+                if bad and not os.path.exists(os.path.join(d, name)):
+                    continue                    # this exact file was disposed of as malware (Safety tab)
                 if not (e["files"].get(name) and os.path.exists(os.path.join(d, name))):
                     _wait_quiet(slug)          # a new file to write: not while the NAS's disks are swamped
                     if _stop.is_set():
