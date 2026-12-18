@@ -13,6 +13,7 @@ import time
 from datetime import datetime, timedelta
 from functools import wraps
 
+import requests
 from flask import Flask, Response, abort, flash, jsonify, redirect, render_template, request, send_file, session, url_for
 
 import completeness
@@ -24,6 +25,7 @@ import installers
 import integrity
 import jobs
 import library
+import offline
 import origins
 import pairing
 import puller
@@ -1888,7 +1890,244 @@ def repos_token():
 
 LOGS = {"repos": lambda: repos.LOG, "installers": lambda: installers.LOG, "checksums": lambda: integrity.LOG,
         "downloads": lambda: jobs.LOG, "scans": lambda: scanner.LOG, "duplicates": lambda: dedup.LOG,
-        "missing-files": lambda: completeness.LOG}
+        "missing-files": lambda: completeness.LOG, "offline": lambda: offline.LOG}
+
+
+# ---------- Offline kit ----------
+# this app's Docker image and GitHub repo, for "Ready for a day without internet?"
+APP_IMAGE_FILE = re.sub(r"[^A-Za-z0-9._-]+", "_", os.environ.get("APP_IMAGE", "ai-models-nas-sync:local"))
+APP_REPO = os.environ.get("APP_REPO", "buyu151/model-vault")
+
+
+def _readiness(sm):
+    """The page's "ready for a day without internet?" list: (what, kept?, where to fix it)."""
+    idx = installers.index()
+    have = lambda *ids: all(idx.get(i) for i in ids)
+    slugs = {r["slug"].lower() for r in repos.load()["repos"] if os.path.isdir(repos.path_of(r["slug"]))}
+    wiki = any(k["files"] for k in sm["kiwix"] if k["book"].startswith("wikipedia_"))
+    iso = lambda m: any(f["name"].lower().endswith(".iso") and not f["partial"] for f in m)
+    win = next((m for m in sm["manual"] if m["path"] == "offline/os/windows"), {"files": []})
+    return [
+        ("Windows install ISO", iso(win["files"]), url_for("offline_page") + "#os"),
+        ("Rufus, to make a bootable USB stick", have("rufus-win"), url_for("installers_page") + "#tab-rufus-usb-stick"),
+        ("Ubuntu install ISO", iso(sm["ubuntu"]), url_for("offline_page") + "#os"),
+        ("NVIDIA GPU driver, Windows and Linux", have("nvidia-win", "nvidia-linux"), url_for("installers_page") + "#tab-nvidia-driver"),
+        ("CUDA toolkit and cuDNN", bool(sm["nvidia"]["cuda"]) and bool(sm["nvidia"]["cudnn"]), url_for("offline_page") + "#nvidia"),
+        ("Python for Windows", have("python312-win"), url_for("installers_page") + "#tab-python"),
+        ("Visual C++ runtime and 7-Zip", have("vcredist-win", "7zip-win"), url_for("installers_page") + "#tab-tools"),
+        ("Git and Git LFS", have("git-win", "git-linux"), url_for("installers_page") + "#tab-git"),
+        # ComfyUI portable brings its own Python and PyTorch; Comfy Desktop downloads PyTorch on its first start
+        ("LM Studio, Ollama and ComfyUI portable", have("lmstudio-win", "ollama-win", "comfy-portable-win"), url_for("installers_page")),
+        ("VS Code", have("vscode-win", "vscode-linux"), url_for("installers_page") + "#tab-vs-code"),
+        ("Your VS Code extensions", bool(sm["extensions"]) and all(e["files"] for e in sm["extensions"]), url_for("offline_page") + "#vscode"),
+        ("ComfyUI and its custom nodes (Repos)", "comfyanonymous/comfyui" in slugs or "comfy-org/comfyui" in slugs,
+         url_for("offline_page") + "#comfyui"),
+        ("Kiwix reader and offline Wikipedia", have("kiwix-win") and wiki, url_for("offline_page") + "#kiwix"),
+        ("Python packages (PyTorch, ComfyUI ...)", any(w["files"] for w in sm["wheels"]), url_for("offline_page") + "#wheels"),
+    ] + ([] if STANDALONE else [
+        ("Docker images of the NAS's apps", bool(sm["docker"]), url_for("offline_page") + "#docker"),
+        ("This app itself: its image, code (Repos) and packages",
+         any(d["image"].startswith(APP_IMAGE_FILE) for d in sm["docker"] if not d["partial"]) and APP_REPO.lower() in slugs
+         and any(w["files"] for w in sm["wheels"] if w["folder"].startswith("linux-")), url_for("help_page") + "#offline"),
+    ])
+
+
+def _offline_ctx():
+    cfg = offline.settings()
+    sm = offline.summary(cfg)
+    known = {repos.parse(u).lower() for u in offline.COMFY_NODES}
+    on_list = {r["slug"].lower() for r in repos.load()["repos"]}
+    return dict(cfg=cfg, sm=sm, st=offline.status(), parts=offline.PARTS, every=offline.EVERY_CHOICES,
+                books=offline.BOOKS, book_names=[b[0] for b in offline.BOOKS], ubuntu_kinds=offline.UBUNTU_KINDS,
+                nv_platforms=offline.NV_PLATFORMS, pythons=offline.PYTHONS, wheel_systems=offline.WHEEL_SYSTEMS,
+                cuda_choices=offline.CUDA_CHOICES, wheel_sets=offline.WHEEL_SETS, comfy_nodes=offline.COMFY_NODES, comfy_have=len(known & on_list),
+                starter=offline.STARTER, targets=TARGETS, next_auto=offline.next_auto(cfg), min_free=offline.MIN_FREE,
+                disk=disk(), ready=_readiness(sm))
+
+
+@app.get("/offline")
+@login_required
+def offline_page():
+    try:
+        offline.settings(strict=True)
+    except ValueError:
+        flash("The Offline kit settings (data/offline.json) couldn't be read. Nothing was changed; fix or remove the file.")
+    if storage.ok():
+        try:
+            offline.ensure_folders()
+        except OSError:
+            pass
+    return render_template("offline.html", **_offline_ctx())
+
+
+@app.get("/api/offline")
+@login_required
+def api_offline():
+    return jsonify(offline.status())
+
+
+@app.post("/offline/run")
+@login_required
+def offline_run():
+    part = request.form.get("part")
+    parts = [part] if part in dict(offline.PARTS) else None
+    try:
+        started = offline.start(parts)
+    except ValueError:
+        started = False
+        flash("The Offline kit settings (data/offline.json) couldn't be read, so nothing was started.")
+    if started:
+        flash("Started. It runs in the background at low priority; you can leave this page.")
+    elif offline._state["running"]:
+        flash("Already running.")
+    elif not storage.ok():
+        flash("Not started: " + storage.reason())
+    return redirect(url_for("offline_page") + ("#" + ("os" if part == "ubuntu" else part) if parts else ""))
+
+
+@app.post("/offline/stop")
+@login_required
+def offline_stop():
+    offline.stop()
+    flash("Stopping after the current few MB. Half-downloaded files are kept and carried on next time.")
+    return redirect(url_for("offline_page"))
+
+
+@app.post("/offline/settings")
+@login_required
+def offline_settings():
+    f = request.form
+    what = f.get("what")
+    msgs = []
+
+    def keep(s, k):
+        try:
+            n = int(f.get("keep_" + k, ""))
+        except ValueError:
+            return
+        if 1 <= n <= 10:
+            s["keep"][k] = n
+
+    def ch(s):
+        if what == "main":
+            s["auto"] = f.get("auto") == "on"
+            try:
+                d = int(f.get("every_days", ""))
+            except ValueError:
+                d = 0
+            if d in offline.EVERY_CHOICES:
+                s["every_days"] = d
+            for p, _ in offline.PARTS:
+                s["parts"][p] = f.get("part_" + p) == "on"
+        elif what == "kiwix":
+            books, bad = offline.parse_books(" ".join(f.getlist("book")) + " " + f.get("more_books", ""))
+            s["books"] = books
+            keep(s, "kiwix")
+            if bad:
+                msgs.append("Not names of Kiwix books, left out: " + ", ".join(bad))
+        elif what == "ubuntu":
+            vers, bad = offline.parse_ubuntu(f.get("ubuntu", ""))
+            s["ubuntu"] = vers
+            s["ubuntu_kinds"] = [k for k in f.getlist("ubuntu_kind") if k in offline.UBUNTU_KINDS]
+            keep(s, "ubuntu")
+            if bad:
+                msgs.append("Ubuntu versions look like 24.04; left out: " + ", ".join(bad))
+        elif what == "nvidia":
+            s["nv_platforms"] = [k for k in f.getlist("nv_platform") if k in offline.NV_PLATFORMS]
+            keep(s, "nvidia")
+        elif what == "wheels":
+            w = s["wheels"]
+            w["pythons"] = [v for v in f.getlist("python") if v in offline.PYTHONS] or w["pythons"]
+            w["systems"] = [v for v in f.getlist("system") if v in offline.WHEEL_SYSTEMS]
+            if f.get("cuda") in offline.CUDA_CHOICES:
+                w["cuda"] = f.get("cuda")
+            w["sets"] = {k: f.get("set_" + k) == "on" for k, _, _ in offline.WHEEL_SETS}
+            pk, bad = offline.parse_packages(f.get("extra", ""))
+            w["extra"] = pk
+            keep(s, "wheels")
+            if bad:
+                msgs.append("Not pip package names, left out: " + ", ".join(bad[:10]))
+        elif what == "docker":
+            s["docker"]["skip"] = [x for x in re.split(r"[\s,]+", f.get("skip", "")) if x and offline.IMAGE_RE.match(x)]
+            keep(s, "docker")
+        elif what == "vscode":
+            ids, bad = offline.parse_extensions(f.get("extensions", ""))
+            s["extensions"] = ids
+            keep(s, "vscode")
+            if bad:
+                msgs.append("Not extension ids (publisher.name), left out: " + ", ".join(bad[:10]))
+    try:
+        offline.update_settings(ch)
+        flash("Saved." + (" " + " ".join(msgs) if msgs else ""))
+    except ValueError:
+        flash("The Offline kit settings (data/offline.json) couldn't be read. Nothing was changed; fix or remove the file.")
+    anchor = {"kiwix": "kiwix", "ubuntu": "os", "nvidia": "nvidia", "vscode": "vscode", "wheels": "wheels",
+              "docker": "docker"}.get(what, "")
+    return redirect(url_for("offline_page") + ("#" + anchor if anchor else ""))
+
+
+@app.post("/offline/comfy-nodes")
+@login_required
+def offline_comfy_nodes():
+    added, there, bad = [], 0, []
+    for line in (request.form.get("repos") or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            slug = repos.parse(line)
+        except ValueError:
+            bad.append(line)
+            continue
+        if repos.find(slug):
+            there += 1
+            continue
+        try:
+            added.append(repos.add(slug, releases=False))
+        except ValueError as e:
+            bad.append(f"{line} ({e})")
+    msg = f"Added {len(added)} to Repos" + (f"; {there} were there already" if there else "") + "."
+    if added:
+        msg += (" Copying them now." if repos.start(added) else " Another check is running: they are copied at the next one (or press Check all now on Repos).")
+    if bad:
+        msg += " Not added: " + "; ".join(bad[:10])
+    flash(msg)
+    return redirect(url_for("offline_page") + "#comfyui")
+
+
+@app.post("/offline/starter")
+@login_required
+def offline_starter():
+    import fnmatch
+    queued, have, problems, need = 0, 0, [], 0
+    plans = []
+    for s in offline.STARTER:
+        try:
+            files, _ = hub.list_files(s["repo"], "main")
+            picked = [f for f in files if not s["files"] or any(fnmatch.fnmatch(f["path"].rsplit("/", 1)[-1], p) for p in s["files"])]
+            if not picked:
+                raise hub.HubError("no matching files")
+            items = []
+            for f in picked:
+                _, full = dest_for(s["target"], s["repo"], f["path"], "")
+                if os.path.isfile(full) and os.path.getsize(full) == f["size"]:
+                    have += 1
+                    continue
+                items.append({"path": f["path"], "dest": full, "size": f["size"], "sha256": f["sha256"], "git_oid": f.get("git_oid")})
+            plans.append((s, items))
+            need += sum(i["size"] for i in items)
+        except (hub.HubError, requests.RequestException) as e:
+            problems.append(f"{s['repo']}: {e}")
+    if need + jobs.pending_bytes() > disk()["free"]:
+        flash(f"Not queued: needs {fmt_size(need)} plus the queue, and only {fmt_size(disk()['free'])} is free.")
+        return redirect(url_for("offline_page") + "#starter")
+    for s, items in plans:
+        if items:
+            queued += jobs.add(f"{s['repo']}@main", s["repo"], "main", items, s["target"])
+    library.invalidate()
+    flash(f"Queued {queued} file(s) ({fmt_size(need)})" + (f"; {have} already in the archive" if have else "") + "."
+          + (" Couldn't queue: " + "; ".join(problems) if problems else ""))
+    return redirect(url_for("downloads") if queued else url_for("offline_page") + "#starter")
 
 
 @app.get("/logs/<name>.txt")
@@ -2099,7 +2338,8 @@ def pcs_add_this_pc():
 if not SETUP_NEEDED:
     # in-memory "is anything running?" for the heartbeat; never touches the disks
     storage.set_busy(lambda: jobs.downloading() or bool(puller._state["running"]) or integrity._state["running"]
-                     or scanner._state["running"] or dedup._state["running"] or repos._state["running"] or installers._state["running"])
+                     or scanner._state["running"] or dedup._state["running"] or repos._state["running"] or installers._state["running"]
+                     or offline._state["running"])
     # PC: watch for an unplugged USB drive. NAS: nothing in the background, so idle disks can spin down
     storage.start(watch=STANDALONE)
 
@@ -2109,6 +2349,7 @@ if not SETUP_NEEDED:
         integrity.stop()
         scanner.stop()
         repos.stop()
+        offline.stop()
     storage.on_pause(_hold_everything)
     puller.start()
     if os.environ.get("INTEGRITY_AUTO", "1") != "0":
@@ -2117,6 +2358,7 @@ if not SETUP_NEEDED:
         scanner.start_scheduler()     # scans new downloads and PC copies, plus what is due once a day
     installers.start_auto()
     repos.start_auto()          # brings the GitHub copies up to date at the set interval
+    offline.start_auto()        # the Offline kit's monthly update, only once it is turned on
     if os.environ.get("INSTALLERS_AUTO", "1") != "0":
         installers.start([])     # at start: move v5.5's Installers folder into installers, list what is already there
 

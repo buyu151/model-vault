@@ -4696,3 +4696,441 @@ def test_scan_pauses_while_nas_busy(monkeypatch):
     assert calls and any("Paused while the NAS is busy (disks 70%)" in l for l in scanner.LOG.lines(30))
     assert scanner.progress()["busy"] is None
     os.remove(f)
+
+
+# ---------- Offline kit ----------
+def _offline_server(port, served):
+    """Fake Kiwix mirror, Ubuntu releases, NVIDIA redist folders and VS Code Marketplace."""
+    app2 = Flask("fakeoffline")
+    B = {}
+
+    def blob(name, n=3000):
+        return B.setdefault(name, os.urandom(n))
+
+    def ranged(data):
+        rng = request.headers.get("Range")
+        if rng:
+            start = int(re.match(r"bytes=(\d+)-", rng).group(1))
+            served.append(("range", start))
+            if start >= len(data):
+                return Response(status=416)
+            return Response(data[start:], status=206, headers={"Content-Range": f"bytes {start}-{len(data) - 1}/{len(data)}"})
+        served.append(("full", 0))
+        return Response(data)
+
+    def listing(names):
+        return "<html>" + "".join(f'<a href="{n}">{n}</a>' for n in names) + "</html>"
+
+    @app2.get("/zim/<sub>/")
+    def zdir(sub):
+        return listing({"wikipedia": ["../", "wikipedia_en_all_maxi_2026-01.zim", "wikipedia_en_all_maxi_2026-03.zim",
+                                      "wikipedia_en_all_maxi_mini_2026-03.zim", "wikipedia_en_all_nopic_2026-02.zim"],
+                        "stack_exchange": ["stackoverflow.com_en_all_2026-02.zim"]}.get(sub, []))
+
+    @app2.get("/zim/<sub>/<name>")
+    def zfile(sub, name):
+        if name.endswith(".sha256"):
+            if "stackoverflow" in name:
+                abort(404)          # no checksum published: still kept, unchecked
+            return hashlib.sha256(blob(name[:-7], 5000)).hexdigest() + "  " + name[:-7] + "\n"
+        return ranged(blob(name, 5000))
+
+    @app2.get("/ubuntu/<rel>/")
+    def udir(rel):
+        return listing([f"ubuntu-{rel}-desktop-amd64.iso", f"ubuntu-{rel}.1-desktop-amd64.iso", f"ubuntu-{rel}.1-live-server-amd64.iso", "SHA256SUMS"])
+
+    @app2.get("/ubuntu/<rel>/SHA256SUMS")
+    def usums(rel):
+        return "".join(f"{hashlib.sha256(blob(n)).hexdigest() if 'server' not in n else '0' * 64} *{n}\n"
+                       for n in (f"ubuntu-{rel}-desktop-amd64.iso", f"ubuntu-{rel}.1-desktop-amd64.iso", f"ubuntu-{rel}.1-live-server-amd64.iso"))
+
+    @app2.get("/ubuntu/<rel>/<name>")
+    def ufile(rel, name):
+        return ranged(blob(name))
+
+    def comp(path):
+        d = blob(path, 800)
+        return {"relative_path": path, "sha256": hashlib.sha256(d).hexdigest(), "size": str(len(d))}
+
+    @app2.get("/cuda/")
+    def cdir():
+        return listing(["redistrib_12.8.1.json", "redistrib_13.1.0.json", "index.html"])
+
+    @app2.get("/cuda/redistrib_13.1.0.json")
+    def cman():
+        return {"release_label": "13.1.0", "release_product": "cuda",
+                "cuda_nvcc": {"name": "nvcc", "linux-x86_64": comp("cuda_nvcc/linux-x86_64/cuda_nvcc-13.1.80-archive.tar.xz"),
+                              "windows-x86_64": comp("cuda_nvcc/windows-x86_64/cuda_nvcc-13.1.80-archive.zip"),
+                              "linux-sbsa": comp("cuda_nvcc/linux-sbsa/x.tar.xz")}}
+
+    @app2.get("/cudnn/")
+    def ddir():
+        return listing(["redistrib_9.10.0.json"])
+
+    @app2.get("/cudnn/redistrib_9.10.0.json")
+    def dman():
+        return {"release_label": "9.10.0", "cudnn": {"linux-x86_64": {"cuda12": comp("cudnn/linux-x86_64/cudnn-9.10-cuda12.tar.xz"),
+                                                                    "cuda13": comp("cudnn/linux-x86_64/cudnn-9.10-cuda13.tar.xz")}},
+                "evil": {"linux-x86_64": {"relative_path": "../../x.tar.xz", "sha256": "0" * 64}}}
+
+    @app2.get("/<kind>/<path:p>")
+    def nvfile(kind, p):
+        return ranged(blob(p, 800))
+
+    @app2.post("/gallery/extensionquery")
+    def gq():
+        ext = request.json["filters"][0]["criteria"][0]["value"]
+        if ext == "no.such":
+            return {"results": [{"extensions": []}]}
+        u = f"http://127.0.0.1:{port}/vsix/"
+        if ext == "ms-python.vscode-pylance":
+            return {"results": [{"extensions": [{"versions": [
+                {"version": "2025.9.1", "files": [{"assetType": "Microsoft.VisualStudio.Services.VSIXPackage", "source": u + "py"}],
+                 "properties": [{"key": "Microsoft.VisualStudio.Code.ExtensionDependencies", "value": "ms-python.python"}]}]}]}]}
+        dep = [{"key": "Microsoft.VisualStudio.Code.ExtensionDependencies", "value": "ms-python.vscode-pylance, bad id!"}]
+        pre = [{"key": "Microsoft.VisualStudio.Code.PreRelease", "value": "true"}]
+        return {"results": [{"extensions": [{"versions": [
+            {"version": "2.1.0", "properties": pre, "files": []},
+            {"version": "2.0.0", "targetPlatform": "win32-x64", "properties": dep, "files": [{"assetType": "Microsoft.VisualStudio.Services.VSIXPackage", "source": u + "w"}]},
+            {"version": "2.0.0", "targetPlatform": "linux-x64", "files": [{"assetType": "Microsoft.VisualStudio.Services.VSIXPackage", "source": u + "l"}]},
+            {"version": "2.0.0", "targetPlatform": "darwin-arm64", "files": [{"assetType": "Microsoft.VisualStudio.Services.VSIXPackage", "source": u + "m"}]},
+            {"version": "1.9.0", "files": [{"assetType": "Microsoft.VisualStudio.Services.VSIXPackage", "source": u + "old"}]},
+        ]}]}]}
+
+    @app2.get("/vsix/<k>")
+    def vsix(k):
+        return Response(blob("vsix-" + k, 300))
+
+    srv = make_server("127.0.0.1", port, app2, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, B
+
+
+def test_offline_kit_downloads(monkeypatch):
+    import offline
+    served = []
+    srv, B = _offline_server(18790, served)
+    base = "http://127.0.0.1:18790"
+    try:
+        monkeypatch.setattr(offline, "KIWIX", base + "/zim")
+        monkeypatch.setattr(offline, "UBUNTU", base + "/ubuntu")
+        monkeypatch.setattr(offline, "CUDA_REDIST", base + "/cuda")
+        monkeypatch.setattr(offline, "CUDNN_REDIST", base + "/cudnn")
+        monkeypatch.setattr(offline, "VSCODE_GALLERY", base + "/gallery")
+        monkeypatch.setattr(offline, "MIN_FREE", 0)
+        monkeypatch.setattr(offline, "PYTORCH_INDEX", "http://127.0.0.1:9/whl")     # never the internet
+        cfg = offline.settings()
+        cfg.update(books=["wikipedia_en_all_maxi", "stackoverflow.com_en_all", "nosuch_en_all"], ubuntu=["26.04"],
+                   extensions=["ms-python.python", "no.such"])
+        cfg["parts"].update(wheels=False, docker=False)
+        offline.save_settings(cfg)
+        kd = os.path.join(M, "offline", "kiwix")
+        os.makedirs(kd, exist_ok=True)
+        open(os.path.join(kd, "wikipedia_en_all_maxi_2026-01.zim"), "wb").write(b"old month")
+        # a part left by an earlier run (or the hand-run script): carried on with a Range request
+        new = "wikipedia_en_all_maxi_2026-03.zim"
+        whole = B.setdefault(new, os.urandom(5000))
+        open(os.path.join(kd, new + ".part"), "wb").write(whole[:1234])
+        assert offline.start()
+        wait_for(lambda: not offline._state["running"], timeout=30)
+        log = "\n".join(offline.LOG.lines(60))
+        assert open(os.path.join(kd, new), "rb").read() == whole
+        assert ("range", 1234) in served
+        assert open(os.path.join(kd, new + ".sha256")).read().split()[0] == hashlib.sha256(whole).hexdigest()
+        assert not os.path.exists(os.path.join(kd, "wikipedia_en_all_maxi_2026-01.zim"))     # keep newest 1
+        assert not os.path.exists(os.path.join(kd, "wikipedia_en_all_maxi_mini_2026-03.zim"))  # another book
+        assert os.path.exists(os.path.join(kd, "stackoverflow.com_en_all_2026-02.zim"))
+        assert "nosuch_en_all: not found" in log
+        ud = os.path.join(M, "offline", "os", "ubuntu")
+        assert os.path.exists(os.path.join(ud, "ubuntu-26.04.1-desktop-amd64.iso"))
+        assert not os.path.exists(os.path.join(ud, "ubuntu-26.04-desktop-amd64.iso"))         # newest point release only
+        assert not os.path.exists(os.path.join(ud, "ubuntu-26.04.1-live-server-amd64.iso"))   # wrong checksum: not kept
+        assert "SHA-256 doesn't match" in log
+        nd = os.path.join(M, "offline", "nvidia")
+        assert os.path.exists(os.path.join(nd, "cuda", "13.1.0", "cuda_nvcc", "windows-x86_64", "cuda_nvcc-13.1.80-archive.zip"))
+        assert os.path.exists(os.path.join(nd, "cuda", "13.1.0", "cuda_nvcc", "linux-x86_64", "cuda_nvcc-13.1.80-archive.tar.xz"))
+        assert not os.path.exists(os.path.join(nd, "cuda", "13.1.0", "cuda_nvcc", "linux-sbsa"))
+        assert os.path.exists(os.path.join(nd, "cuda", "13.1.0", "HOW-TO-INSTALL.txt"))
+        assert "cuDNN: failed: unsafe file name" in log     # nothing outside its folder, ever
+        assert not os.path.exists(os.path.join(M, "x.tar.xz"))
+        vd = os.path.join(M, "offline", "vscode", "extensions", "ms-python.python")
+        assert sorted(os.listdir(vd)) == ["ms-python.python-2.0.0@linux-x64.vsix", "ms-python.python-2.0.0@linux-x64.vsix.sha256",
+                                          "ms-python.python-2.0.0@win32-x64.vsix", "ms-python.python-2.0.0@win32-x64.vsix.sha256"]
+        assert "no.such: failed: not found" in log
+        pyl = os.path.join(M, "offline", "vscode", "extensions", "ms-python.vscode-pylance", "ms-python.vscode-pylance-2025.9.1.vsix")
+        assert os.path.exists(pyl) and "(needed by ms-python.python)" in log
+        sm = offline.summary()
+        assert sm["nvidia"]["cuda"][0]["version"] == "13.1.0" and sm["nvidia"]["cuda"][0]["files"] == 2
+        assert any(e["id"] == "ms-python.vscode-pylance" and e["needed"] for e in sm["extensions"])
+        # pruning only touches version folders the app made (they hold NVIDIA's manifest)
+        os.makedirs(os.path.join(nd, "cuda", "11.8-mine"))
+        os.makedirs(os.path.join(nd, "cuda", "12.0.0"))
+        open(os.path.join(nd, "cuda", "12.0.0", "redistrib_12.0.0.json"), "w").write("{}")
+        os.makedirs(os.path.join(nd, "cuda", "12.4.0"))
+        open(os.path.join(nd, "cuda", "12.4.0", "redistrib_12.4.0.json"), "w").write("{}")
+        assert sm["kiwix"][0]["files"][0]["date"] == "2026-03"
+        # second run: nothing downloaded again
+        served.clear()
+        offline.LOG._lines = []
+        assert offline.start(["kiwix", "nvidia"])
+        wait_for(lambda: not offline._state["running"], timeout=30)
+        assert not [s for s in served if s[0] in ("full", "range")]
+        assert "2026-03 already kept" in "\n".join(offline.LOG.lines(30))
+        assert sorted(os.listdir(os.path.join(nd, "cuda"))) == ["11.8-mine", "12.4.0", "13.1.0"]   # keep newest 2
+    finally:
+        srv.shutdown()
+
+
+def test_offline_stop_keeps_the_part(monkeypatch):
+    import offline
+    data = os.urandom(3 * 1024 * 1024)
+    app2 = Flask("slowkiwix")
+
+    @app2.get("/zim/wikipedia/")
+    def ls():
+        return '<a href="wikipedia_en_all_nopic_2026-02.zim">x</a>'
+
+    @app2.get("/zim/wikipedia/<name>")
+    def f(name):
+        if name.endswith(".sha256"):
+            abort(404)
+        start = int(re.match(r"bytes=(\d+)-", request.headers.get("Range", "bytes=0-")).group(1))
+
+        def gen():
+            for i in range(start, len(data), 64 * 1024):
+                time.sleep(0.03)
+                yield data[i:i + 64 * 1024]
+        return Response(gen(), status=206 if start else 200, headers={"Content-Length": str(len(data) - start)})
+    srv = make_server("127.0.0.1", 18791, app2, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(offline, "KIWIX", "http://127.0.0.1:18791/zim")
+        monkeypatch.setattr(offline, "MIN_FREE", 0)
+        monkeypatch.setattr(offline, "CHUNK", 64 * 1024)
+        cfg = offline.settings()
+        cfg.update(books=["wikipedia_en_all_nopic"])
+        offline.save_settings(cfg)
+        part = os.path.join(M, "offline", "kiwix", "wikipedia_en_all_nopic_2026-02.zim.part")
+        assert offline.start(["kiwix"])
+        wait_for(lambda: os.path.exists(part) and os.path.getsize(part) > 100000, timeout=10)
+        offline.stop()
+        wait_for(lambda: not offline._state["running"], timeout=10)
+        assert os.path.exists(part) and os.path.getsize(part) < len(data)
+        assert any("Stopped (stopped)" in l for l in offline.LOG.lines(10))
+        assert offline.start(["kiwix"])
+        wait_for(lambda: not offline._state["running"], timeout=30)
+        dest = part[:-5]
+        assert open(dest, "rb").read() == data and not os.path.exists(part)
+    finally:
+        srv.shutdown()
+
+
+def test_offline_page_settings_nodes_and_starter(c, monkeypatch):
+    import offline
+    import repos
+    r = c.get("/offline")
+    assert r.status_code == 200
+    html = r.get_data(as_text=True)
+    assert "Ready for a day without internet?" in html and "Windows install ISO" in html and "Offline kit" in html
+    assert os.path.isdir(os.path.join(M, "offline", "os", "windows"))
+    r = c.post("/offline/settings", data={"csrf": c.token, "what": "kiwix", "book": ["wikipedia_en_all_maxi"],
+                                         "more_books": "wikipedia_de_all_maxi_2026-01.zim, Bad!Name, stack_exchange/math.stackexchange.com_en_all",
+                                         "keep_kiwix": "2"}, follow_redirects=True)
+    s = offline.settings()
+    assert s["books"] == ["wikipedia_en_all_maxi", "wikipedia_de_all_maxi", "stack_exchange/math.stackexchange.com_en_all"]
+    assert s["keep"]["kiwix"] == 2
+    assert "left out: bad!name" in r.get_data(as_text=True)
+    assert offline.book_dir("stack_exchange/math.stackexchange.com_en_all") == ["stack_exchange", "math.stackexchange.com_en_all"]
+    assert offline.book_dir("superuser.com_en_all") == ("stack_exchange", "superuser.com_en_all")
+    assert offline.book_dir("devdocs_en_python") == ("devdocs", "devdocs_en_python")
+    c.post("/offline/settings", data={"csrf": c.token, "what": "vscode", "extensions": "ms-python.python@2025.1.0\nContinue.continue\nnot an id"})
+    assert offline.settings()["extensions"] == ["ms-python.python", "Continue.continue"]
+    c.post("/offline/settings", data={"csrf": c.token, "what": "ubuntu", "ubuntu": "24.04, 26.04, 99", "ubuntu_kind": ["desktop"]})
+    assert offline.settings()["ubuntu"] == ["26.04", "24.04"] and offline.settings()["ubuntu_kinds"] == ["desktop"]
+    c.post("/offline/settings", data={"csrf": c.token, "what": "main", "auto": "on", "every_days": "14", "part_kiwix": "on"})
+    s = offline.settings()
+    assert s["auto"] and s["every_days"] == 14 and s["parts"] == {"docker": False, "nvidia": False, "ubuntu": False, "vscode": False, "wheels": False, "kiwix": True}
+    # ComfyUI custom nodes go onto the Repos list
+    started = []
+    monkeypatch.setattr(repos, "start", lambda slugs=None, auto=False: started.append(slugs) or True)
+    r = c.post("/offline/comfy-nodes", data={"csrf": c.token, "repos": "https://github.com/city96/ComfyUI-GGUF\n# a comment\nrgthree/rgthree-comfy\nhttps://gitlab.com/x/y"},
+               follow_redirects=True)
+    t = r.get_data(as_text=True)
+    assert "Added 2 to Repos" in t and "gitlab.com/x/y" in t
+    assert started == [["city96/ComfyUI-GGUF", "rgthree/rgthree-comfy"]]
+    r = c.post("/offline/comfy-nodes", data={"csrf": c.token, "repos": "city96/ComfyUI-GGUF"}, follow_redirects=True)
+    assert "Added 0 to Repos; 1 were there already" in r.get_data(as_text=True)
+    for slug in ("city96/ComfyUI-GGUF", "rgthree/rgthree-comfy"):
+        repos.remove(slug)
+    # starter pack: queued through Downloads, only the files asked for
+    monkeypatch.setattr(offline, "STARTER", [{"repo": "acme/model", "what": "x", "target": "lms", "files": ["*Q4_K_M.gguf"]},
+                                             {"repo": "acme/gone", "what": "y", "target": "hf", "files": None}])
+    q4 = os.path.join(M, "LM_Studio", "models", "acme", "model", "model-Q4_K_M.gguf")
+    if os.path.exists(q4):
+        os.remove(q4)       # an earlier test downloaded it
+    r = c.post("/offline/starter", data={"csrf": c.token}, follow_redirects=True)
+    t = r.get_data(as_text=True)
+    assert "Queued 1 file(s)" in t and "acme/gone" in t
+    rows = wait_jobs()
+    assert any(j["path"] == "model-Q4_K_M.gguf" and j["status"] == "done" for j in rows)
+    r = c.post("/offline/starter", data={"csrf": c.token}, follow_redirects=True)
+    assert "Queued 0 file(s)" in r.get_data(as_text=True) and "1 already in the archive" in r.get_data(as_text=True)
+    c.post("/jobs/clear", data={"csrf": c.token})
+
+
+def test_installers_listing_and_python(monkeypatch):
+    import installers
+    app2 = Flask("fakelisting")
+
+    @app2.get("/rel/kiwix-desktop/")
+    def kd():
+        return '<a href="kiwix-desktop_windows_x64_2.4.1.zip">a</a><a href="kiwix-desktop_windows_x64_2.10.0.zip">b</a><a href="kiwix-desktop_x86_64_2.4.1.appimage">c</a>'
+
+    @app2.get("/py/")
+    def py():
+        return '<a href="3.12.10/">x</a><a href="3.12.12/">y</a><a href="3.13.1/">z</a><a href="3.12.9/">w</a>'
+
+    @app2.route("/py/<v>/<name>", methods=["GET", "HEAD"])
+    def pyf(v, name):
+        if v == "3.12.12":
+            abort(404)          # a source-only security release: no Windows installer
+        return Response(b"MZ" + v.encode())
+    srv = make_server("127.0.0.1", 18792, app2, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        http = installers._session()
+        src = {"id": "kiwix-win", "kind": "listing", "url": "http://127.0.0.1:18792/rel/kiwix-desktop/",
+               "pattern": r"^kiwix-desktop_windows_x64_(\d+(?:\.\d+)+)\.zip$"}
+        ver, files, _ = installers._latest(src, http)
+        assert ver == "2.10.0" and files == [("kiwix-desktop_windows_x64_2.10.0.zip", "http://127.0.0.1:18792/rel/kiwix-desktop/kiwix-desktop_windows_x64_2.10.0.zip")]
+        monkeypatch.setattr(installers, "PYTHON_FTP", "http://127.0.0.1:18792/py")
+        ver, files, _ = installers._latest({"id": "p", "kind": "python-org", "series": "3.12"}, http)
+        assert ver == "3.12.10" and files[0][0] == "python-3.12.10-amd64.exe"
+        ids = {s["id"] for s in installers.SOURCES}
+        assert {"vscode-win", "vscode-linux", "kiwix-win", "rufus-win", "7zip-win", "python312-win", "vcredist-win"} <= ids
+        assert installers._version_from_name("VSCodeUserSetup-x64-1.107.1.exe") == "1.107.1"
+    finally:
+        srv.shutdown()
+
+
+def _wheel(name, ver):
+    import zipfile
+    buf = io.BytesIO()
+    dist = name.replace("-", "_")
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr(f"{dist}/__init__.py", "")
+        z.writestr(f"{dist}-{ver}.dist-info/METADATA", f"Metadata-Version: 2.1\nName: {name}\nVersion: {ver}\n")
+        z.writestr(f"{dist}-{ver}.dist-info/WHEEL", "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+        z.writestr(f"{dist}-{ver}.dist-info/RECORD", "")
+    return f"{dist}-{ver}-py3-none-any.whl", buf.getvalue()
+
+
+def test_offline_python_wheels(monkeypatch):
+    import offline
+    versions = {"v": ["1.0"]}
+    app2 = Flask("fakepypi")
+
+    @app2.get("/simple/<pkg>/")
+    def simple(pkg):
+        if pkg != "demo-pkg":
+            abort(404)
+        return "<html><body>" + "".join(f'<a href="/files/{_wheel("demo-pkg", v)[0]}">{_wheel("demo-pkg", v)[0]}</a>'
+                                        for v in versions["v"]) + "</body></html>"
+
+    @app2.get("/files/<name>")
+    def files(name):
+        v = re.search(r"-(\d+\.\d+)-", name).group(1)
+        return Response(_wheel("demo-pkg", v)[1])
+    srv = make_server("127.0.0.1", 18793, app2, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(offline, "PYPI_INDEX", "http://127.0.0.1:18793/simple")
+        monkeypatch.setattr(offline, "_torch_index", lambda http, choice: "http://127.0.0.1:18793/simple")   # never the internet
+        cfg = offline.settings()
+        import subprocess as sp
+        import repos
+        work = os.path.join(TMP, "comfynode-src")
+        sp.run(["git", "init", "-q", work], check=True)
+        open(os.path.join(work, "requirements.txt"), "w").write("# needs\ndemo-pkg\n-e git+https://x/y\n")
+        sp.run(["git", "-C", work, "add", "."], check=True)
+        sp.run(["git", "-C", work, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"], check=True)
+        bare = repos.path_of("acme/ComfyUI-Demo")
+        os.makedirs(os.path.dirname(bare), exist_ok=True)
+        sp.run(["git", "clone", "-q", "--bare", work, bare], check=True)
+        repos.add("acme/ComfyUI-Demo")
+        found = dict(offline._comfy_node_requirements())
+        assert offline._req_lines(found["acme/ComfyUI-Demo"]) == ["demo-pkg"]
+        cfg["wheels"].update(pythons=["3.12"], systems=["linux", "windows"], sets={k: k == "comfy_nodes" for k, _, _ in offline.WHEEL_SETS},
+                             extra=["no-such-pkg"])
+        cfg["keep"]["wheels"] = 2
+        offline.save_settings(cfg)
+        lin = offline.wheel_dir("linux", "3.12")
+
+        def run():
+            offline.LOG._lines = []
+            assert offline.start(["wheels"])
+            wait_for(lambda: not offline._state["running"], timeout=120)
+            return "\n".join(offline.LOG.lines(40))
+        log = run()
+        assert sorted(x for x in os.listdir(lin) if x.endswith(".whl")) == ["demo_pkg-1.0-py3-none-any.whl"]
+        assert os.listdir(offline.wheel_dir("windows", "3.12")) == ["demo_pkg-1.0-py3-none-any.whl"]
+        assert "no-such-pkg failed" in log and "no old wheels were deleted" in log
+        assert os.path.exists(os.path.join(M, "offline", "python-wheels", "HOW-TO-INSTALL.txt"))
+        cfg = offline.settings()
+        cfg["wheels"]["extra"] = []
+        offline.save_settings(cfg)
+        versions["v"] = ["1.0", "2.0"]
+        run()
+        assert sorted(x for x in os.listdir(lin) if x.endswith(".whl")) == ["demo_pkg-1.0-py3-none-any.whl", "demo_pkg-2.0-py3-none-any.whl"]
+        log = run()        # 1.0 not needed by the last 2 good runs: deleted
+        assert sorted(x for x in os.listdir(lin) if x.endswith(".whl")) == ["demo_pkg-2.0-py3-none-any.whl"]
+        assert "deleted 2 wheel(s) that newer versions replaced" in log
+        sm = offline.summary()
+        assert any(w["folder"] == "linux-py3.12" and w["files"] == 1 for w in sm["wheels"])
+    finally:
+        repos.remove("acme/ComfyUI-Demo")
+        srv.shutdown()
+
+
+def test_offline_docker_images(monkeypatch, c):
+    import gzip as gz
+    import offline
+    tars = {"app:local": b"TAR-app" * 1000, "clamav/clamav:1.5_base": b"TAR-clam" * 1000}
+    ids = {"app:local": "sha256:" + "a" * 64, "clamav/clamav:1.5_base": "sha256:" + "b" * 64}
+    app2 = Flask("fakedocker")
+
+    @app2.get("/images/json")
+    def ims():
+        return [{"Id": ids[t], "RepoTags": [t], "Size": len(b)} for t, b in tars.items()] + [{"Id": "sha256:" + "c" * 64, "RepoTags": ["<none>:<none>"]}]
+
+    @app2.get("/images/<path:name>/get")
+    def get(name):
+        return Response(tars[name])
+    srv = make_server("127.0.0.1", 18794, app2, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(offline, "DOCKER_API", "http://127.0.0.1:18794")
+        monkeypatch.setattr(offline, "MIN_FREE", 0)
+        cfg = offline.settings()
+        cfg["docker"]["skip"] = ["clamav/*"]
+        cfg["keep"]["docker"] = 1
+        offline.save_settings(cfg)
+        assert offline.start(["docker"])
+        wait_for(lambda: not offline._state["running"], timeout=30)
+        d = os.path.join(M, "offline", "docker-images")
+        f = os.path.join(d, "app_local__aaaaaaaaaaaa.tar.gz")
+        assert gz.open(f).read() == tars["app:local"]
+        assert open(f + ".sha256").read().split()[0] == hashlib.sha256(open(f, "rb").read()).hexdigest()
+        assert not [n for n in os.listdir(d) if n.startswith("clamav")]
+        assert open(os.path.join(d, "image-list.txt")).read() == "app:local\n"
+        # the image changes: saved again, the older save goes (keep newest 1)
+        os.utime(f, (time.time() - 100, time.time() - 100))
+        ids["app:local"] = "sha256:" + "d" * 64
+        tars["app:local"] = b"TAR-app2" * 1000
+        assert offline.start(["docker"])
+        wait_for(lambda: not offline._state["running"], timeout=30)
+        assert sorted(n for n in os.listdir(d) if n.endswith(".tar.gz")) == ["app_local__dddddddddddd.tar.gz"]
+        html = c.get("/offline").get_data(as_text=True)
+        assert "app_local__dddddddddddd.tar.gz" in html and "Docker images of the NAS" in html
+    finally:
+        srv.shutdown()
