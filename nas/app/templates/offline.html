@@ -15,13 +15,13 @@
     Downloads <b>carry on where they stopped</b> after a pause or restart, wait while the {{ 'computer' if standalone else 'NAS' }} is busy, and keep {{ min_free|size }} free for models. An older version is deleted only once the newer one is complete and checked.</p>
   <p style="margin:0 0 12px">The offline kit uses <b>{{ sm.total|size }}</b> <span class="muted">({{ disk.free|size }} free)</span></p>
   {% if st.running %}<p id="oprog" style="margin:0 0 10px"><span class="st running">{{ st.part or 'Starting' }}</span> <span id="ofile" class="mono">{{ st.file or '' }}</span> <span id="opct" class="muted"></span> <span id="owait" class="warn">{{ ('Waiting: the NAS is busy (' ~ st.waiting ~ ')') if st.waiting else '' }}</span></p>{% endif %}
-  <form method="post" action="{{ url_for('offline_settings') }}" class="row" style="gap:14px;flex-wrap:wrap">
+  <form method="post" action="{{ url_for('offline_settings') }}" class="row" id="omain" style="gap:14px;flex-wrap:wrap">
     <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="what" value="main">
     <label><input type="checkbox" name="auto" {{ 'checked' if cfg.auto }}> Look for new versions by itself every</label>
     <select name="every_days">{% for d in every %}<option value="{{ d }}" {{ 'selected' if cfg.every_days == d }}>{{ d }} days</option>{% endfor %}</select>
     {% for p, label in parts if not (p == 'docker' and standalone) %}<label class="muted"><input type="checkbox" name="part_{{ p }}" {{ 'checked' if cfg.parts[p] }}> {{ label }}</label>{% endfor %}
-    <button class="small">Save</button>
-    <span class="muted">{% if cfg.auto and next_auto %}Next {{ next_auto|int|timestamp if cfg.last_auto else 'within 10 minutes' }}.{% else %}Only when you press Get everything now (or Get now on a tab).{% endif %}</span>
+    <noscript><button class="small">Save</button></noscript>
+    <span class="muted" id="onext">{{ auto_note }}</span> <span class="muted" id="osaved"></span>
   </form>
   <div class="row" style="justify-content:flex-end;margin-top:12px"><button type="button" class="small copylog" data-src="{{ url_for('log_file', name='offline') }}" title="Copy the whole Offline kit log">Copy log</button></div>
   <pre id="olog" class="mono" style="max-height:240px;overflow:auto;background:var(--deep);padding:10px;border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0 0{{ '' if st.log else ';display:none' }}">{{ st.log[-40:]|join('\n') }}</pre>
@@ -202,6 +202,19 @@
 {% block scripts %}
 <script src="{{ url_for('static', filename='tabs.js') }}"></script>
 <script src="{{ url_for('static', filename='logtools.js') }}"></script>
+<script>
+// the auto box, the interval and the parts save as soon as they change: no Save button to miss
+(()=>{const form=document.getElementById('omain');if(!form)return;const note=document.getElementById('osaved');let timer;
+  form.addEventListener('submit',e=>e.preventDefault());
+  form.addEventListener('change',async e=>{const el=e.target,boxes=[...form.querySelectorAll('input,select')];
+    const fd=new FormData(form);           // read the form first: disabled boxes are left out of FormData
+    boxes.forEach(b=>b.disabled=true);note.textContent='Saving...';clearTimeout(timer);
+    try{const r=await fetch(form.action,{method:'POST',body:fd,headers:{'X-Requested-With':'fetch'}});
+      const d=await r.json();if(!r.ok||!d.ok)throw new Error(d.error||'');
+      document.getElementById('onext').textContent=d.next;note.textContent='Saved.';timer=setTimeout(()=>note.textContent='',4000)}
+    catch(err){if(el.type==='checkbox')el.checked=!el.checked;note.textContent=err.message||"Couldn't save, try again."}
+    finally{boxes.forEach(b=>b.disabled=false)}})})();
+</script>
 {% if st.running %}
 <script>
 const fmt=n=>n>=1073741824?(n/1073741824).toFixed(1)+' GB':(n/1048576).toFixed(0)+' MB';

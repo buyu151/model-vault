@@ -5147,6 +5147,27 @@ def test_offline_page_settings_nodes_and_starter(c, monkeypatch):
     c.post("/offline/settings", data={"csrf": c.token, "what": "main", "auto": "on", "every_days": "14", "part_kiwix": "on"})
     s = offline.settings()
     assert s["auto"] and s["every_days"] == 14 and s["parts"] == {"docker": False, "nvidia": False, "ubuntu": False, "vscode": False, "wheels": False, "kiwix": True}
+    # the auto row saves in place (no Save button to miss) and the page shows it ticked afterwards
+    fx = {"X-Requested-With": "fetch"}
+    r = c.post("/offline/settings", headers=fx, data={"csrf": c.token, "what": "main", "every_days": "14", "part_kiwix": "on"})
+    assert r.get_json()["ok"] and r.get_json()["auto"] is False and "Only when you press" in r.get_json()["next"]
+    assert not offline.settings()["auto"]
+    r = c.post("/offline/settings", headers=fx, data={"csrf": c.token, "what": "main", "auto": "on", "every_days": "30",
+                                                      "part_kiwix": "on", "part_wheels": "on"})
+    d = r.get_json()
+    assert d["ok"] and d["auto"] is True and d["next"].startswith("Next ")
+    s = offline.settings()
+    assert s["auto"] and s["every_days"] == 30 and s["parts"]["wheels"] and not s["parts"]["nvidia"]
+    with open(offline._settings_path(), encoding="utf-8") as f:        # on disk, so it survives a restart or rebuild
+        assert json.load(f)["auto"] is True
+    html = c.get("/offline").get_data(as_text=True)
+    assert '<input type="checkbox" name="auto" checked>' in html and 'id="omain"' in html
+    # the in-place save reads the form before disabling it (disabled controls, like the interval, are left out of
+    # FormData); the server side of the interval is checked above, this guards the page's script order
+    js = html[html.index("const form=document.getElementById('omain')"):]
+    assert js.index("new FormData(form)") < js.index("b.disabled=true")
+    assert "Looking for new versions by itself: on, every 30 days." in "\n".join(offline.LOG.lines())
+    assert c.post("/offline/settings", headers=fx, data={"csrf": c.token, "what": "kiwix"}).status_code == 400
     # ComfyUI custom nodes go onto the Repos list
     started = []
     monkeypatch.setattr(repos, "start", lambda slugs=None, auto=False: started.append(slugs) or True)

@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- **Offline kit: the "Look for new versions by itself" box saves as soon as you tick it.** Before, the box, the interval and the part boxes only took effect after pressing **Save** at the end of the row, so ticking the box and leaving the page lost it. The row now saves in place (no reload, no jump), says **Saved.** and shows when the next check is, and the Offline kit log notes each time it is turned on or off.
 - **Keep for all installers.** The Installers page has one **Keep for all installers** box (every version, or the newest 1 to 20) that sets how many versions every installer keeps, so they no longer have to be set one by one. Each installer's own **Keep** box now starts on **as for all (...)**; choosing **every version** or a number there gives that installer its own setting, which wins over the one for all. Tick **also installers with their own setting** to put every installer on the same number.
   - **Preview** lists, per installer, which older versions would be deleted and how much space that frees, with the total. Deleting only happens after you type the one-time code it shows (5 minutes, 5 tries), and only if nothing changed since the preview (a check that kept a new version means a new preview). A number that deletes nothing saves straight away.
   - From then on, each check deletes the oldest version past the limit by itself, as before. Settings saved before this update are kept: installers that had a number keep it as their own setting, the rest follow the setting for all (every version until you change it).
