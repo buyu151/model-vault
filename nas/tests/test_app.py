@@ -5255,3 +5255,219 @@ def test_offline_docker_images(monkeypatch, c):
         assert "app_local__dddddddddddd.tar.gz" in html and "Docker images of the NAS" in html
     finally:
         srv.shutdown()
+
+
+# ---------- Mirror to a second NAS ----------
+def _mirror_setup(monkeypatch, name):
+    import mirror
+    dest = os.path.join(TMP, name)
+    monkeypatch.setattr(mirror, "MIRROR_ROOT", os.path.join(TMP, name))
+    monkeypatch.setenv("MIRROR_ALLOW_SAME_DISK", "1")      # the test folders share one disk
+    os.makedirs(dest, exist_ok=True)
+    for rel, b in {"mirrorsrc/kit/a.bin": os.urandom(3 * 1024 * 1024 + 7), "mirrorsrc/kit/b.txt": b"bbb",
+                   "mirrorsrc/kit/x.part": b"half", "LM_Studio/models/mo/mirror-m/w.gguf": b"w" * 5000,
+                   "ComfyUI/models/loras/mirror-l.safetensors": b"l" * 300}.items():
+        p = os.path.join(M, *rel.split("/"))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(b)
+    blob = b"OLLAMA-BLOB" * 100
+    dg = hashlib.sha256(blob).hexdigest()
+    bp = os.path.join(M, "Ollama", "models", "blobs", "sha256-" + dg)
+    os.makedirs(os.path.dirname(bp), exist_ok=True)
+    open(bp, "wb").write(blob)
+    mp = os.path.join(M, "Ollama", "models", "manifests", "registry.ollama.ai", "library", "mirrortest", "latest")
+    os.makedirs(os.path.dirname(mp), exist_ok=True)
+    json.dump({"config": {}, "layers": [{"digest": "sha256:" + dg, "size": len(blob)}]}, open(mp, "w"))
+    os.makedirs(os.path.join(os.environ["DATA_DIR"], "secrets"), exist_ok=True)
+    open(os.path.join(os.environ["DATA_DIR"], "secrets", "mirror-test-key"), "w").write("s3cret")
+    import sqlite3
+    db = sqlite3.connect(os.path.join(os.environ["DATA_DIR"], "mirror-test.db"))
+    db.execute("create table if not exists t (x)")
+    db.execute("insert into t values (42)")
+    db.commit()
+    db.close()
+    cfg = mirror.settings()
+    cfg.update(target=os.path.join(dest, "copy"), items=["dir:mirrorsrc", "lms:mo/mirror-m", "ollama:mirrortest:latest",
+                                                         "comfy:loras/mirror-l.safetensors", "data"],
+               verify=True, remove_gone=False, keep_free_gb=0, marker_id="", secrets=False)
+    mirror.save_settings(cfg)
+    return mirror, os.path.join(dest, "copy"), dg
+
+
+def _mirror_run(mirror, mode="copy"):
+    assert mirror.start(mode)
+    wait_for(lambda: not mirror._state["running"], timeout=30)
+    return runstate_load("mirror" if mode == "copy" else "mirror-preview")
+
+
+def runstate_load(name):
+    import runstate
+    return runstate.load(name)
+
+
+def test_mirror_copies_only_what_is_ticked_and_sets_aside(monkeypatch):
+    mirror, dest, dg = _mirror_setup(monkeypatch, "mirror1")
+    rec = _mirror_run(mirror, "preview")
+    assert rec["finished"] and rec["need"] > 3 * 1024 * 1024 and rec["fits"]
+    assert not os.path.exists(dest)            # a check writes nothing
+    rec = _mirror_run(mirror)
+    assert rec["finished"] and not rec["failed"], rec
+    same = lambda rel: open(os.path.join(dest, *rel.split("/")), "rb").read() == open(os.path.join(M, *rel.split("/")), "rb").read()
+    for rel in ("mirrorsrc/kit/a.bin", "mirrorsrc/kit/b.txt", "LM_Studio/models/mo/mirror-m/w.gguf",
+                "ComfyUI/models/loras/mirror-l.safetensors", "Ollama/models/blobs/sha256-" + dg,
+                "Ollama/models/manifests/registry.ollama.ai/library/mirrortest/latest"):
+        assert same(rel), rel
+    assert not os.path.exists(os.path.join(dest, "mirrorsrc", "kit", "x.part"))     # unfinished downloads stay behind
+    assert not os.path.exists(os.path.join(dest, "installers"))                    # not ticked
+    assert os.path.exists(os.path.join(dest, mirror.MARKER))
+    data = os.path.join(dest, "_app-data")
+    assert not os.path.exists(os.path.join(data, "secrets"))                       # keys only when asked
+    import sqlite3
+    assert sqlite3.connect(os.path.join(data, "mirror-test.db")).execute("select x from t").fetchone() == (42,)
+    assert not [n for n in os.listdir(os.path.join(dest, "mirrorsrc", "kit")) if n.endswith(mirror.PART)]
+    st = os.stat(os.path.join(dest, "mirrorsrc", "kit", "a.bin"))
+    assert abs(st.st_mtime - os.stat(os.path.join(M, "mirrorsrc", "kit", "a.bin")).st_mtime) < 1
+    # nothing new: nothing copied (app data aside, which changes as it runs)
+    rec = _mirror_run(mirror)
+    assert rec["finished"] and not [i for i in rec["items"] if i["item"] != "data" and i["todo"]]
+    import mirror as _m
+    snap = [f for f in _m.expand("data")["files"] if f["rel"].endswith("mirror-test.db")][0]
+    assert _m._same((1, snap["mtime"]), snap)        # a database counts by date: its backup's size differs
+    # a change, a new file and a deleted one; "keep it exact" moves the deleted one aside
+    time.sleep(0.05)
+    open(os.path.join(M, "mirrorsrc", "kit", "b.txt"), "wb").write(b"changed!")
+    open(os.path.join(M, "mirrorsrc", "kit", "c.txt"), "wb").write(b"new")
+    os.remove(os.path.join(M, "LM_Studio", "models", "mo", "mirror-m", "w.gguf"))
+    open(os.path.join(M, "LM_Studio", "models", "mo", "mirror-m", "w2.gguf"), "wb").write(b"2")
+    rec = _mirror_run(mirror)
+    assert same("mirrorsrc/kit/b.txt") and same("mirrorsrc/kit/c.txt") and rec["removed"] == 0
+    assert os.path.exists(os.path.join(dest, "LM_Studio", "models", "mo", "mirror-m", "w.gguf"))   # left there
+    mirror.update_settings(lambda s: s.update(remove_gone=True))
+    rec = _mirror_run(mirror)
+    assert rec["removed"] == 1
+    assert not os.path.exists(os.path.join(dest, "LM_Studio", "models", "mo", "mirror-m", "w.gguf"))
+    day = time.strftime("%Y-%m-%d")
+    assert os.path.exists(os.path.join(dest, mirror.REMOVED, day, "LM_Studio", "models", "mo", "mirror-m", "w.gguf"))
+    # an item no longer in the archive: its copy is never touched
+    shutil.rmtree(os.path.join(M, "LM_Studio", "models", "mo", "mirror-m"))
+    rec = _mirror_run(mirror)
+    assert os.path.exists(os.path.join(dest, "LM_Studio", "models", "mo", "mirror-m", "w2.gguf"))
+    assert not next(i for i in rec["items"] if i["item"] == "lms:mo/mirror-m")["found"]
+    # saved keys go only when ticked
+    mirror.update_settings(lambda s: s.update(secrets=True))
+    _mirror_run(mirror)
+    assert open(os.path.join(data, "secrets", "mirror-test-key")).read() == "s3cret"
+
+
+def test_mirror_carries_on_after_a_stop_and_leaves_space(monkeypatch):
+    mirror, dest, _ = _mirror_setup(monkeypatch, "mirror2")
+    import nasload
+    monkeypatch.setattr(mirror, "CHUNK", 1024 * 1024)
+    monkeypatch.setattr(mirror, "BUSY_EVERY", 1)
+    mirror.update_settings(lambda s: s.update(items=["dir:mirrorsrc"]))
+    calls = []
+
+    def stop_once(stop, note=None, sleep=None):
+        calls.append(1)
+        if len(calls) == 2:
+            mirror._stop.set()           # like Pause everything, in the middle of a.bin
+        return False
+    monkeypatch.setattr(nasload, "wait_quiet", stop_once)
+    rec = _mirror_run(mirror)
+    assert not rec["finished"] and rec["unfinished"] and "Stopped" in rec["error"]
+    part = os.path.join(dest, "mirrorsrc", "kit", "a.bin" + mirror.PART)
+    assert os.path.getsize(part) == 2 * 1024 * 1024
+    assert not os.path.exists(os.path.join(dest, "mirrorsrc", "kit", "a.bin"))
+    monkeypatch.setattr(nasload, "wait_quiet", lambda *a, **k: False)
+    rec = _mirror_run(mirror)
+    assert rec["finished"] and not rec["unfinished"]
+    assert open(os.path.join(dest, "mirrorsrc", "kit", "a.bin"), "rb").read() == open(os.path.join(M, "mirrorsrc", "kit", "a.bin"), "rb").read()
+    assert any("Carrying on mirrorsrc/kit/a.bin" in l for l in mirror.LOG.lines())
+    assert not os.path.exists(part)
+    # the busy check counts bytes across the run, so a folder of small files steps aside too
+    seen = []
+    monkeypatch.setattr(nasload, "wait_quiet", lambda *a, **k: seen.append(1) or False)
+    monkeypatch.setattr(mirror, "BUSY_EVERY", 6)
+    for i in range(6):
+        open(os.path.join(M, "mirrorsrc", "kit", f"s{i}.txt"), "wb").write(b"abcd")
+    _mirror_run(mirror)
+    assert len(seen) >= 3
+    monkeypatch.setattr(nasload, "wait_quiet", lambda *a, **k: False)
+    # not enough room on the second NAS: the file is left out, never squeezed in
+    open(os.path.join(M, "mirrorsrc", "kit", "big.bin"), "wb").write(b"z" * 10000)
+    monkeypatch.setattr(mirror.FolderTarget, "space", lambda self: (10 ** 12, 5000))
+    rec = _mirror_run(mirror)
+    assert rec["left_out"] == 1 and not os.path.exists(os.path.join(dest, "mirrorsrc", "kit", "big.bin"))
+
+
+def test_mirror_marker_guards_the_folder(monkeypatch):
+    mirror, dest, _ = _mirror_setup(monkeypatch, "mirror3")
+    other = os.path.join(TMP, "mirror3", "other")
+    os.makedirs(other)
+    open(os.path.join(other, "somebody-elses.txt"), "w").write("x")
+    mirror.update_settings(lambda s: s.update(target=other, items=["dir:mirrorsrc"]))
+    rec = _mirror_run(mirror)
+    assert not rec["finished"] and "Use this folder" in rec["error"]
+    assert os.listdir(other) == ["somebody-elses.txt"]          # nothing written
+    info = mirror.check(adopt=True)
+    assert info["ok"] and os.path.exists(os.path.join(other, mirror.MARKER))
+    assert _mirror_run(mirror)["finished"]
+    # the marker changes (another mirror, or a different share mounted there): stops again
+    open(os.path.join(other, mirror.MARKER), "w").write('{"id": "someone-else"}')
+    rec = _mirror_run(mirror)
+    assert not rec["finished"] and "different mirror" in rec["error"]
+
+
+def test_mirror_targets_and_schedule(monkeypatch):
+    import mirror
+    from datetime import datetime as dt
+    assert mirror.parse_target("\\\\192.168.1.20\\Backup\\Local_AI_models") == ("smb", "\\\\192.168.1.20\\Backup\\Local_AI_models", "192.168.1.20")
+    assert mirror.parse_target("smb://192.168.1.20/Backup/x")[1] == "\\\\192.168.1.20\\Backup\\x"
+    for bad in ("\\\\8.8.8.8\\share", "\\\\192.168.1.20", "relative/path", "/etc", M, os.path.join(M, "sub"),
+                "\\\\192.168.1.20\\share\\..\\x"):
+        with pytest.raises(mirror.MirrorError):
+            mirror.parse_target(bad)
+    assert mirror.parse_item("lms:a/b") and mirror.parse_item("data") and mirror.parse_item("dir:mirrorsrc")
+    for bad in ("lms:../x", "dir:a/b", "dir:.hidden", "repo:onlyname", "nope:x", "comfy:../../etc/passwd", "data:x"):
+        assert not mirror.parse_item(bad), bad
+    cfg = mirror.settings()
+    cfg.update(auto=True, every_days=1, at="12:00", target="\\\\192.168.1.20\\b", items=["data"],
+               since=dt(2026, 12, 18, 9, 0).timestamp(), last_auto=0)
+    assert dt.fromtimestamp(mirror.next_auto(cfg)) == dt(2026, 12, 18, 12, 0)
+    cfg["since"] = dt(2026, 12, 18, 13, 0).timestamp()
+    assert dt.fromtimestamp(mirror.next_auto(cfg)) == dt(2026, 12, 19, 12, 0)
+    cfg["last_auto"] = dt(2026, 12, 19, 12, 3).timestamp()
+    assert dt.fromtimestamp(mirror.next_auto(cfg)) == dt(2026, 12, 20, 12, 0)
+    cfg["every_days"] = 7
+    assert dt.fromtimestamp(mirror.next_auto(cfg)) == dt(2026, 12, 26, 12, 0)
+    cfg["auto"] = False
+    assert mirror.next_auto(cfg) is None
+
+
+def test_mirror_page_and_settings(c, monkeypatch):
+    mirror, dest, _ = _mirror_setup(monkeypatch, "mirror4")
+    html = c.get("/mirror").get_data(as_text=True)
+    assert "Mirror to a second NAS" in html and "mirror-m" in html and "This app&#39;s data" in html
+    r = c.post("/mirror/settings", data={"csrf": c.token, "what": "target", "target": "\\\\192.168.1.20\\Backup\\AI",
+                                         "user": "backup", "password": "pa55", "keep_free_gb": "200", "max_mbps": "80",
+                                         "verify": "on"}, follow_redirects=True)
+    s = mirror.settings()
+    assert s["target"] == "\\\\192.168.1.20\\Backup\\AI" and s["user"] == "backup" and s["keep_free_gb"] == 200
+    assert s["max_mbps"] == 80 and s["verify"] and not s["remove_gone"]
+    assert mirror.password() == "pa55" and "pa55" not in open(mirror._settings_path()).read()
+    assert oct(os.stat(mirror._pw_path()).st_mode & 0o777) == "0o600"
+    r = c.post("/mirror/settings", data={"csrf": c.token, "what": "target", "target": "\\\\1.1.1.1\\x", "user": "u"},
+               follow_redirects=True)
+    assert "not a private LAN address" in r.get_data(as_text=True) and mirror.settings()["target"] == "\\\\192.168.1.20\\Backup\\AI"
+    r = c.post("/mirror/settings", data={"csrf": c.token, "what": "target", "target": "\\\\1.1.1.1\\x", "user": "u",
+                                         "password": "other"})
+    assert mirror.password() == "pa55"          # a refused form changes nothing, the password included
+    assert oct(os.stat(os.path.dirname(mirror._pw_path())).st_mode & 0o777) in ("0o700", "0o755")
+    c.post("/mirror/settings", data={"csrf": c.token, "what": "items", "item": ["dir:mirrorsrc", "lms:mo/mirror-m", "bad:../x", "data"]})
+    assert mirror.settings()["items"] == ["dir:mirrorsrc", "lms:mo/mirror-m", "data"]
+    c.post("/mirror/settings", data={"csrf": c.token, "what": "schedule", "auto": "on", "every_days": "7", "at": "9:30"})
+    s = mirror.settings()
+    assert s["auto"] and s["every_days"] == 7 and s["at"] == "09:30" and s["since"]
+    assert c.get("/api/mirror").get_json()["running"] is False
+    assert c.get("/logs/mirror.txt").status_code == 200

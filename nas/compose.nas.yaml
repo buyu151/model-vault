@@ -27,6 +27,9 @@ services:
       # Optional: a PC folder that the NAS itself mounts (a "remote mount") can be pulled as a folder source.
       # It must be mounted under /import, read-only, e.g.:
       # - /volume1/RemoteMounts/GPU-PC-lmstudio:/import/GPU-PC-lmstudio:ro
+      # Optional, for the Mirror page: a second NAS's folder mounted on this NAS can be used instead of its SMB
+      # address. Mount it under /mirror (rslave: a remount shows up without restarting the app), e.g.:
+      # - /volume1/RemoteMounts/second-nas:/mirror/second-nas:rslave
     read_only: true
     tmpfs:
       - /tmp

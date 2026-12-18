@@ -25,10 +25,12 @@ import installers
 import integrity
 import jobs
 import library
+import mirror
 import offline
 import origins
 import pairing
 import puller
+import runstate
 import quarantine
 import repos
 import scanner
@@ -1973,7 +1975,8 @@ def repos_token():
 
 LOGS = {"repos": lambda: repos.LOG, "installers": lambda: installers.LOG, "checksums": lambda: integrity.LOG,
         "downloads": lambda: jobs.LOG, "scans": lambda: scanner.LOG, "duplicates": lambda: dedup.LOG,
-        "missing-files": lambda: completeness.LOG, "offline": lambda: offline.LOG}
+        "missing-files": lambda: completeness.LOG, "offline": lambda: offline.LOG,
+        "mirror": lambda: mirror.LOG}
 
 
 # ---------- Offline kit ----------
@@ -2047,6 +2050,147 @@ def offline_page():
 @login_required
 def api_offline():
     return jsonify(offline.status())
+
+
+# ---------- Mirror to a second NAS ----------
+def _mirror_ctx():
+    cfg = mirror.settings()
+    data = library.scan(MODELS_ROOT) if storage.ok() else {}
+    try:
+        slugs = sorted((r["slug"] for r in repos.load().get("repos", [])), key=str.lower)
+    except Exception:
+        slugs = []
+    last = runstate.load("mirror")
+    prev = runstate.load("mirror-preview")
+    newest = max((x for x in (last, prev) if x.get("items")), key=lambda x: x.get("at", 0), default={})
+    by_item = {i["item"]: i for i in newest.get("items", [])}
+    known = {"data"} | {"dir:" + n for n in mirror.top_folders()} | {"repo:" + s for s in slugs}
+    for k in ("lms", "ollama", "comfy", "hf", "colibri"):
+        known |= {f"{k}:{m['name']}" for m in data.get(k, [])}
+    gone = [i for i in cfg["items"] if i not in known]
+    return dict(cfg=cfg, st=mirror.status(), last=last, prev=prev, by_item=by_item, data=data, slugs=slugs,
+                folders=mirror.top_folders(), gone_items=gone, every=mirror.EVERY_CHOICES, chk=mirror.last_check(),
+                next_auto=mirror.next_auto(cfg), has_pw=bool(mirror.password()), label=mirror.label,
+                removed=mirror.REMOVED, removed_days=mirror.REMOVED_DAYS, part=mirror.PART, marker=mirror.MARKER)
+
+
+@app.get("/mirror")
+@login_required
+def mirror_page():
+    try:
+        mirror.settings(strict=True)
+    except ValueError:
+        flash("The Mirror settings (data/mirror.json) couldn't be read. Nothing was changed; fix or remove the file.")
+    return render_template("mirror.html", **_mirror_ctx())
+
+
+@app.get("/api/mirror")
+@login_required
+def api_mirror():
+    return jsonify(mirror.status())
+
+
+@app.post("/mirror/run")
+@login_required
+def mirror_run():
+    mode = "preview" if request.form.get("mode") == "preview" else "copy"
+    try:
+        cfg = mirror.settings(strict=True)
+        if not cfg["target"]:
+            flash("Say where the copy goes first (Second NAS, below).")
+        elif not cfg["items"]:
+            flash("Tick what to mirror first (What to mirror, below).")
+        elif mirror._state["running"]:
+            flash("The mirror is already running.")
+        elif not mirror.start(mode):
+            flash(f"Not started: {storage.reason()}")
+    except ValueError:
+        flash("The Mirror settings (data/mirror.json) couldn't be read, so nothing was started.")
+    return redirect(url_for("mirror_page"))
+
+
+@app.post("/mirror/stop")
+@login_required
+def mirror_stop():
+    mirror.stop(by_user=True)
+    flash("Stopping the mirror. A file half copied carries on from where it stopped next time.")
+    return redirect(url_for("mirror_page"))
+
+
+@app.post("/mirror/settings")
+@login_required
+def mirror_settings():
+    f = request.form
+    what = f.get("what")
+
+    def num(name, lo, hi, default):
+        try:
+            v = float(f.get(name, ""))
+        except ValueError:
+            return default
+        return int(v) if lo <= v <= hi and v == int(v) else (v if lo <= v <= hi else default)
+
+    def ch(s):
+        if what == "target":
+            t = f.get("target", "").strip()
+            if t:
+                mirror.parse_target(t)          # raises MirrorError with what's wrong
+            if t != s["target"]:
+                s["marker_id"] = ""             # a new place: it gets its own marker on first use
+            s["target"] = t
+            s["user"] = f.get("user", "").strip()[:200]
+            s["keep_free_gb"] = num("keep_free_gb", 0, 100000, s["keep_free_gb"])
+            s["max_mbps"] = num("max_mbps", 0, 10000, s["max_mbps"])
+            s["verify"] = f.get("verify") == "on"
+            s["remove_gone"] = f.get("remove_gone") == "on"
+            s["secrets"] = f.get("secrets") == "on"
+        elif what == "schedule":
+            on = f.get("auto") == "on"
+            if on and not s["auto"]:
+                s["since"], s["last_auto"] = time.time(), 0
+            s["auto"] = on
+            d = int(f.get("every_days") or 0) if (f.get("every_days") or "").isdigit() else 0
+            if d in mirror.EVERY_CHOICES:
+                s["every_days"] = d
+            try:
+                s["at"] = puller.normalize_time(f.get("at", ""))
+            except ValueError:
+                pass
+        elif what == "items":
+            picked = [i for i in f.getlist("item") if mirror.parse_item(i)]
+            s["items"] = list(dict.fromkeys(picked))
+    try:
+        mirror.update_settings(ch)
+        if what == "target":            # only once the rest was accepted: the form is all or nothing
+            pw = f.get("password", "")
+            if f.get("clear_password") == "on":
+                mirror.set_password("")
+            elif pw:
+                mirror.set_password(pw)
+        flash({"target": "Saved.", "schedule": "Saved.", "items": "Saved what to mirror."}.get(what, "Saved."))
+    except mirror.MirrorError as e:
+        flash(str(e))
+    except ValueError:
+        flash("The Mirror settings (data/mirror.json) couldn't be read. Nothing was changed; fix or remove the file.")
+    return redirect(url_for("mirror_page") + {"target": "#target", "items": "#what"}.get(what, ""))
+
+
+@app.post("/mirror/check")
+@login_required
+def mirror_check():
+    adopt = request.form.get("adopt") == "1"
+    try:
+        info = mirror.check(mirror.settings(strict=True), adopt=adopt, write=adopt)
+    except ValueError:
+        flash("The Mirror settings (data/mirror.json) couldn't be read.")
+        return redirect(url_for("mirror_page") + "#target")
+    mirror.save_check(info)
+    if info["ok"]:
+        flash(f"Connected: {fmt_size(info['free'])} free of {fmt_size(info['total'])}."
+              + (" This folder is now the mirror." if adopt else ""))
+    else:
+        flash(info["msg"])
+    return redirect(url_for("mirror_page") + "#target")
 
 
 @app.post("/offline/run")
@@ -2422,7 +2566,7 @@ if not SETUP_NEEDED:
     # in-memory "is anything running?" for the heartbeat; never touches the disks
     storage.set_busy(lambda: jobs.downloading() or bool(puller._state["running"]) or integrity._state["running"]
                      or scanner._state["running"] or dedup._state["running"] or repos._state["running"] or installers._state["running"]
-                     or offline._state["running"])
+                     or offline._state["running"] or mirror._state["running"])
     # PC: watch for an unplugged USB drive. NAS: nothing in the background, so idle disks can spin down
     storage.start(watch=STANDALONE)
 
@@ -2433,6 +2577,7 @@ if not SETUP_NEEDED:
         scanner.stop()
         repos.stop()
         offline.stop()
+        mirror.stop()
     storage.on_pause(_hold_everything)
     puller.start()
     if os.environ.get("INTEGRITY_AUTO", "1") != "0":
@@ -2443,6 +2588,7 @@ if not SETUP_NEEDED:
     installers.start_auto()
     repos.start_auto()          # brings the GitHub copies up to date at the set interval
     offline.start_auto()        # the Offline kit's monthly update, only once it is turned on
+    mirror.start_auto()         # the mirror's scheduled run once turned on, and carrying on an interrupted one
     if os.environ.get("INSTALLERS_AUTO", "1") != "0":
         installers.start([])     # at start: move v5.5's Installers folder into installers, list what is already there
 
