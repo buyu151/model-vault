@@ -5,9 +5,26 @@
     <span class="row" style="gap:8px"><a class="btn" href="{{ url_for('library_export') }}" download title="One spreadsheet (CSV) of everything backed up: every model in the Library, every GitHub repo and every kept installer version. For keeping a record outside the app.">Download CSV</a>
     <form method="post" action="{{ url_for('installers_check') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
       <button class="primary" {{ 'disabled' if st.running }}>Check for new versions</button></form></span></div>
-  <p class="muted">The NAS keeps the installers for LM Studio, LM Studio Bionic, Ollama, ComfyUI, Cline, OpenCode, Claude, Claude Code, ChatGPT, Hermes, Colibri, VS Code, Kiwix, Rufus, 7-Zip, Python, the Visual C++ runtime and Git (with Git LFS), plus the NVIDIA GPU driver and the experimental open-source nvdriver, for Windows and Ubuntu. <b>Every version is kept</b>, so you can set up a PC again or roll back to an older version, unless you choose <b>Keep newest</b> 1 to 20 for an installer: then only its newest versions stay, and the oldest is deleted each time a new one is kept.
+  <p class="muted">The NAS keeps the installers for LM Studio, LM Studio Bionic, Ollama, ComfyUI, Cline, OpenCode, Claude, Claude Code, ChatGPT, Hermes, Colibri, VS Code, Kiwix, Rufus, 7-Zip, Python, the Visual C++ runtime and Git (with Git LFS), plus the NVIDIA GPU driver and the experimental open-source nvdriver, for Windows and Ubuntu. <b>Every version is kept</b>, so you can set up a PC again or roll back to an older version, unless you choose to keep only the newest 1 to 20: for all installers at once with <b>Keep for all installers</b> below, or for one installer with its own <b>Keep</b> box (which wins over the setting for all). Then only the newest versions stay, and the oldest is deleted each time a new one is kept.
     Files are on the NAS share in <code>Local_AI_models\installers\&lt;App&gt;\&lt;OS&gt;\&lt;version&gt;</code>, each with a <code>.sha256</code> next to it. Installers that the PC app (or you) put straight into <code>installers</code> are listed too, and stay where they are (unless a <b>Keep newest</b> limit deletes them).</p>
   <p style="margin:0 0 12px">Installers use <b id="itotal">{{ total.size|size }}</b> on the NAS <span class="muted">({{ total.versions }} version(s), {{ total.files }} file(s))</span></p>
+  <div class="row" style="gap:10px;flex-wrap:wrap;margin:0 0 12px" id="keepall">
+    <label title="How many versions every installer keeps, unless it has its own Keep setting. With a number, older versions are deleted from the NAS (Preview shows what first and asks for a code), and from then on the oldest goes each time a new version is kept.">Keep for all installers
+      <select id="kall"><option value="all">every version</option>
+        {% for n in choices %}<option value="{{ n }}" {{ 'selected' if cfg.keep_all == n }}>newest {{ n }}</option>{% endfor %}
+        {% if cfg.keep_all and cfg.keep_all not in choices %}<option value="{{ cfg.keep_all }}" selected>newest {{ cfg.keep_all }}</option>{% endif %}</select></label>
+    <label class="muted" title="Also drop the own Keep setting of the installers that have one, so every installer keeps the same number."><input type="checkbox" id="kover"> also installers with their own setting{% set own = items|rejectattr('own', 'equalto', 'default')|list %}{% if own %} ({{ own|length }}){% endif %}</label>
+    <button type="button" class="small" id="kprev">Preview</button>
+    <span class="muted" id="knote" style="font-size:12px" aria-live="polite"></span>
+  </div>
+  <div id="kpanel" class="card" style="display:none;margin:0 0 12px;background:var(--deep)">
+    <p id="kmsg" style="margin:0"></p>
+    <div id="klist" style="max-height:260px;overflow:auto;margin-top:8px;display:none"><table><thead><tr><th>Installer</th><th>Versions deleted</th><th class="num">Files</th><th class="num">Frees</th></tr></thead><tbody></tbody></table></div>
+    <div class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap">
+      <input id="kcode" autocomplete="off" placeholder="type the code" maxlength="5" style="width:9em;text-transform:uppercase;display:none">
+      <button type="button" class="primary small" id="kgo">Save</button>
+      <button type="button" class="small" id="kcancel">Cancel</button></div>
+  </div>
   <form method="post" action="{{ url_for('installers_settings') }}" class="row" style="gap:14px;flex-wrap:wrap">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <label><input type="checkbox" name="auto" {{ 'checked' if cfg.auto }}> Check once a day by itself</label>
@@ -29,10 +46,12 @@
   <div class="row" style="justify-content:space-between">
     <h2 style="margin:0">{{ s.app }} <span class="muted">{{ s.os }}</span> <span class="muted isize" style="font-size:14px;font-weight:normal">{{ s.size|size if s.versions else '' }}</span></h2>
     <span class="row" style="gap:8px"><span class="muted">{{ s.note }}</span>
-      <label class="muted" title="Every version, or only the newest few. With a number, older versions are deleted from the NAS (it shows what and asks first), and from then on the oldest goes each time a new version is kept.">Keep
-        <select class="ikeep" data-id="{{ s.id }}" data-old="{{ s.limit or 'all' }}"><option value="all">every version</option>
-          {% for n in choices %}<option value="{{ n }}" {{ 'selected' if s.limit == n }}>newest {{ n }}</option>{% endfor %}
-          {% if s.limit and s.limit not in choices %}<option value="{{ s.limit }}" selected>newest {{ s.limit }}</option>{% endif %}</select></label>
+      {% set own = 'default' if s.own == 'default' else (s.own or 'all') %}
+      <label class="muted" title="As set for all installers (top of the page), every version, or only the newest few for this installer. With a number, older versions are deleted from the NAS (it shows what and asks first), and from then on the oldest goes each time a new version is kept.">Keep
+        <select class="ikeep" data-id="{{ s.id }}" data-old="{{ own }}"><option value="default" {{ 'selected' if own == 'default' }}>as for all ({{ 'newest %d'|format(cfg.keep_all) if cfg.keep_all else 'every version' }})</option>
+          <option value="all" {{ 'selected' if own == 'all' }}>every version</option>
+          {% for n in choices %}<option value="{{ n }}" {{ 'selected' if own == n }}>newest {{ n }}</option>{% endfor %}
+          {% if own is number and own not in choices %}<option value="{{ own }}" selected>newest {{ own }}</option>{% endif %}</select></label>
       {% if s.kind != 'local' %}<form method="post" action="{{ url_for('installers_check') }}#{{ t.slug }}"><input type="hidden" name="csrf" value="{{ csrf }}">
         <button class="small" name="id" value="{{ s.id }}" {{ 'disabled' if st.running }}>Check now</button></form>{% endif %}</span></div>
   <p class="muted isaved" style="margin:6px 0 0;text-align:right;font-size:12px" aria-live="polite"></p>
@@ -44,7 +63,7 @@
     <td class="num" data-sort="{{ f.size }}">{{ f.size|size }}</td><td class="mono muted" title="{{ f.sha256 }}">{{ f.sha256[:12] }}…</td>
     <td><a class="btn small" href="{{ url_for('installers_file', rel=f.rel) }}">Download</a></td></tr>
   {% endfor %}{% endfor %}</tbody></table>
-  <p class="muted" style="margin:8px 0 0">{{ s.versions|length }} version(s), {{ s.size|size }}. {{ 'Keeps the newest %d.'|format(s.limit) if s.limit else 'Keeps every version.' }}</p>
+  <p class="muted" style="margin:8px 0 0">{{ s.versions|length }} version(s), {{ s.size|size }}. {{ 'Keeps the newest %d'|format(s.limit) if s.limit else 'Keeps every version' }}{{ ' (setting for all installers).' if s.own == 'default' else '.' }}</p>
   {% else %}<p class="muted" style="margin:10px 0 0">None kept yet: press <b>Check now</b>.</p>{% endif %}
 </div>
 {% endfor %}
@@ -72,6 +91,34 @@ for(const sel of document.querySelectorAll('select.ikeep')){
       if(p.files)setTimeout(()=>location.reload(),1500)}
     catch(err){back();note.textContent="Couldn't save, try again."}
     finally{sel.disabled=false}})}
+// Keep for all installers: Preview lists what each installer would lose; deleting needs the code it shows
+(()=>{const sel=document.getElementById('kall'),over=document.getElementById('kover'),panel=document.getElementById('kpanel'),
+  msg=document.getElementById('kmsg'),list=document.getElementById('klist'),code=document.getElementById('kcode'),
+  go=document.getElementById('kgo'),note=document.getElementById('knote');let p=null;
+  const hide=()=>{panel.style.display='none';p=null};
+  sel.addEventListener('change',hide);over.addEventListener('change',hide);
+  document.getElementById('kcancel').addEventListener('click',hide);
+  document.getElementById('kprev').addEventListener('click',async()=>{note.textContent='';
+    try{const r=await (await fetch('{{ url_for('installers_limit_all_preview') }}?keep='+encodeURIComponent(sel.value)+'&override='+(over.checked?'1':'0'))).json();
+      if(!r.ok){note.textContent=r.message;return}
+      p=r;msg.textContent=r.message;const tb=list.querySelector('tbody');tb.replaceChildren();
+      for(const e of r.installers){const tr=document.createElement('tr');
+        for(const [v,c] of [[e.name,''],[e.versions.join(', '),'mono'],[String(e.files),'num'],[e.size,'num']]){const td=document.createElement('td');td.textContent=v;if(c)td.className=c;tr.appendChild(td)}
+        tb.appendChild(tr)}
+      list.style.display=r.installers.length?'':'none';code.style.display=r.code_needed?'':'none';code.value='';
+      go.textContent=r.code_needed?'Delete '+r.size+' and save':'Save';panel.style.display='';if(r.code_needed)code.focus()}
+    catch(err){note.textContent="Couldn't get the preview, try again."}});
+  go.addEventListener('click',async()=>{if(!p)return;
+    if(p.code_needed&&!code.value.trim()){code.focus();return}
+    go.disabled=true;if(p.code_needed)msg.textContent='Deleting...';
+    try{const fd=new FormData();fd.set('csrf','{{ csrf }}');fd.set('keep',sel.value);fd.set('override',over.checked?'1':'0');
+      fd.set('plan',p.plan);fd.set('code',code.value.trim());
+      const d=await (await fetch('{{ url_for('installers_limit_all') }}',{method:'POST',body:fd,headers:{'X-Requested-With':'fetch'}})).json();
+      msg.textContent=d.message;list.style.display='none';code.style.display='none';
+      if(d.ok){go.style.display='none';document.getElementById('kcancel').textContent='Close';setTimeout(()=>location.reload(),1500)}
+      else if(p.code_needed){code.style.display='';code.value='';code.focus()}}
+    catch(err){msg.textContent="Couldn't save, try again."}
+    finally{go.disabled=false}})})();
 {% if st.running %}
 const t=setInterval(async()=>{try{const d=await (await fetch('{{ url_for('api_installers') }}')).json();
   const el=document.getElementById('ilog');el.style.display='';el.textContent=d.log.join('\n');

@@ -2,8 +2,9 @@
 
 Files go to  <MODELS_ROOT>/Installers/<App>/<OS>/<version>/<file>  with a SHA-256 next to them, and an
 index in  <MODELS_ROOT>/Installers/installers.json. A new version is added beside the old ones, and
-every version is kept unless the person sets a limit for that installer ("keep the newest N"): then the
-versions past the newest N are deleted (after a preview when the limit is set, by itself after each check).
+every version is kept unless the person sets a limit ("keep the newest N"), for all installers at once or
+for one installer: then the versions past the newest N are deleted (after a preview when the limit is set,
+by itself after each check).
 
 Each source says where "latest" lives:
   - "github": the repo's latest release; assets picked by a regex; version = release tag.
@@ -275,17 +276,32 @@ def settings(strict=False):
     s.setdefault("last_auto", 0)
     s.setdefault("off", [])     # source ids not to fetch
     if not isinstance(s.get("keep"), dict):
-        s["keep"] = {}          # source id -> keep only the newest N versions (missing = keep every version)
+        s["keep"] = {}          # source id -> its own setting: newest N, or 0 = every version (missing = as for all)
+    n = s.get("keep_all")       # the setting for all installers: newest N, or None = every version
+    s["keep_all"] = n if isinstance(n, int) and not isinstance(n, bool) and n >= 1 else None
     return s
 
 
 LIMIT_CHOICES = (1, 2, 3, 4, 5, 10, 20)
 
 
-def limit_of(sid, s=None):
-    """The newest-N limit set for a source, or None (every version kept)."""
-    n = (s or settings())["keep"].get(sid)
+def _num(n):
     return n if isinstance(n, int) and not isinstance(n, bool) and n >= 1 else None
+
+
+def own_limit(sid, s=None):
+    """A source's own setting: "default" (it follows the setting for all), None (every version) or N."""
+    keep = (s or settings())["keep"]
+    if sid not in keep:
+        return "default"
+    return _num(keep[sid])
+
+
+def limit_of(sid, s=None):
+    """The newest-N limit in force for a source (its own setting, else the one for all), or None (every version)."""
+    s = s or settings()
+    own = own_limit(sid, s)
+    return s["keep_all"] if own == "default" else own
 
 
 def update_settings(change):
@@ -356,7 +372,8 @@ def listing():
             if files:
                 vers.append(dict(v, files=files))
         out.append(dict(s, versions=vers, on=s["id"] not in off, tab=TAB_OF.get(s["app"], s["app"]),
-                        size=sum(f["size"] for v in vers for f in v["files"]), limit=limit_of(s["id"], cfg)))
+                        size=sum(f["size"] for v in vers for f in v["files"]), limit=limit_of(s["id"], cfg),
+                        own=own_limit(s["id"], cfg)))
     return out
 
 
@@ -492,12 +509,15 @@ def _trim_locked(sid, n):
     return gone
 
 
-def set_limit(sid, n, expect_plan=None):
-    """Keep only the newest n versions of a source from now on (None = every version). If that deletes
-    anything, it runs only when expect_plan matches what limit_preview showed. Returns what was deleted."""
+def set_limit(sid, n, expect_plan=None, follow=False):
+    """Keep only the newest n versions of a source from now on (None = every version), as its own setting;
+    follow=True drops its own setting so it goes by the setting for all installers (n is ignored). If that
+    deletes anything, it runs only when expect_plan matches what limit_preview showed. Returns what was deleted."""
     src = _source(sid)
     _check_limit(n)
     with _lock:
+        if follow:
+            n = settings()["keep_all"]
         p = limit_preview(sid, n)
         if p["files"]:
             if expect_plan != p["plan"]:
@@ -507,15 +527,83 @@ def set_limit(sid, n, expect_plan=None):
                 raise LimitError("Nothing was deleted: " + storage.reason())
 
         def change(s):
-            if n:
-                s["keep"][sid] = n
-            else:
+            if follow:
                 s["keep"].pop(sid, None)
+            else:
+                s["keep"][sid] = n or 0     # 0 = every version, even when the setting for all is a number
         update_settings(change)
         gone = _trim_locked(sid, n)
     if gone["files"]:
         _log(f"{src['app']} {src['os']}: keeping the newest {n}, deleted {gone['versions']} older version(s), "
              f"{gone['files']} file(s), {_gb(gone['bytes'])}")
+    return gone
+
+
+def _all_targets(n, override, s):
+    """The sources the setting for all would apply to: those without their own setting (all with override)."""
+    return [src for src in SOURCES if override or own_limit(src["id"], s) == "default"]
+
+
+def all_preview(n, override=False):
+    """What setting "keep the newest n" (None = every version) for all installers would delete, per installer,
+    worked out in the same order the delete runs, so a file two installers share is counted as it will go.
+    override: installers with their own setting follow it too. plan names exactly those files."""
+    _check_limit(n)
+    s = settings()
+    idx = {k: list(v) for k, v in index().items()}
+    each, parts = [], [f"{n}:{int(bool(override))}"]
+    changes = 0
+    for src in _all_targets(n, override, s):
+        if limit_of(src["id"], s) != n:
+            changes += 1
+        if not n:
+            continue
+        drop = _past_limit(idx, src["id"], n)
+        if not drop:
+            continue
+        files = [f for _v, fs in drop for f, rm in fs if rm]
+        each.append({"id": src["id"], "name": f"{src['app']} {src['os']}", "versions": [v["version"] for v, _fs in drop],
+                     "files": len(files), "bytes": sum(f.get("size") or 0 for f in files)})
+        parts += [f"{src['id']}:{v['version']}:{f['rel']}:{f.get('sha256')}:{int(rm)}" for v, fs in drop for f, rm in fs]
+        idx[src["id"]] = idx[src["id"]][:n]
+    own = sum(1 for src in SOURCES if own_limit(src["id"], s) != "default")
+    return {"keep": n, "override": bool(override), "installers": each, "changes": changes, "own": own,
+            "versions": sum(len(e["versions"]) for e in each), "files": sum(e["files"] for e in each),
+            "bytes": sum(e["bytes"] for e in each),
+            "plan": hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]}
+
+
+def set_all(n, override=False, expect_plan=None):
+    """Keep only the newest n versions (None = every version) of every installer that has no setting of its
+    own (of every installer, with override: their own settings are dropped). If that deletes anything, it runs
+    only when expect_plan matches what all_preview showed. Returns what was deleted."""
+    _check_limit(n)
+    with _lock:
+        p = all_preview(n, override)
+        if p["files"]:
+            if expect_plan != p["plan"]:
+                raise LimitError("What would be deleted changed since you looked (a check ran or a setting changed). "
+                                 "Nothing was deleted; press Preview again to see what goes.")
+            if not storage.ok(max_age=0):
+                raise LimitError("Nothing was deleted: " + storage.reason())
+
+        def change(s):
+            s["keep_all"] = n
+            if override:
+                s["keep"] = {}
+        update_settings(change)
+        gone = {"versions": 0, "files": 0, "bytes": 0, "installers": 0}
+        for e in p["installers"]:
+            d = _trim_locked(e["id"], n)
+            if d["files"]:
+                gone["installers"] += 1
+                for k in ("versions", "files", "bytes"):
+                    gone[k] += d[k]
+                _log(f"{e['name']}: keeping the newest {n}, deleted {d['versions']} older version(s), "
+                     f"{d['files']} file(s), {_gb(d['bytes'])}")
+    _log(f"All installers{'' if override else ' without their own setting'}: "
+         + (f"keep the newest {n}" if n else "keep every version")
+         + (f"; deleted {gone['versions']} older version(s), {_gb(gone['bytes'])}" if gone["files"] else ""))
     return gone
 
 
