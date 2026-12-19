@@ -5650,3 +5650,63 @@ def test_unapproved_count_counts_only_open_findings():
     finally:
         with sc._db() as con:
             con.execute("DELETE FROM files WHERE path LIKE 'zz-dot/%'")
+
+
+def test_pc_helper_download(c, monkeypatch):
+    import zipfile as zf
+    import pairing
+    pairing._reset_for_tests()
+    monkeypatch.setenv("SMB_USERNAME", "nasbackup")
+    monkeypatch.setenv("SMB_PASSWORD", "s3cret")
+    cl = main.app.test_client()
+    assert cl.post("/pcs/helper").status_code in (302, 400)          # needs the signed-in page
+    # opened as localhost: other PCs couldn't reach that, so no download and no code
+    r = c.post("/pcs/helper", data={"csrf": c.token})
+    assert r.status_code == 302 and not pairing.active()
+    monkeypatch.setattr(main, "_nas_url", lambda: "http://192.168.1.5:3104")
+    r = c.post("/pcs/helper", data={"csrf": c.token})
+    assert r.status_code == 200 and r.mimetype == "application/zip"
+    z = zf.ZipFile(io.BytesIO(r.data))
+    top = "PC helper - AI Models NAS Sync/"
+    names = set(z.namelist())
+    for n in ("READ ME FIRST.txt", "Set up this PC (automatic).cmd", "Share model folders (by hand).cmd",
+              "Install Send to PC helper (by hand).cmd", "Undo - stop sharing model folders.cmd",
+              "Undo - remove Send to PC helper.cmd", "scripts/Set-Up-This-PC.ps1",
+              "scripts/Share-Models-For-NAS.ps1", "scripts/Get-Models-From-NAS.ps1",
+              "Ubuntu/share-models-for-nas.sh", "Ubuntu/nas-fetch.sh"):
+        assert top + n in names, n
+    assert not any(".env" in n for n in names)
+    # its code works for the join API like a command's, but isn't shown on the PCs page
+    codes = pairing.active(via="download")
+    assert len(codes) == 1 and not pairing.active(via="command")
+    code = codes[0][0]
+    setup = z.read(top + "scripts/Set-Up-This-PC.ps1").decode()
+    assert f"$code = '{code}'" in setup and "$nas = 'http://192.168.1.5:3104'" in setup and "$here = $PSScriptRoot" in setup
+    assert "/files/$f\" -OutFile" not in setup                         # uses the scripts next to it
+    assert cl.get(f"/join/{code}/files/Get-Models-From-NAS.ps1").status_code == 200
+    assert code not in c.get("/pcs").data.decode()
+    cmd = z.read(top + "Share model folders (by hand).cmd")
+    assert b"\r\n" in cmd and b'-NasUrl "http://192.168.1.5:3104"' in cmd and b"scripts\\Share-Models-For-NAS.ps1" in cmd
+    cmd.decode("ascii")
+    readme = z.read(top + "READ ME FIRST.txt").decode("utf-8-sig")
+    assert "http://192.168.1.5:3104" in readme and "--nas 192.168.1.5" in readme and "works ONCE" in readme
+    assert (z.getinfo(top + "Ubuntu/nas-fetch.sh").external_attr >> 16) & 0o111
+    # for a PC on the list: a code tied to it; an unknown PC: 404
+    assert c.post("/pcs/helper", data={"csrf": c.token, "for_pc": "NOSUCH"}).status_code == 404
+    with puller.edit_cfg() as cfg:
+        cfg["pcs"].append({"name": "HELPERPC", "enabled": True, "sources": {"lms": r"\\192.168.1.9\ai-lmstudio-models"}})
+    try:
+        r = c.post("/pcs/helper", data={"csrf": c.token, "for_pc": "helperpc"})
+        assert r.status_code == 200 and "pc-helper-HELPERPC.zip" in r.headers["Content-Disposition"]
+        assert pairing.active(via="download")[0][3] == "HELPERPC"
+        # no SMB account: only the by-hand files, and no code made
+        monkeypatch.delenv("SMB_PASSWORD")
+        pairing._reset_for_tests()
+        r = c.post("/pcs/helper", data={"csrf": c.token})
+        names = zf.ZipFile(io.BytesIO(r.data)).namelist()
+        assert top + "Share model folders (by hand).cmd" in names and not any("automatic" in n for n in names)
+        assert not pairing.active()
+    finally:
+        with puller.edit_cfg() as cfg:
+            cfg["pcs"] = [p for p in cfg["pcs"] if p["name"] != "HELPERPC"]
+        pairing._reset_for_tests()

@@ -4,6 +4,7 @@
   <h2>Quick help</h2>
   <div class="helpgrid">
     <a class="helptile" href="#add-windows"><b>Add a Windows PC</b><span class="muted">One command from PCs → Add a PC</span></a>
+    <a class="helptile" href="#pc-helper"><b>PC helper download</b><span class="muted">Set up a PC with double-clicks, no command line</span></a>
     <a class="helptile" href="#add-ubuntu"><b>Add an Ubuntu machine</b><span class="muted">Same idea, with the Linux script</span></a>
     <a class="helptile" href="#folders"><b>Where are the model folders?</b><span class="muted">LM Studio, Ollama, ComfyUI on each OS</span></a>
     <a class="helptile" href="#use"><b>Using the app</b><span class="muted">Search, filter, queue, Library checks</span></a>
@@ -37,6 +38,25 @@ powershell -ExecutionPolicy Bypass -File .\Share-Models-For-NAS.ps1</pre>
     <li>Here, on <a href="{{ url_for('pcs') }}">PCs</a> → <b>Add a PC</b> → <b>Add a PC by hand</b>: name, paste the paths, <b>Add</b>, then <b>Pull now</b>.</li>
     <li>If the script says the network is <b>Public</b>, switch it to Private (Windows Settings → Network) and run it again.</li>
   </ol>
+</div>
+
+<div class="card help" id="pc-helper">
+  <h2>Set up a PC with the PC helper download (no command line)</h2>
+  <p>The same set-up as the one command, as a .zip of double-click files: handy when you'd rather not use PowerShell, or want to set up a PC that can't open this page.</p>
+  <ol>
+    <li>On <a href="{{ url_for('pcs') }}">PCs</a> → <b>Add a PC</b>, press <b>Download PC helper (.zip)</b>. For a PC already on the list, use <b>Download PC helper</b> on its card instead.</li>
+    <li>Copy the .zip to the PC (a USB stick or a shared folder is fine), and sign in there as the person who uses LM Studio, Ollama or ComfyUI.</li>
+    <li>Right-click the .zip → <b>Properties</b> → tick <b>Unblock</b> → <b>OK</b>, then right-click → <b>Extract All…</b> and open the folder. (Skipped the Unblock? Windows may say “Windows protected your PC”: <b>More info</b> → <b>Run anyway</b>.)</li>
+    <li>Double-click <b>Set up this PC (automatic).cmd</b> and approve the administrator prompt. It shares the model folders read-only, adds the PC on <a href="{{ url_for('pcs') }}">PCs</a>, starts its first pull and installs the <b>Send to PC</b> helper.</li>
+  </ol>
+  <p class="muted">The download carries its own setup code: it works once, for 30 minutes, and restarting the app cancels it. It is not shown on the PCs page, so it doesn't replace a command you made there. Without <code>SMB_USERNAME</code>/<code>SMB_PASSWORD</code> set, the .zip has only the by-hand files.</p>
+  <p><b>By hand, with the same download</b> (the code expired, or you want to see each step):</p>
+  <ol>
+    <li>Double-click <b>Share model folders (by hand).cmd</b>, approve the prompt and, the first time, type the <code>nasbackup</code> password (<code>SMB_PASSWORD</code>, not the app password). It prints the share paths.</li>
+    <li>Here, <b>Add a PC</b> → <b>Add a PC by hand</b>: the name and those paths, <b>Add</b>, <b>Pull now</b>. Reserve the PC's address in the router.</li>
+    <li>Double-click <b>Install Send to PC helper (by hand).cmd</b>: it asks for the PC's name (as on PCs) and the <code>PULL_TOKEN</code>.</li>
+  </ol>
+  <p class="muted">The two <b>Undo</b> files stop sharing and remove the helper. <span class="mono">READ ME FIRST.txt</span> in the .zip has all of this, with this app's address filled in, plus the Ubuntu scripts.</p>
 </div>
 
 <div class="card help" id="add-ubuntu">

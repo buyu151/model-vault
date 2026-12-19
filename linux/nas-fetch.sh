@@ -15,7 +15,7 @@ set -euo pipefail
 
 CONF="${XDG_CONFIG_HOME:-$HOME/.config}/ai-models-nas-sync.conf"
 UNIT=ai-models-nas-fetch
-NAS_URL=""
+NAS_URL="${NAS_URL:-}"   # or NAS_URL=http://<nas>:<port> bash nas-fetch.sh --install
 PC=""
 TOKEN=""
 LMS_DIR=""
