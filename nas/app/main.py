@@ -2226,37 +2226,108 @@ APP_IMAGE_FILE = re.sub(r"[^A-Za-z0-9._-]+", "_", os.environ.get("APP_IMAGE", "a
 APP_REPO = os.environ.get("APP_REPO", "buyu151/model-vault")
 
 
+def _gb(n):
+    return f"{n / 1e9:.1f} GB"
+
+
+def _pc_vsix():
+    """.vsix files saved by the PC-side script into offline/<PC>/vscode-extensions (not the app's own folder)."""
+    base = os.path.join(MODELS_ROOT, "offline")
+    out = []
+    try:
+        pcs = [n for n in os.listdir(base) if not n.startswith(".")]
+    except OSError:
+        return out
+    for pc in pcs:
+        d = os.path.join(base, pc, "vscode-extensions")
+        try:
+            out += [n for n in os.listdir(d) if n.lower().endswith(".vsix")]
+        except OSError:
+            pass
+    return out
+
+
 def _readiness(sm):
-    """The page's "ready for a day without internet?" list: (what, kept?, where to fix it)."""
+    """The page's "ready for a day without internet?" list: (what, kept?, where to fix it, why it's missing)."""
     idx = installers.index()
     have = lambda *ids: all(idx.get(i) for i in ids)
+    lacking = lambda names: "Not kept yet: " + ", ".join(names) + "."
     slugs = {r["slug"].lower() for r in repos.load()["repos"] if os.path.isdir(repos.path_of(r["slug"]))}
-    wiki = any(k["files"] for k in sm["kiwix"] if k["book"].startswith("wikipedia_"))
     iso = lambda m: any(f["name"].lower().endswith(".iso") and not f["partial"] for f in m)
     win = next((m for m in sm["manual"] if m["path"] == "offline/os/windows"), {"files": []})
-    return [
-        ("Windows install ISO", iso(win["files"]), url_for("offline_page") + "#os"),
-        ("Rufus, to make a bootable USB stick", have("rufus-win"), url_for("installers_page") + "#tab-rufus-usb-stick"),
-        ("Ubuntu install ISO", iso(sm["ubuntu"]), url_for("offline_page") + "#os"),
-        ("NVIDIA GPU driver, Windows and Linux", have("nvidia-win", "nvidia-linux"), url_for("installers_page") + "#tab-nvidia-driver"),
-        ("CUDA toolkit and cuDNN", bool(sm["nvidia"]["cuda"]) and bool(sm["nvidia"]["cudnn"]), url_for("offline_page") + "#nvidia"),
-        ("Python for Windows", have("python312-win"), url_for("installers_page") + "#tab-python"),
-        ("Visual C++ runtime and 7-Zip", have("vcredist-win", "7zip-win"), url_for("installers_page") + "#tab-tools"),
-        ("Git and Git LFS", have("git-win", "git-linux"), url_for("installers_page") + "#tab-git"),
-        # ComfyUI portable brings its own Python and PyTorch; Comfy Desktop downloads PyTorch on its first start
-        ("LM Studio, Ollama and ComfyUI portable", have("lmstudio-win", "ollama-win", "comfy-portable-win"), url_for("installers_page")),
-        ("VS Code", have("vscode-win", "vscode-linux"), url_for("installers_page") + "#tab-vs-code"),
-        ("Your VS Code extensions", bool(sm["extensions"]) and all(e["files"] for e in sm["extensions"]), url_for("offline_page") + "#vscode"),
-        ("ComfyUI and its custom nodes (Repos)", "comfyanonymous/comfyui" in slugs or "comfy-org/comfyui" in slugs,
-         url_for("offline_page") + "#comfyui"),
-        ("Kiwix reader and offline Wikipedia", have("kiwix-win") and wiki, url_for("offline_page") + "#kiwix"),
-        ("Python packages (PyTorch, ComfyUI ...)", any(w["files"] for w in sm["wheels"]), url_for("offline_page") + "#wheels"),
-    ] + ([] if STANDALONE else [
-        ("Docker images of the NAS's apps", bool(sm["docker"]), url_for("offline_page") + "#docker"),
-        ("This app itself: its image, code (Repos) and packages",
-         any(d["image"].startswith(APP_IMAGE_FILE) for d in sm["docker"] if not d["partial"]) and APP_REPO.lower() in slugs
-         and any(w["files"] for w in sm["wheels"] if w["folder"].startswith("linux-")), url_for("help_page") + "#offline"),
-    ])
+    rows = []
+
+    def row(what, ok, link, why=""):
+        rows.append((what, bool(ok), link, "" if ok else why))
+
+    def inst(what, ids, link):
+        src = {s["id"]: s for s in installers.SOURCES}
+        miss = [f'{src[i]["app"]} ({src[i]["os"]})' if i in src else i for i in ids if not idx.get(i)]
+        row(what, not miss, link, lacking(miss) + " Press Check now on the Installers page." if miss else "")
+
+    row("Windows install ISO", iso(win["files"]), url_for("offline_page") + "#os",
+        "No finished .iso in offline/os/windows yet (Microsoft only gives it to a browser: see the tab).")
+    inst("Rufus, to make a bootable USB stick", ["rufus-win"], url_for("installers_page") + "#tab-rufus-usb-stick")
+    row("Ubuntu install ISO", iso(sm["ubuntu"]), url_for("offline_page") + "#os",
+        "Still downloading." if sm["ubuntu"] else "Not downloaded yet: press Get now on the Operating systems tab.")
+    inst("NVIDIA GPU driver, Windows and Linux", ["nvidia-win", "nvidia-linux"], url_for("installers_page") + "#tab-nvidia-driver")
+    nv = sm["nvidia"]
+    done = lambda vs: any(v["files"] and not v["partial"] for v in vs)    # a version with a .part is still downloading
+    nv_miss = [n for n, k in (("CUDA toolkit", "cuda"), ("cuDNN", "cudnn")) if not done(nv[k])]
+    row("CUDA toolkit and cuDNN", not nv_miss, url_for("offline_page") + "#nvidia",
+        lacking(nv_miss) + (" A download has started." if any(v["partial"] for k in nv for v in nv[k])
+                            else " Nothing is in offline/nvidia yet: press Get now on the CUDA and cuDNN tab."))
+    inst("Python for Windows", ["python312-win"], url_for("installers_page") + "#tab-python")
+    inst("Visual C++ runtime and 7-Zip", ["vcredist-win", "7zip-win"], url_for("installers_page") + "#tab-tools")
+    inst("Git and Git LFS", ["git-win", "git-linux"], url_for("installers_page") + "#tab-git")
+    # ComfyUI portable brings its own Python and PyTorch; Comfy Desktop downloads PyTorch on its first start
+    inst("LM Studio, Ollama and ComfyUI portable", ["lmstudio-win", "ollama-win", "comfy-portable-win"], url_for("installers_page"))
+    inst("VS Code", ["vscode-win", "vscode-linux"], url_for("installers_page") + "#tab-vs-code")
+    # extensions count from the app's own folder or from the PC script (offline/<PC>/vscode-extensions)
+    listed = [e for e in sm["extensions"] if not e["needed"]]
+    pc_vsix = _pc_vsix()
+    no_file = [e["id"] for e in sm["extensions"] if not e["files"]]
+    if listed and not no_file:
+        row("Your VS Code extensions", True, "")
+    elif pc_vsix and not listed:
+        row("Your VS Code extensions", True, "")
+    else:
+        row("Your VS Code extensions", False, url_for("offline_page") + "#vscode",
+            "No extensions are listed on the VS Code tab yet (paste them from code --list-extensions)." if not listed
+            else lacking(no_file[:5] + (["..."] if len(no_file) > 5 else [])) + " Press Get now on the VS Code tab.")
+    row("ComfyUI and its custom nodes (Repos)", "comfyanonymous/comfyui" in slugs or "comfy-org/comfyui" in slugs,
+        url_for("offline_page") + "#comfyui", "ComfyUI isn't on the Repos page yet: add it from the ComfyUI nodes tab.")
+    # Kiwix: the reader from Installers, or the one the hand-run script put in offline/kiwix/apps
+    apps = [f["name"].lower() for f in offline._files_in(offline.folder("kiwix", "apps"))]
+    reader = (idx.get("kiwix-win") or idx.get("kiwix-tools-linux")
+              or any(n.startswith(("kiwix-desktop", "kiwix-tools")) and not n.endswith(".part") for n in apps))
+    wiki = [k for k in sm["kiwix"] if k["book"].startswith("wikipedia_")]
+    wiki_done = any(k["files"] for k in wiki)
+    why = []
+    if not reader:
+        why.append("the Kiwix reader isn't kept (Installers > Kiwix, Check now)")
+    if not wiki_done:
+        part = sum(f["size"] for k in wiki for f in k["partial"])
+        why.append(f"Wikipedia is still downloading ({_gb(part)} so far)" if part
+                   else "no Wikipedia book is ticked on the Kiwix tab" if not wiki
+                   else "Wikipedia isn't downloaded yet (Get now on the Kiwix tab)")
+    row("Kiwix reader and offline Wikipedia", reader and wiki_done, url_for("offline_page") + "#kiwix",
+        (lambda s: s[:1].upper() + s[1:])("; ".join(why)) + ".")
+    row("Python packages (PyTorch, ComfyUI ...)", any(w["files"] for w in sm["wheels"]), url_for("offline_page") + "#wheels",
+        "No packages downloaded yet: press Get now on the Python packages tab.")
+    if not STANDALONE:
+        row("Docker images of the NAS's apps", bool(sm["docker"]), url_for("offline_page") + "#docker",
+            "No images saved yet: press Get now on the Docker images tab.")
+        miss = []
+        if not any(d["image"].startswith(APP_IMAGE_FILE) for d in sm["docker"] if not d["partial"]):
+            miss.append(f"its image {os.environ.get('APP_IMAGE', 'ai-models-nas-sync:local')} (Docker images tab)")
+        if APP_REPO.lower() not in slugs:
+            miss.append(f"its code {APP_REPO} on Repos (a private repo needs GITHUB_TOKEN in .env)")
+        if not any(w["files"] for w in sm["wheels"] if w["folder"].startswith("linux-")):
+            miss.append("Linux Python packages (Python packages tab, tick Linux)")
+        row("This app itself: its image, code (Repos) and packages", not miss, url_for("help_page") + "#offline",
+            lacking(miss) if miss else "")
+    return rows
 
 
 def _offline_auto_note(cfg):
