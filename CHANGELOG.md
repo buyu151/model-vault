@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased
+- **Offline kit: the "Ready for a day without internet?" list says why a line is missing, and counts what the hand-run scripts saved.**
+  - Every **missing** line now gives the reason under it. Examples: which installer isn't kept yet, "Wikipedia is still downloading (N GB so far)", "no extensions are listed on the VS Code tab", and, for **This app itself**, which of its image, its code on Repos or the Linux Python packages is missing.
+  - **Your VS Code extensions** now also counts `.vsix` files saved by hand into `offline/<PC>/vscode-extensions`.
+  - **Kiwix reader** now also counts the reader kept in `offline/kiwix/apps`, as well as the one on the Installers page (Windows or Linux).
+  - **CUDA toolkit and cuDNN** counts a version as kept only once all its files have finished downloading.
+- **Kiwix: the Wiktionary preset is now `wiktionary_en_all_nopic`.** Kiwix only publishes English Wiktionary without pictures, so the old `wiktionary_en_all_maxi` was never found. A saved list that has the old name switches to the new one by itself. When a book isn't found, the log now names the close ones that are there (for example "there is: wiktionary_en_all_nopic").
 - **PC helper download: set up a PC without the command line.** PCs → Add a PC has a **Download PC helper (.zip)** button (and each PC's card a **Download PC helper** button that sets that PC up again under its name). The .zip holds double-click files: **Set up this PC (automatic).cmd** does what the one-line setup command does (shares the model folders read-only, adds the PC, starts its first pull, installs the Send to PC helper) with its own one-time setup code (30 minutes, not shown on the PCs page); the **(by hand)** files share the folders and print the paths for **Add a PC by hand**, and install the Send to PC helper with the PC name and `PULL_TOKEN`; two **Undo** files; the Ubuntu scripts; and a **READ ME FIRST.txt** with every step and this app's address filled in. Help has a new **PC helper download** section, and the setup guide a new step 2.0b.
 - `Share-Models-For-NAS.ps1` passes `-NasUrl` on through the administrator prompt without a setup code too, and `linux/nas-fetch.sh` takes `NAS_URL=` from the environment on `--install`.
 - **Deeper colours in the new layout**: darker background, sidebar and top bar, cards that stand out by their edges rather than a lighter grey, and brighter text. Nothing else changed.

@@ -31,7 +31,7 @@
   {% set ok = ready|selectattr(1)|list|length %}
   <h2 style="margin:0">Ready for a day without internet? <span class="muted" style="font-size:14px;font-weight:normal">{{ ok }} of {{ ready|length }}</span></h2>
   <ul style="margin:10px 0 0;padding-left:0;list-style:none;columns:2 340px">
-  {% for what, done, link in ready %}<li style="margin:2px 0">{% if done %}<span class="st complete">kept</span>{% else %}<span class="st failed">missing</span>{% endif %} {% if done %}{{ what }}{% else %}<a href="{{ link }}">{{ what }}</a>{% endif %}</li>{% endfor %}
+  {% for what, done, link, why in ready %}<li style="margin:2px 0">{% if done %}<span class="st complete">kept</span>{% else %}<span class="st failed">missing</span>{% endif %} {% if done %}{{ what }}{% else %}<a href="{{ link }}">{{ what }}</a><div class="muted" style="font-size:13px;margin:1px 0 4px 0">{{ why }}</div>{% endif %}</li>{% endfor %}
   </ul>
 </div>
 

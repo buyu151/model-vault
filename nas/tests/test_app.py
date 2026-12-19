@@ -5710,3 +5710,77 @@ def test_pc_helper_download(c, monkeypatch):
         with puller.edit_cfg() as cfg:
             cfg["pcs"] = [p for p in cfg["pcs"] if p["name"] != "HELPERPC"]
         pairing._reset_for_tests()
+
+
+def test_offline_readiness_finds_hand_run_files_and_says_why(c):
+    """The checklist counts what the hand-run scripts saved (PC .vsix, Kiwix apps folder) and says why a line is missing."""
+    import main
+    import offline
+    base = os.path.join(M, "offline")
+    made = []
+
+    def put(*p, size=10):
+        f = os.path.join(base, *p)
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        with open(f, "wb") as fh:
+            fh.write(b"x" * size)
+        made.append(f)
+
+    try:
+        offline.update_settings(lambda s: (s.update(extensions=[]), s.update(books=["wikipedia_zz_all_maxi"])))
+        with main.app.test_request_context():
+            rows = {r[0]: r for r in main._readiness(offline.summary())}
+        assert not rows["Your VS Code extensions"][1] and "No extensions are listed" in rows["Your VS Code extensions"][3]
+        assert rows["Kiwix reader and offline Wikipedia"][3].startswith("The Kiwix reader isn't kept")
+        assert "Wikipedia isn't downloaded yet" in rows["Kiwix reader and offline Wikipedia"][3]
+        assert "its code" in rows["This app itself: its image, code (Repos) and packages"][3]
+        sm = offline.summary()
+        sm["nvidia"] = {"cuda": [{"version": "13.1.0", "files": 3, "size": 9, "partial": 0}],
+                        "cudnn": [{"version": "9.17.0", "files": 2, "size": 9, "partial": 1}]}   # one .zip + one .part
+        with main.app.test_request_context():
+            nvrow = {r[0]: r for r in main._readiness(sm)}["CUDA toolkit and cuDNN"]
+        assert not nvrow[1] and nvrow[3] == "Not kept yet: cuDNN. A download has started."
+        sm["nvidia"]["cudnn"].append({"version": "9.16.0", "files": 2, "size": 9, "partial": 0})       # an older finished one
+        with main.app.test_request_context():
+            assert {r[0]: r for r in main._readiness(sm)}["CUDA toolkit and cuDNN"][1]
+        sm["nvidia"] = {"cuda": [], "cudnn": []}
+        with main.app.test_request_context():
+            nvrow = {r[0]: r for r in main._readiness(sm)}["CUDA toolkit and cuDNN"]
+        assert nvrow[3].startswith("Not kept yet: CUDA toolkit, cuDNN. Nothing is in offline/nvidia yet")
+        # the PC script's .vsix files and the NAS script's Kiwix reader count; a half-downloaded Wikipedia says so
+        put("OFFICE-PC", "vscode-extensions", "ms-python.python-2026.1.0.vsix")
+        put("kiwix", "apps", "kiwix-desktop_windows_x64_2.5.1.zip")
+        put("kiwix", "wikipedia_zz_all_maxi_2026-11.zim.part", size=2_000_000)
+        with main.app.test_request_context():
+            rows = {r[0]: r for r in main._readiness(offline.summary())}
+        assert rows["Your VS Code extensions"][1]
+        k = rows["Kiwix reader and offline Wikipedia"]
+        assert not k[1] and k[3] == "Wikipedia is still downloading (0.0 GB so far)."
+        put("kiwix", "wikipedia_zz_all_maxi_2026-11.zim")
+        with main.app.test_request_context():
+            rows = {r[0]: r for r in main._readiness(offline.summary())}
+        assert rows["Kiwix reader and offline Wikipedia"][1] and rows["Kiwix reader and offline Wikipedia"][3] == ""
+        html = c.get("/offline").get_data(as_text=True)
+        assert "its code" in html and "on Repos (a private repo needs GITHUB_TOKEN in .env)" in html
+    finally:
+        for f in made:
+            os.remove(f)
+        offline.update_settings(lambda s: s.update(books=[b[0] for b in offline.BOOKS if b[3]]))
+        shutil.rmtree(os.path.join(base, "OFFICE-PC"), ignore_errors=True)
+        shutil.rmtree(os.path.join(base, "kiwix", "apps"), ignore_errors=True)
+
+
+def test_offline_kiwix_renamed_book_and_near_names(monkeypatch):
+    """An old preset name is carried over; a book that isn't there names the close ones that are."""
+    import offline
+    keep = offline.settings()["books"]
+    try:
+        offline.update_settings(lambda s: s.update(books=["wiktionary_en_all_maxi", "wiktionary_en_all_nopic"]))
+        assert offline.settings()["books"] == ["wiktionary_en_all_nopic"]
+        monkeypatch.setattr(offline, "_listing", lambda http, url: ["wiktionary_en_all_nopic_2026-10.zim",
+                                                                   "wiktionary_en_simple_all_nopic_2026-10.zim"])
+        offline._run_kiwix(None, dict(offline.settings(), books=["wiktionary_en_all_maxi"]))
+        assert "Kiwix wiktionary_en_all_maxi: not found in" in offline.LOG.lines()[-1]
+        assert offline.LOG.lines()[-1].endswith("(there is: wiktionary_en_all_nopic)")
+    finally:
+        offline.update_settings(lambda s: s.update(books=keep))

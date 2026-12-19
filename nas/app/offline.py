@@ -69,7 +69,7 @@ BOOKS = [
     ("devdocs_en_bash", "DevDocs: Bash", "", True),
     ("devdocs_en_javascript", "DevDocs: JavaScript", "", False),
     ("wikivoyage_en_all_maxi", "Wikivoyage travel guide", "", False),
-    ("wiktionary_en_all_maxi", "Wiktionary dictionary", "", False),
+    ("wiktionary_en_all_nopic", "Wiktionary dictionary", "", False),
     ("gutenberg_en_all", "Project Gutenberg books (very large)", "", False),
 ]
 # ComfyUI custom nodes suggested for the Repos page: widely used ones (paste your own list on the page)
@@ -173,6 +173,9 @@ MANUAL = [  # folders for what can only be downloaded by hand: (sub-folder, what
 
 
 # ---------- settings ----------
+RENAMED_BOOKS = {"wiktionary_en_all_maxi": "wiktionary_en_all_nopic"}
+
+
 def _settings_path():
     return os.path.join(DATA_DIR, "offline.json")
 
@@ -199,6 +202,8 @@ def settings(strict=False):
         s["parts"].setdefault(p, True)
     if not isinstance(s.get("books"), list):
         s["books"] = [b[0] for b in BOOKS if b[3]]
+    # Kiwix publishes English Wiktionary only as _nopic: an older preset name is carried over
+    s["books"] = list(dict.fromkeys(RENAMED_BOOKS.get(b, b) for b in s["books"]))
     if not isinstance(s.get("ubuntu"), list):
         s["ubuntu"] = ["26.04", "24.04"]
     if not isinstance(s.get("ubuntu_kinds"), list):
@@ -493,7 +498,11 @@ def _run_kiwix(http, cfg):
             rx = re.compile(re.escape(name) + r"_(\d{4}-\d{2})\.zim$")
             found = sorted((m.group(1), n) for n in listings[sub] if (m := rx.match(n)))
             if not found:
-                _log(f"Kiwix {name}: not found in {KIWIX}/{sub}/ (check the name on library.kiwix.org)")
+                stem = name.rsplit("_", 1)[0] + "_"         # wiktionary_en_all_maxi -> wiktionary_en_all_
+                near = sorted({re.sub(r"_\d{4}-\d{2}\.zim$", "", n) for n in listings[sub]
+                               if n.startswith(stem) and n.endswith(".zim")})
+                _log(f"Kiwix {name}: not found in {KIWIX}/{sub}/"
+                     + (f" (there is: {', '.join(near[:5])})" if near else " (check the name on library.kiwix.org)"))
                 continue
             date, fname = found[-1]
             url = f"{KIWIX}/{sub}/{quote(fname)}"
