@@ -172,7 +172,7 @@ pre{max-width:100%;overflow:auto}
   .md pre code{white-space:pre-wrap}
 }
 /* ---- v5.20 layout: sidebar, top bar, Home dashboard ---- */
-:root{--bg:#1F2B2E;--deep:#182326;--card:#263337;--line:#34454A;--side:#182326;--mu:#A3B3AF;--tx:#EDF2F0}
+:root{--bg:#121B1E;--deep:#0E1618;--card:#162321;--line:#22373A;--side:#0B1214;--mu:#A9B8B4;--tx:#F2F5F4}
 body{font-size:15px}
 .shell{display:flex;min-height:100vh}
 .side{width:248px;flex:0 0 248px;background:var(--side);border-right:1px solid var(--line);padding:18px 12px;display:flex;flex-direction:column;gap:2px;position:sticky;top:0;height:100vh;overflow:auto}
@@ -181,8 +181,8 @@ body{font-size:15px}
 .sbrand small{display:block;font-size:10.5px;letter-spacing:.18em;color:var(--mu)}
 .sbrand b{font-size:15px;white-space:nowrap}
 .nv{display:flex;align-items:center;gap:12px;padding:9px 12px;border-radius:9px;color:var(--tx);text-decoration:none;font-size:15px;width:100%;background:none;border:0;text-align:left}
-.nv:hover{background:#22302F;border:0}
-.nv.on{background:#273A3D;color:var(--o)}
+.nv:hover{background:#13201F;border:0}
+.nv.on{background:#192B2C;color:var(--o)}
 .nv em{margin-left:auto;font-style:normal;font-size:12.5px;color:var(--mu)}
 .nv .dot{width:8px;height:8px;border-radius:50%;background:var(--o);margin-left:6px}
 .nvhead{font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:var(--mu);padding:16px 12px 6px}
@@ -192,7 +192,7 @@ body{font-size:15px}
 .diskmini .bar{margin:8px 0 4px}
 .mainwrap{flex:1;min-width:0;display:flex;flex-direction:column}
 .shell.bare .mainwrap{align-items:stretch}
-.topbar{display:flex;align-items:center;gap:14px;padding:12px 28px;border-bottom:1px solid var(--line);position:sticky;top:0;background:rgba(31,43,46,.92);backdrop-filter:blur(8px);z-index:30}
+.topbar{display:flex;align-items:center;gap:14px;padding:12px 28px;border-bottom:1px solid var(--line);position:sticky;top:0;background:rgba(15,23,26,.94);backdrop-filter:blur(8px);z-index:30}
 .tsearch{display:flex;align-items:center;gap:8px;background:var(--deep);border:1px solid var(--line);border-radius:999px;padding:0 14px;flex:0 1 380px;color:var(--mu)}
 .tsearch input[type=text]{background:none;border:0;outline:0;padding:9px 0;flex:1;color:var(--tx)}
 .tsearch:focus-within{border-color:var(--o)}
@@ -209,7 +209,7 @@ main{max-width:1280px;width:100%;margin:0;padding:28px 36px}
 .pagehead p{margin:0 0 24px;color:var(--mu);font-size:16px}
 .card{border-radius:14px;padding:20px 22px}
 .card h2{border-left:0;padding-left:0;font-size:16px}
-button,.btn{border-radius:8px;background:#2D3D41}
+button,.btn{border-radius:8px;background:#192B2C}
 .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:18px;margin-bottom:18px}
 .tile{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px 22px;display:flex;flex-direction:column;gap:4px;align-items:flex-start}
 .tile .lbl{font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--mu)}
@@ -229,7 +229,7 @@ button,.btn{border-radius:8px;background:#2D3D41}
 .li .num{color:var(--mu);white-space:nowrap}
 .foot{margin:10px 0 0;font-size:13px}
 .card.paused{border-color:#f0c674}
-.card.offline{border-color:var(--o);background:#33282A}
+.card.offline{border-color:var(--o);background:#2A1C18}
 footer.promo{margin:auto 36px 24px;padding-top:16px;border-top:1px solid var(--line);color:var(--mu);font-size:13px}
 .scrim{display:none}
 @media (max-width:1100px){.grid3{grid-template-columns:1fr 1fr}}
@@ -249,7 +249,7 @@ footer.promo{margin:auto 36px 24px;padding-top:16px;border-top:1px solid var(--l
   .grid2,.grid3{grid-template-columns:1fr}
   footer.promo{margin:auto 14px 18px}
 }
-.strip{display:flex;gap:12px;align-items:center;border:1px solid var(--line);border-left:4px solid #f0c674;background:#2B3030;border-radius:10px;padding:12px 16px;margin-bottom:20px}
+.strip{display:flex;gap:12px;align-items:center;border:1px solid var(--line);border-left:4px solid #f0c674;background:#1D2120;border-radius:10px;padding:12px 16px;margin-bottom:20px}
 .strip i{width:10px;height:10px;border-radius:50%;background:#f0c674;flex:0 0 10px}
 .shell.bare main{max-width:1100px;margin:0 auto}
 .login{width:100%;max-width:380px;margin:10vh auto 0;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:32px 30px;display:flex;flex-direction:column;align-items:center;text-align:center}
