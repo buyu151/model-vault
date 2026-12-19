@@ -10,6 +10,7 @@ import secrets
 import threading
 import shutil
 import time
+import traceback
 from datetime import datetime, timedelta
 from functools import wraps
 
@@ -153,13 +154,100 @@ def inject():
     if "csrf" not in session:
         session["csrf"] = secrets.token_hex(16)
     return {"csrf": session["csrf"], "has_password": bool(PASSWORD), "standalone": STANDALONE,
-            "setup_needed": SETUP_NEEDED, "archive": storage.status(), "scan": scanner.progress()}
+            "setup_needed": SETUP_NEEDED, "archive": storage.status(), "scan": scanner.progress(), "navc": _nav_counts()}
+
+
+_disk_cache = {"at": 0.0, "val": {"free": 0, "total": 0}, "busy": False}
+
+
+def _disk_cached():
+    """Free space for the sidebar, at most a minute old. Read on a side thread so a stalled archive disk
+    never holds up a page: until the first answer the box just shows nothing."""
+    c = _disk_cache
+    if time.time() - c["at"] > 60 and not c["busy"]:
+        c["busy"] = True
+
+        def work():
+            try:
+                c["val"] = disk()
+                c["at"] = time.time()
+            finally:
+                c["busy"] = False
+        threading.Thread(target=work, daemon=True).start()
+    return c["val"]
+
+
+def _nav_counts():
+    """The small numbers in the sidebar and the activity pill in the top bar. Only cheap reads: the queue
+    database, small settings files and the Library's last listing (never a walk of the archive)."""
+    c = {"queue": 0, "models": 0, "pcs": 0, "servers": 0, "repos": 0, "flagged": 0, "now": "", "free": 0, "total": 0, "usedpct": 0}
+    try:
+        act = jobs.active()
+        c["queue"] = sum(1 for j in act if j["status"] in ("queued", "running"))
+        run = [j for j in act if j["status"] == "running"]
+        if run and not jobs.paused():
+            c["now"] = "Downloading " + run[0]["repo"].split("/")[-1] + (f" and {len(run) - 1} more" if len(run) > 1 else "")
+        d = library.cached()
+        if d:
+            c["models"] = sum(len(v) for v in d.values())
+        c["pcs"] = len(puller.load_cfg().get("pcs") or [])
+        c["servers"] = len(servers.load())
+        c["repos"] = len(repos.load().get("repos") or [])
+        c["flagged"] = scanner.unapproved_count()
+        dk = _disk_cached()
+        c["free"], c["total"] = dk["free"], dk["total"]
+        c["usedpct"] = round(100 * (dk["total"] - dk["free"]) / dk["total"]) if dk["total"] else 0
+    except Exception:
+        traceback.print_exc()
+    return c
+
+
+_home_walk = {"started": False}
+LIB_NAMES = {"lms": "LM Studio", "ollama": "Ollama", "comfy": "ComfyUI", "hf": "Hugging Face copies", "colibri": "Colibri"}
+
+
+@app.get("/")
+@login_required
+def overview():
+    data = library.cached()
+    if data is None and not _home_walk["started"]:      # first visit after a start: list the archive once,
+        _home_walk["started"] = True                    # on a side thread; Home shows "Counting…" meanwhile
+
+        def walk():
+            try:
+                library.scan(MODELS_ROOT)
+            finally:
+                _home_walk["started"] = False
+        threading.Thread(target=walk, daemon=True).start()
+    totals = {k: (len(v), sum(x["size"] for x in v)) for k, v in (data or {}).items() if v}
+    ss = scanner.status()
+    return render_template("home.html", totals=totals, counted=data is not None, names=LIB_NAMES,
+                           disk=_disk_cached(),
+                           pending=jobs.pending_bytes(), bymodel=jobs.by_model(), finished=jobs.finished_by_model()[:4],
+                           pst=puller.status(), pcfg=puller.load_cfg(), mcfg=mirror.settings(), mlast=runstate.load("mirror"),
+                           counts=ss.get("counts") or {}, flagged=ss.get("flagged") or [], scanned=ss.get("scanned") or 0,
+                           paused=jobs.paused())
+
+
+@app.get("/api/find")
+@login_required
+def api_find():
+    """The top bar's search: models in the Library whose name has every word typed (from its last listing)."""
+    words = [w for w in request.args.get("q", "").lower().split() if w]
+    out = []
+    if words:
+        for k, rows in (library.cached() or {}).items():
+            for m in rows:
+                n = m["name"].lower()
+                if all(w in n for w in words):
+                    out.append({"name": m["name"], "app": LIB_NAMES.get(k, k), "tab": k, "size": fmt_size(m["size"])})
+    return jsonify({"results": out[:8], "more": max(0, len(out) - 8)})
 
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if not PASSWORD:
-        return redirect(url_for("downloads"))
+        return redirect(url_for("overview"))
     if request.method == "POST":
         if hmac.compare_digest(request.form.get("password", ""), PASSWORD):
             session["ok"] = True
@@ -243,7 +331,7 @@ def disk():
         return {"free": 0, "total": 0}
 
 
-@app.get("/")
+@app.get("/downloads")
 @login_required
 def downloads():
     return render_template("downloads.html", paused=jobs.paused(), targets=TARGETS, comfy=COMFY_FOLDERS, disk=disk(),

@@ -1521,3 +1521,13 @@ def status():
     s["log"] = LOG.lines(50)
     s["results"] = res
     return s
+
+
+def unapproved_count():
+    """Cheap count for the sidebar's Library dot: scanned files with findings that were never approved.
+    (The Safety tab's own list also re-checks approvals against the file and adds Hugging Face's flags.)"""
+    try:
+        with _db() as con:
+            return con.execute("SELECT COUNT(*) FROM files WHERE level IN ('review','danger') AND approved IS NULL").fetchone()[0]
+    except sqlite3.Error:
+        return 0

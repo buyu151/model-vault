@@ -4,52 +4,83 @@
 <link rel="icon" href="{{ url_for('static', filename='icon.png') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}"></head>
 <body>
-<header>
-  <img src="{{ url_for('static', filename='logo.png') }}" alt="Pro Scientia">
-  <div><h1>AI Models NAS Sync</h1><div class="sub hidephone">&gt; models for every PC, kept {{ 'in your archive' if standalone else 'on the NAS' }}_</div></div>
-  <nav>
-    <div class="navlinks">
-    <a href="{{ url_for('downloads') }}" class="{{ 'on' if request.endpoint in ('downloads','browse') }}">Downloads</a>
-    <a href="{{ url_for('pcs') }}" class="{{ 'on' if request.endpoint == 'pcs' }}">PCs</a>
-    <a href="{{ url_for('library_page') }}" class="{{ 'on' if request.endpoint == 'library_page' }}">Library</a>
-    <a href="{{ url_for('servers_page') }}" class="{{ 'on' if request.endpoint == 'servers_page' }}">Servers</a>
-    <a href="{{ url_for('installers_page') }}" class="{{ 'on' if request.endpoint == 'installers_page' }}">Installers</a>
-    <a href="{{ url_for('repos_page') }}" class="{{ 'on' if request.endpoint == 'repos_page' }}">Repos</a>
-    <a href="{{ url_for('offline_page') }}" class="{{ 'on' if request.endpoint == 'offline_page' }}">Offline kit</a>
-    <a href="{{ url_for('mirror_page') }}" class="{{ 'on' if request.endpoint == 'mirror_page' }}">Mirror</a>
-    <a href="{{ url_for('help_page') }}" class="{{ 'on' if request.endpoint == 'help_page' }}">Help</a>
-    {% if standalone %}<a href="{{ url_for('setup_page') }}" class="{{ 'on' if request.endpoint == 'setup_page' }}">Settings</a>{% endif %}
-    </div>
-    <div class="navacts">
-    {% if scan and scan.running and request.endpoint not in ('login',) %}<a id="scanchip" class="scanchip" href="{{ url_for('library_page') }}#safety" title="{{ scan.done }} of {{ scan.todo }} files. A safety scan is running at low priority. Click for details or to stop it.">{{ 'Deep scan' if scan.deep else 'Safety scan' }} {% if scan.todo %}{{ scan.pct|round|int }}%{% if scan.eta %} · {{ (scan.eta // 3600) ~ ' h ' if scan.eta >= 3600 else '' }}{{ ((scan.eta % 3600) // 60) if scan.eta >= 60 else '<1' }} min left{% endif %}{% else %}listing files...{% endif %}</a>{% endif %}
-    {% if not setup_needed and request.endpoint not in ('login',) %}
+{% from "_icons.html" import icon %}
+{% set ep = request.endpoint %}
+{% set nav_on = not setup_needed and ep not in ('login',) %}
+{% set titles = {
+ 'overview': ('Your archive', 'Every model, installer and repo you need to run local AI, kept ' ~ ('in your archive' if standalone else 'on the NAS') ~ ', even without internet.'),
+ 'downloads': ('Downloads', 'Find models on Hugging Face and download them straight into the archive.'),
+ 'browse': ('Downloads', 'Pick the files you want from this model.'),
+ 'pcs': ('PCs', 'Pull models from your PCs every day, and send models back to them.'),
+ 'library_page': ('Library', 'Everything in the archive, checked for missing files, bad checksums, duplicates and malware.'),
+ 'servers_page': ('Servers', 'Your AI machines, so the Library can show which models fit on which one.'),
+ 'installers_page': ('Installers', 'Every version of the AI apps you use, ready to reinstall offline.'),
+ 'repos_page': ('Repos', 'Mirrors of the GitHub projects you rely on, with their releases.'),
+ 'offline_page': ('Offline kit', 'Everything else you need to rebuild from scratch with no internet.'),
+ 'mirror_page': ('Mirror', 'A second copy of the parts you choose, on another NAS.'),
+ 'help_page': ('Help', 'How each page works, and how to restore when the internet is gone.'),
+ 'setup_page': ('Settings', 'Where the archive lives and how this app runs.'),
+} %}
+<div class="shell{{ ' bare' if not nav_on }}">
+{% if nav_on %}
+<aside class="side" id="side">
+  <a class="sbrand" href="{{ url_for('overview') }}">
+    <img src="{{ url_for('static', filename='icon.png') }}" alt="">
+    <span><small>PRO SCIENTIA</small><b>AI Models NAS Sync</b></span>
+  </a>
+  <a class="nv {{ 'on' if ep == 'overview' }}" href="{{ url_for('overview') }}">{{ icon('home') }}<span>Home</span></a>
+  <div class="nvhead">Archive</div>
+  <a class="nv {{ 'on' if ep in ('downloads','browse') }}" href="{{ url_for('downloads') }}">{{ icon('download') }}<span>Downloads</span>{% if navc.queue %}<em>{{ navc.queue }}</em>{% endif %}</a>
+  <a class="nv {{ 'on' if ep == 'library_page' }}" href="{{ url_for('library_page') }}">{{ icon('library') }}<span>Library</span>{% if navc.models %}<em>{{ navc.models }}</em>{% endif %}{% if navc.flagged %}<i class="dot" title="{{ navc.flagged }} safety findings to look at"></i>{% endif %}</a>
+  <a class="nv {{ 'on' if ep in ('pcs','send_page') }}" href="{{ url_for('pcs') }}">{{ icon('pc') }}<span>PCs</span>{% if navc.pcs %}<em>{{ navc.pcs }}</em>{% endif %}</a>
+  <a class="nv {{ 'on' if ep == 'servers_page' }}" href="{{ url_for('servers_page') }}">{{ icon('server') }}<span>Servers</span>{% if navc.servers %}<em>{{ navc.servers }}</em>{% endif %}</a>
+  <div class="nvhead">Rebuild kit</div>
+  <a class="nv {{ 'on' if ep == 'installers_page' }}" href="{{ url_for('installers_page') }}">{{ icon('box') }}<span>Installers</span></a>
+  <a class="nv {{ 'on' if ep == 'repos_page' }}" href="{{ url_for('repos_page') }}">{{ icon('git') }}<span>Repos</span>{% if navc.repos %}<em>{{ navc.repos }}</em>{% endif %}</a>
+  <a class="nv {{ 'on' if ep == 'offline_page' }}" href="{{ url_for('offline_page') }}">{{ icon('ark') }}<span>Offline kit</span></a>
+  <a class="nv {{ 'on' if ep == 'mirror_page' }}" href="{{ url_for('mirror_page') }}">{{ icon('mirror') }}<span>Mirror</span></a>
+  <div class="nvsp"></div>
+  {% if standalone %}<a class="nv {{ 'on' if ep == 'setup_page' }}" href="{{ url_for('setup_page') }}">{{ icon('settings') }}<span>Settings</span></a>{% endif %}
+  <a class="nv {{ 'on' if ep == 'help_page' }}" href="{{ url_for('help_page') }}">{{ icon('help') }}<span>Help</span></a>
+  {% if has_password and session.get('ok') %}
+  <form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="nv">{{ icon('logout') }}<span>Log out</span></button></form>
+  {% endif %}
+  {% if archive %}<div class="diskmini" title="Free space in the archive">
+    <div class="row" style="justify-content:space-between"><span>{{ 'Archive offline' if not archive.ok else 'Free space' }}</span><b>{{ navc.free|size }}</b></div>
+    <div class="bar"><i style="width:{{ navc.usedpct }}%"></i></div>
+    <span class="muted">of {{ navc.total|size }}</span></div>{% endif %}
+</aside>
+<div class="scrim" onclick="document.body.classList.remove('navopen')"></div>
+{% endif %}
+<div class="mainwrap">
+{% if nav_on %}
+<div class="topbar">
+  <button class="iconbtn menubtn" type="button" aria-label="Menu" onclick="document.body.classList.toggle('navopen')">{{ icon('menu') }}</button>
+  <a class="mbrand" href="{{ url_for('overview') }}"><img src="{{ url_for('static', filename='icon.png') }}" alt="">{{ titles[ep][0] if ep in titles else '' }}</a>
+  <form class="tsearch" id="tsearch" method="get" action="{{ url_for('downloads') }}" role="search">{{ icon('search') }}<input type="text" name="q" id="tq" autocomplete="off" placeholder="Search your library or Hugging Face" aria-label="Search your library or Hugging Face"><div id="tresults" class="searchbox" hidden></div></form>
+  <div class="tacts">
+    {% if archive and not archive.ok %}<a class="pill bad" href="{{ url_for('overview') }}"><i></i>Archive not connected</a>
+    {% elif archive and archive.paused %}<span class="pill"><i class="p"></i>Paused {{ 'until ' ~ (archive.paused.until|timestamp) if archive.paused.until else 'until you resume' }}</span>
+    {% elif scan and scan.running %}<a id="scanchip" class="pill" href="{{ url_for('library_page') }}#safety" title="{{ scan.done }} of {{ scan.todo }} files. A safety scan is running at low priority. Click for details or to stop it."><i></i><span>{{ 'Deep scan' if scan.deep else 'Safety scan' }} {% if scan.todo %}{{ scan.pct|round|int }}%{% if scan.eta %} · {{ (scan.eta // 3600) ~ ' h ' if scan.eta >= 3600 else '' }}{{ ((scan.eta % 3600) // 60) if scan.eta >= 60 else '<1' }} min left{% endif %}{% else %}listing files...{% endif %}</span></a>
+    {% elif navc.now %}<a class="pill" href="{{ url_for('downloads') }}"><i></i>{{ navc.now }}</a>{% endif %}
     {% if archive and archive.paused %}
-    <form method="post" action="{{ url_for('resume_everything') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="small primary" title="Carry on with downloads, pulls and checks">Resume everything</button></form>
+    <form method="post" action="{{ url_for('resume_everything') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="primary">Resume everything</button></form>
     {% else %}
     <form method="post" action="{{ url_for('pause_everything') }}" class="pauseall"><input type="hidden" name="csrf" value="{{ csrf }}">
-      <button class="small" title="Stop every download, pull, checksum run, repo and installer check, duplicate check and Send to PC until you resume. Use it when you need the {{ 'computer' if standalone else 'NAS' }} for something else">Pause everything</button>
-      <select name="for" class="small" title="How long to pause" aria-label="How long to pause">
-        <option value="">until I resume</option><option value="1h">for 1 hour</option><option value="3h">for 3 hours</option>
-        <option value="8h">for 8 hours</option><option value="morning">until 08:00</option></select></form>
+      <button title="Stop every download, pull, check and Send to PC until you resume">Pause everything</button>
+      <select name="for" title="How long to pause" aria-label="How long to pause">
+        <option value="">until I resume</option><option value="1h">1 hour</option><option value="3h">3 hours</option>
+        <option value="8h">8 hours</option><option value="morning">until 08:00</option></select></form>
     {% endif %}
-    {% endif %}
-    {% if has_password and session.get('ok') %}
-    <form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="small">Log out</button></form>
-    {% endif %}
-    </div>
-  </nav>
-</header>
-<main>
-{% for m in get_flashed_messages() %}<div class="flash">{{ m }}</div>{% endfor %}
-{% if archive and archive.paused and not setup_needed and request.endpoint not in ('login', 'setup_page') %}
-<div class="card paused">
-  <div class="row" style="justify-content:space-between;align-items:center">
-    <div><h2 style="margin:0">Paused: everything is on hold</h2>
-    <p class="muted" style="margin:4px 0 0">Since {{ archive.paused.since|timestamp }}{% if archive.paused.until %}, carries on by itself at {{ archive.paused.until|timestamp }}{% else %}, until you resume{% endif %}.
-    Downloads, pulls, checksums, repos, installers, the duplicate check and Send to PC wait; partial files are kept and each one carries on where it stopped.</p></div>
-    <form method="post" action="{{ url_for('resume_everything') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="primary">Resume everything</button></form>
   </div>
 </div>
+{% endif %}
+<main>
+{% if nav_on and ep in titles %}<div class="pagehead"><h1>{{ titles[ep][0] }}</h1><p>{{ titles[ep][1] }}</p></div>{% endif %}
+{% for m in get_flashed_messages() %}<div class="flash">{{ m }}</div>{% endfor %}
+{% if archive and archive.paused and not setup_needed and request.endpoint not in ('login', 'setup_page') %}
+<div class="strip paused"><i></i><div><b>Paused: everything is on hold</b> <span class="muted">since {{ archive.paused.since|timestamp }}{% if archive.paused.until %}, carries on by itself at {{ archive.paused.until|timestamp }}{% else %}, until you resume{% endif %}.
+  Downloads, pulls, checksums, repos, installers, the duplicate check and Send to PC wait; partial files are kept and each one carries on where it stopped.</span></div></div>
 {% endif %}
 {% if archive and not archive.ok and not setup_needed and request.endpoint not in ('login', 'setup_page') %}
 <div class="card offline">
@@ -74,13 +105,15 @@
   <b>Want apps like this built for you?</b> Contact <a href="https://proscientia.ai/" target="_blank" rel="noopener">Pro Scientia</a>:
   <a href="mailto:info@proscientia.ai">info@proscientia.ai</a> · <a href="tel:+442039166151">+44 (0) 203 916 6151</a> · <a href="https://proscientia.ai/" target="_blank" rel="noopener">proscientia.ai</a>
 </footer>
+</div></div>
 <script src="{{ url_for('static', filename='sorttable.js') }}" defer></script>
 <script src="{{ url_for('static', filename='responsive.js') }}" defer></script>
+<script src="{{ url_for('static', filename='topsearch.js') }}" defer></script>
 {% if scan and scan.running and request.endpoint not in ('login',) %}<script>
-(function(){const c=document.getElementById('scanchip');if(!c)return;const t=setInterval(async()=>{try{
+(function(){const chip=document.getElementById('scanchip');if(!chip)return;const c=chip.querySelector('span');const t=setInterval(async()=>{try{
   const d=await (await fetch('/api/scan')).json();
-  if(!d.running){c.textContent='Safety scan finished';c.classList.add('done');clearInterval(t);setTimeout(()=>c.remove(),8000)}
-  else{c.textContent=(d.deep?'Deep scan ':'Safety scan ')+(d.busy?'paused, NAS busy':d.todo?Math.round(d.pct)+'%'+(d.eta?' · '+left(d.eta):''):'listing files...');c.title=d.done+' of '+d.todo+' files. Click for details or to stop it.'}}catch(e){}},5000)})();
+  if(!d.running){c.textContent='Safety scan finished';chip.classList.add('done');clearInterval(t);setTimeout(()=>chip.remove(),8000)}
+  else{c.textContent=(d.deep?'Deep scan ':'Safety scan ')+(d.busy?'paused, NAS busy':d.todo?Math.round(d.pct)+'%'+(d.eta?' · '+left(d.eta):''):'listing files...');chip.title=d.done+' of '+d.todo+' files. Click for details or to stop it.'}}catch(e){}},5000)})();
 function left(s){const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return (h?h+' h ':'')+(h||m?m+' min':'<1 min')+' left'}
 </script>{% endif %}
 {% block scripts %}{% endblock %}

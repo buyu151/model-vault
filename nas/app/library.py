@@ -300,3 +300,8 @@ def _subdirs(path):
         return [e.name for e in os.scandir(path) if e.is_dir() and not e.name.startswith(".")]
     except OSError:
         return []
+
+
+def cached():
+    """The last lists without walking the archive (None before the first walk)."""
+    return _cache["data"]

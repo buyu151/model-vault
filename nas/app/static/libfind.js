@@ -51,7 +51,8 @@
     if (qnote) qnote.hidden = !words.length;
     try { sessionStorage.setItem(key, f.value); } catch (e) {}
   }
-  try { f.value = sessionStorage.getItem(key) || ''; } catch (e) {}
+  const fromTop = new URLSearchParams(location.search).get('find');     // a pick in the top bar's search
+  try { f.value = fromTop !== null ? fromTop : (sessionStorage.getItem(key) || ''); } catch (e) {}
   f.addEventListener('input', run);
   f.addEventListener('keydown', e => { if (e.key === 'Escape') { f.value = ''; run(); } });
   document.addEventListener('keydown', e => {

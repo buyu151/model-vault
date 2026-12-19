@@ -1,8 +1,11 @@
 {% extends "base.html" %}
 {% block body %}
-<div class="card" style="max-width:380px;margin:60px auto">
-  <h2>Sign in</h2>
-  <form method="post" class="row">
+<div class="login">
+  <img src="{{ url_for('static', filename='icon.png') }}" alt="">
+  <small>PRO SCIENTIA</small>
+  <h1>AI Models NAS Sync</h1>
+  <p class="muted">Sign in to your model archive</p>
+  <form method="post">
     <input type="password" name="password" placeholder="Password" autofocus required>
     <button class="primary">Sign in</button>
   </form>

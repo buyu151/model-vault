@@ -31,6 +31,7 @@
     } catch (e) { if (my === seq) render('Search failed.'); }
   }
   input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(run, 300); });
+  if (input.value.trim()) { input.focus(); run(); }      // came from the top bar's search (/downloads?q=...)
   gguf.addEventListener('change', run);
   input.addEventListener('keydown', e => {
     if (box.hidden || !items.length) return;
