@@ -68,7 +68,7 @@ Open-weights models get pulled, re-licensed, renamed or quietly replaced. Instal
 In short:
 
 1. **NAS**: download this repo onto the NAS, copy `nas/.env.example` to `nas/.env` (the names start with a dot, so `ls -a` shows them), set your models folder, user ID, passwords and time zone, and run `sudo docker compose -f compose.nas.yaml up -d --build` in `nas/`.
-2. **Each PC**: on the NAS app's **PCs** page, press **Add a PC → Get a setup command** and paste it into PowerShell on the PC (Ubuntu: `linux/share-models-for-nas.sh`).
+2. **Each PC**: on the NAS app's **PCs** page, press **Add a PC → Get a setup command** and paste it into PowerShell on the PC, or press **Download PC helper (.zip)** and double-click **Set up this PC (automatic).cmd** on the PC (Ubuntu: `linux/share-models-for-nas.sh`).
 3. Open `http://<nas-ip>:3104`, search Hugging Face, and press **Pull now**.
 
 Then the [step-by-step guide with screenshots](docs/USER-GUIDE.md) tours every page. **Full instructions, with notes for Synology, UGREEN, QNAP, TrueNAS SCALE and Unraid: [`docs/SETUP-GUIDE.md`](docs/SETUP-GUIDE.md).** Docker quick reference: [`nas/DEPLOY-NAS.md`](nas/DEPLOY-NAS.md).

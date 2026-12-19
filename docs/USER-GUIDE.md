@@ -263,7 +263,16 @@ The **PCs** page copies new and changed models from each PC into the archive, ev
 
 ![PCs page with two PCs and the pull log](images/guide/11-pcs.png)
 
-### Add a Windows PC
+### Add a Windows PC with the PC helper (no command line)
+
+1. In the app, open **PCs → Add a PC** and press **Download PC helper (.zip)**.
+2. Copy the .zip to the PC and sign in there as the person who uses LM Studio, Ollama or ComfyUI.
+3. Right-click the .zip → **Properties** → tick **Unblock** → **OK**, then right-click → **Extract All…**.
+4. Double-click **Set up this PC (automatic).cmd** and approve the administrator prompt. It shares the model folders read-only, adds the PC on the **PCs** page, starts its first pull and installs the Send to PC helper (Part 7).
+
+The download carries a one-time setup code that works for 30 minutes. If it has expired, download it again, or use the files marked **(by hand)** in the same .zip: **Share model folders** prints the share paths for **Add a PC by hand**, and **Install Send to PC helper** asks for the PC name and `PULL_TOKEN`. **READ ME FIRST.txt** inside has every step, the undo files and the Ubuntu scripts. You can also press **Get a setup command** and paste one line into PowerShell instead: it does the same.
+
+### Add a Windows PC by hand
 
 1. On the PC, download `Share-Models-For-NAS.ps1` from the top folder of the repo (on GitHub, open it and press **Download raw file**).
 2. Open a **normal** PowerShell (not as administrator) and run:

@@ -59,6 +59,7 @@
       <button>Save</button>
       <button formaction="{{ url_for('pcs_pull') }}" {{ 'disabled' if st.running }}>Pull now</button>
       <button formaction="{{ url_for('pcs_pair') }}" name="for_pc" value="{{ pc.name }}" title="A one-line command that sets this PC up again (shares, helper{{ ', address tracking' if not pc.track_address }}) and keeps its name here">Set up again</button>
+      <button formaction="{{ url_for('pcs_helper_zip') }}" name="for_pc" value="{{ pc.name }}" title="The PC helper as a .zip of double-click files, with a one-time code that sets this PC up again under the same name">Download PC helper</button>
       <a class="btn" href="{{ url_for('send_page', name=pc.name) }}" title="Pick models on the NAS; this PC's helper copies them into its LM Studio, Ollama or ComfyUI folder">Send models to this PC</a>
       <button formaction="{{ url_for('pcs_delete') }}" onclick="return confirm('Remove {{ pc.name }} from the list? Its models stay on the NAS.')">Remove</button>
     </div>
@@ -89,6 +90,20 @@
   <form method="post" action="{{ url_for('pcs_pair') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
   <button class="primary">Get a setup command</button></form>
   {% endif %}
+  <div id="helper" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">
+  <h3 style="margin:0 0 6px">Or: download the PC helper (no command line)</h3>
+  <p class="muted">A .zip of double-click files that does the same set-up on a Windows PC.
+  {% if pair_ready %}It carries its own one-time setup code (30 minutes), so the PC adds itself here. Keep the .zip to yourself until the PC is set up: the code in it lets a PC sign in to the NAS.{% else %}Set SMB_USERNAME / SMB_PASSWORD{{ ' in Settings' if standalone }} first to get the automatic file; the by-hand files work without them.{% endif %}</p>
+  <form method="post" action="{{ url_for('pcs_helper_zip') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+  <button class="primary">Download PC helper (.zip)</button></form>
+  <ol style="margin:10px 0 0 0">
+    <li>Copy the .zip to the PC (or download it there), signed in as the person who uses LM Studio, Ollama or ComfyUI.</li>
+    <li>Right-click the .zip → <b>Properties</b> → tick <b>Unblock</b> → OK. Then right-click → <b>Extract All…</b></li>
+    <li>Double-click <b>Set up this PC (automatic).cmd</b> and approve the administrator prompt. The PC appears on this page and its first pull starts; the Send to PC helper is installed too.</li>
+    <li>Code expired, or you'd rather do it yourself? Use the <b>(by hand)</b> files: <b>Share model folders</b> prints the share paths for <b>Add a PC by hand</b> below, then <b>Install Send to PC helper</b>. <span class="mono">READ ME FIRST.txt</span> in the .zip has every step, the undo files and the Ubuntu scripts.</li>
+  </ol>
+  <p class="muted">For a PC already on the list, use <b>Download PC helper</b> on its card: that code sets it up again under the same name. <a href="{{ url_for('help_page') }}#pc-helper">More in Help</a>.</p>
+  </div>
   <details style="margin-top:12px"><summary>Add a PC by hand (Ubuntu, or shares you made yourself)</summary>
   <form method="post" action="{{ url_for('pcs_save') }}">
     <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="old_name" value="">

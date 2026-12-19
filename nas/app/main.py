@@ -2,6 +2,7 @@
 Downloads Hugging Face models straight into Local_AI_models and shows what the NAS holds."""
 import hashlib
 import hmac
+import io
 import ipaddress
 import json
 import os
@@ -11,8 +12,10 @@ import threading
 import shutil
 import time
 import traceback
+import zipfile
 from datetime import datetime, timedelta
 from functools import wraps
+from urllib.parse import urlsplit
 
 import requests
 from flask import Flask, Response, abort, flash, jsonify, redirect, render_template, request, send_file, session, url_for
@@ -1216,12 +1219,13 @@ def pcs():
                            seen={p["name"]: sends.last_seen(p["name"]) for p in cfg["pcs"]},
                            this_pc_name=standalone.pc_name() if STANDALONE else "",
                            this_pc=STANDALONE and any(p["name"] == standalone.pc_name() for p in cfg["pcs"]),
-                           pair=_pair_info())
+                           pair=_pair_info(),
+                           pair_ready=bool(os.environ.get("SMB_USERNAME") and os.environ.get("SMB_PASSWORD")))
 
 
 def _pair_info():
     """The newest setup code still waiting, for the PCs page's Add a PC card."""
-    act = pairing.active()
+    act = pairing.active(via="command")
     if not act:
         return None
     code, until, pc, for_pc = act[0]
@@ -1411,6 +1415,75 @@ def join_file(code, name):
     if not os.path.isfile(p):
         return _join_error(f"{name} is not on the NAS (PC_SCRIPTS_DIR={PC_SCRIPTS_DIR}).", 500)
     return send_file(p, mimetype="text/plain", as_attachment=False, max_age=0)
+
+
+# ---------- PC helper download (PCs page): the same setup, without a command line ----------
+PC_HELPER_LINUX = ("share-models-for-nas.sh", "nas-fetch.sh")
+
+
+def _cmd_file(lines):
+    """A double-click .cmd file (CRLF, ASCII) that runs one of the PowerShell scripts next to it."""
+    body = ["@echo off", "setlocal", 'cd /d "%~dp0"'] + lines + ["echo.", "pause"]
+    return ("\r\n".join(body) + "\r\n").encode("ascii")
+
+
+def _ps_call(script, args=""):
+    return (r'"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass '
+            rf'-File "%~dp0scripts\{script}"' + (f" {args}" if args else ""))
+
+
+@app.post("/pcs/helper")
+@login_required
+def pcs_helper_zip():
+    """The PC helper as a .zip: double-click files that set a PC up (shares + Send to PC helper),
+    with a fresh one-time setup code inside when the SMB account is set, and by-hand files otherwise."""
+    url = _nas_url()
+    if _local_only_url(url):
+        flash(f"This page was opened as {url}, which other computers can't reach. Open it with this "
+              "computer's network address" + (" (and allow other computers in Settings)" if STANDALONE else "")
+              + ", then download the PC helper again.")
+        return redirect(url_for("pcs") + "#add")
+    for_pc = (request.form.get("for_pc") or "").strip().upper() or None
+    if for_pc and not any(p["name"] == for_pc for p in puller.load_cfg()["pcs"]):
+        abort(404)
+    missing = [n for n in PC_SCRIPTS if not os.path.isfile(os.path.join(PC_SCRIPTS_DIR, n))]
+    if missing:
+        flash(f"{', '.join(missing)} is not on the NAS (PC_SCRIPTS_DIR={PC_SCRIPTS_DIR}), so the PC helper can't be made.")
+        return redirect(url_for("pcs") + "#add")
+    auto = bool(os.environ.get("SMB_USERNAME") and os.environ.get("SMB_PASSWORD"))
+    code = until = None
+    if auto:
+        code, until = pairing.new_code(for_pc, via="download")
+    host = urlsplit(url).hostname or ""
+    readme = render_template("pc_helper_readme.txt", url=url, host=host, auto=auto, code=code, until=until,
+                             for_pc=for_pc, standalone=STANDALONE, smb_user=os.environ.get("SMB_USERNAME") or "nasbackup")
+    top = "PC helper - " + (for_pc or "AI Models NAS Sync")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        def put(name, data):
+            z.writestr(f"{top}/{name}", data)
+        put("READ ME FIRST.txt", readme.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8-sig"))
+        if auto:
+            put("Set up this PC (automatic).cmd", _cmd_file([_ps_call("Set-Up-This-PC.ps1")]))
+            put("scripts/Set-Up-This-PC.ps1", render_template("join.ps1", nas=_ps_quote(url), code=_ps_quote(code), local=True))
+        put("Share model folders (by hand).cmd", _cmd_file([_ps_call("Share-Models-For-NAS.ps1", f'-NasUrl "{url}"')]))
+        put("Install Send to PC helper (by hand).cmd", _cmd_file([_ps_call("Get-Models-From-NAS.ps1", f'-Install -NasUrl "{url}"')]))
+        put("Undo - stop sharing model folders.cmd", _cmd_file([_ps_call("Share-Models-For-NAS.ps1", "-Remove")]))
+        put("Undo - remove Send to PC helper.cmd", _cmd_file([_ps_call("Get-Models-From-NAS.ps1", "-Uninstall")]))
+        for n in PC_SCRIPTS:
+            with open(os.path.join(PC_SCRIPTS_DIR, n), "rb") as f:
+                put(f"scripts/{n}", f.read())
+        for n in PC_HELPER_LINUX:
+            p = os.path.join(PC_SCRIPTS_DIR, "linux", n)
+            if os.path.isfile(p):
+                info = zipfile.ZipInfo(f"{top}/Ubuntu/{n}", time.localtime()[:6])
+                info.external_attr = 0o100755 << 16          # executable once unzipped on Ubuntu
+                info.compress_type = zipfile.ZIP_DEFLATED
+                with open(p, "rb") as f:
+                    z.writestr(info, f.read())
+    buf.seek(0)
+    name = "pc-helper" + (f"-{re.sub(r'[^A-Za-z0-9_-]', '', for_pc)}" if for_pc else "") + ".zip"
+    return send_file(buf, mimetype="application/zip", as_attachment=True, download_name=name, max_age=0)
 
 
 @app.post("/api/join/<code>/smb")

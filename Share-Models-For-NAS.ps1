@@ -28,7 +28,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $Pairing = [bool]$PairCode
-if ($Pairing) {
+if ($NasUrl) {
+    # the NAS app's address (the setup command and the PC helper download pass it): its host is the NAS
     $NasUrl = $NasUrl.TrimEnd('/')
     $h = ([Uri]$NasUrl).Host
     $ipObj = $null
@@ -95,9 +96,10 @@ if (-not (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Securit
                  '-LmStudioModels', "`"$LmStudioModels`"", '-OllamaModels', "`"$OllamaModels`"")
     if ($ComfyUIModels) { $argList += @('-ComfyUIModels', "`"$ComfyUIModels`"") }
     if ($NasAddress) { $argList += @('-NasAddress', $NasAddress) }
+    if ($NasUrl) { $argList += @('-NasUrl', $NasUrl) }
     if ($Pairing) {
         # wait for the administrator window and pass its result on to the setup command
-        $argList = @($argList | Where-Object { $_ -ne '-NoExit' }) + @('-NasUrl', $NasUrl, '-PairCode', $PairCode)
+        $argList = @($argList | Where-Object { $_ -ne '-NoExit' }) + @('-PairCode', $PairCode)
         try { $p = Start-Process powershell.exe -Verb RunAs -ArgumentList $argList -Wait -PassThru }
         catch { Write-Host 'The administrator prompt was declined, so nothing was shared.' -ForegroundColor Red; exit 1 }
         exit $p.ExitCode
@@ -271,8 +273,9 @@ if ($Pairing) {
 }
 
 
-Write-Host "`nIn the NAS app (http://$($NasAddress):3104, PCs page) add PC '$env:COMPUTERNAME' with:"
+Write-Host "`nIn the NAS app ($(if ($NasUrl) { $NasUrl } else { "http://$($NasAddress):3104" }), PCs page > Add a PC > Add a PC by hand) add PC '$env:COMPUTERNAME' with:"
 $out | Format-Table -AutoSize | Out-String | Write-Host
 Write-Host "The NAS can only read these folders. To push from this PC instead, use 'Back up now' in the PC app."
 Write-Host "To get models from the NAS onto this PC ('Send models to this PC' in the NAS app), install the helper once,"
 Write-Host "in a normal PowerShell:  powershell -ExecutionPolicy Bypass -File .\Get-Models-From-NAS.ps1 -Install"
+Write-Host "(or double-click 'Install Send to PC helper.cmd' in the PC helper download from the PCs page)."

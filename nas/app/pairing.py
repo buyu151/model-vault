@@ -35,14 +35,15 @@ def _prune(now):
         _bad.pop(0)
 
 
-def new_code(for_pc=None):
+def new_code(for_pc=None, via="command"):
     """A fresh code (older unused codes stay valid until they expire). Returns (code, expires_at).
-    for_pc: the code can only set up that PC again (it keeps its name on the NAS)."""
+    for_pc: the code can only set up that PC again (it keeps its name on the NAS).
+    via: "command" (shown on the PCs page) or "download" (inside a PC helper .zip, not shown)."""
     with _lock:
         now = _now()
         _prune(now)
         code = "".join(secrets.choice(ALPHABET) for _ in range(8))
-        _codes[code] = {"expires": now + TTL, "pc": None, "for_pc": for_pc, "used": False}
+        _codes[code] = {"expires": now + TTL, "pc": None, "for_pc": for_pc, "used": False, "via": via}
         return code, now + TTL
 
 
@@ -90,11 +91,13 @@ def use_up(code):
             rec["used"] = True
 
 
-def active():
-    """Codes still waiting, newest first: [(code, expires_at, pc_or_None, for_pc_or_None)]."""
+def active(via=None):
+    """Codes still waiting, newest first: [(code, expires_at, pc_or_None, for_pc_or_None)].
+    via: only codes made that way ("command" or "download"); None = all."""
     with _lock:
         _prune(_now())
-        return sorted(((c, v["expires"], v["pc"], v["for_pc"]) for c, v in _codes.items()), key=lambda x: -x[1])
+        return sorted(((c, v["expires"], v["pc"], v["for_pc"]) for c, v in _codes.items()
+                       if via is None or v.get("via") == via), key=lambda x: -x[1])
 
 
 def _reset_for_tests():

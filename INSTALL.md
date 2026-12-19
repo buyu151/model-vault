@@ -88,7 +88,7 @@ Now open **http://&lt;nas-ip&gt;:3104** on any PC on your network and sign in wi
 
 ### 5. Add your PCs
 
-Open the **PCs** page, press **Add a PC → Get a setup command**, and paste the command into PowerShell on each Windows PC. Details: [user guide, Part 6](docs/USER-GUIDE.md#part-6-back-up-your-pcs).
+Open the **PCs** page, press **Add a PC → Get a setup command**, and paste the command into PowerShell on each Windows PC, or press **Download PC helper (.zip)** and double-click **Set up this PC (automatic).cmd** on the PC (no command line). Details: [user guide, Part 6](docs/USER-GUIDE.md#part-6-back-up-your-pcs).
 
 ### Update later
 

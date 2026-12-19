@@ -153,6 +153,29 @@ Notes:
 - If a network is **Public**, it warns you: set it to **Private** (Windows Settings → Network) and run a new command.
 - **Ubuntu** machines still use the steps in Part 7.
 
+### 2.0b No command line: the PC helper download (Windows)
+
+The same set-up as 2.0, as a .zip of double-click files. Use it when you'd rather not open PowerShell, or to carry the set-up to a PC on a USB stick.
+
+1. In the NAS app, open **PCs → Add a PC** and press **Download PC helper (.zip)**. For a PC that is already on the list, press **Download PC helper** on its card instead (like **Set up again**, it keeps its name).
+2. Copy the .zip to the PC and sign in there as the person who uses LM Studio, Ollama or ComfyUI.
+3. Right-click the .zip → **Properties** → tick **Unblock** → **OK**. Then right-click → **Extract All…** and open the folder. (If you skip Unblock, Windows may say "Windows protected your PC": **More info** → **Run anyway**.)
+4. Double-click **Set up this PC (automatic).cmd** and approve the administrator prompt. It does exactly what the setup command does (steps 3 and 4 of 2.0): shares, adds the PC on the PCs page, starts the first pull and installs the Send to PC helper.
+
+The .zip holds:
+
+| File | What it does |
+|---|---|
+| `READ ME FIRST.txt` | These steps, with the NAS app's address filled in |
+| `Set up this PC (automatic).cmd` | Everything in one go, with a one-time setup code (30 minutes, used once; only there when `SMB_USERNAME`/`SMB_PASSWORD` are set) |
+| `Share model folders (by hand).cmd` | Step 2.2: shares the folders and prints the paths for **Add a PC by hand** (asks for the `nasbackup` password the first time) |
+| `Install Send to PC helper (by hand).cmd` | Part 8.2: asks for the PC name and `PULL_TOKEN` |
+| `Undo - stop sharing model folders.cmd`, `Undo - remove Send to PC helper.cmd` | Part 6's undo steps |
+| `scripts\` | The PowerShell scripts the .cmd files run |
+| `Ubuntu\` | The Linux scripts from Part 7 (these still need a terminal) |
+
+The setup code in the download isn't shown on the PCs page, so it doesn't replace a command you made there. Once it has expired, the by-hand files still work: download the helper again for a fresh code.
+
 The rest of this part is the same setup by hand.
 
 ### 2.1 Find the ComfyUI models folder first (if the PC has ComfyUI)
