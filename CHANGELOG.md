@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- **Deeper colours in the new layout**: darker background, sidebar and top bar, cards that stand out by their edges rather than a lighter grey, and brighter text. Nothing else changed.
 - **New layout.** A sidebar on the left replaces the row of links along the top: **Home**, then **Archive** (Downloads, Library, PCs, Servers) and **Rebuild kit** (Installers, Repos, Offline kit, Mirror), with Help and Log out at the bottom (Settings too in PC/laptop mode). Each page shows how many items it holds, and a box at the bottom shows the archive's free space. On a phone the sidebar slides out from the ☰ button. Every page, tab and button works as before; only the frame around them changed.
 - **Top bar** on every page: a search box, a pill that says what is running now (a download, a safety scan, the pause, or the archive not being connected) and **Pause everything** / **Resume everything**. The search finds models already in the Library as you type (a pick opens its Library tab, filtered to it); **Enter**, or the last row, searches Hugging Face on Downloads with the words already filled in.
 - **Home** is the new start page: tiles for the size of the archive, what is still to download, safety findings waiting for you and free space, then the next downloads, the last finished ones, each PC's last pull, the models per app and the second copy (Mirror). It uses the Library's last listing and never walks the archive itself; right after a start it says "Counting…" for a moment.
