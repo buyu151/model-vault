@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block body %}
+{% set ns = namespace(n=0, size=0) %}{% for v in totals.values() %}{% set ns.n = ns.n + v[0] %}{% set ns.size = ns.size + v[1] %}{% endfor %}
+<div class="tiles">
+  <div class="tile"><span class="lbl">Archive</span>{% if counted %}<b>{{ ns.size|size }}</b>
+    <p>{{ ns.n }} model{{ 's' if ns.n != 1 }} for {{ totals|length }} apps</p>{% else %}<b>Counting…</b><p>Listing the archive, refresh in a moment</p>{% endif %}
+    <a class="btn small" href="{{ url_for('library_page') }}">Open Library</a></div>
+  <div class="tile"><span class="lbl">Still to download</span><b class="acc">{{ pending|size }}</b>
+    <p>{{ bymodel|length }} model{{ 's' if bymodel|length != 1 }} in the queue{% if paused %} · <span class="warn">paused</span>{% endif %}</p>
+    <a class="btn small" href="{{ url_for('downloads') }}">See the queue</a></div>
+  <div class="tile"><span class="lbl">Safety</span>
+    {% if flagged %}<b class="acc">{{ flagged|length }}</b><p>file{{ 's' if flagged|length != 1 }} waiting for your decision</p>
+    <a class="btn small" href="{{ url_for('library_page') }}#safety">Look at them</a>
+    {% elif scanned %}<b>All clear</b><p>{{ scanned }} file{{ 's' if scanned != 1 }} scanned, nothing waiting for you</p>
+    <a class="btn small" href="{{ url_for('library_page') }}#safety">Safety tab</a>
+    {% else %}<b>Not scanned</b><p>No file has had a safety scan yet</p><a class="btn small" href="{{ url_for('library_page') }}#safety">Safety tab</a>{% endif %}</div>
+  <div class="tile"><span class="lbl">Disk</span>{% if disk.total %}<b>{{ disk.free|size }}</b>
+    <p>free of {{ disk.total|size }}</p>{% else %}<b>Checking…</b><p>Reading the archive's free space</p>{% endif %}
+    <div class="bar big"><i style="width:{{ (100 * (disk.total - disk.free) / disk.total)|round|int if disk.total else 0 }}%"></i></div></div>
+</div>
+
+<div class="grid2">
+  <div class="card">
+    <div class="row cardhead"><h2>Downloading next</h2><a class="btn small" href="{{ url_for('downloads') }}">All downloads</a></div>
+    {% for m in bymodel[:5] %}
+    <div class="li"><div><b>{{ m.repo }}</b><span class="muted">{{ m.files }} file{{ 's' if m.files != 1 }}</span></div><span class="num">{{ m.left|size }} left</span></div>
+    {% else %}<p class="muted">Nothing queued. Search Hugging Face at the top to add a model.</p>{% endfor %}
+  </div>
+  <div class="card">
+    <div class="row cardhead"><h2>Recently finished</h2><a class="btn small" href="{{ url_for('downloads') }}#finished">Finished</a></div>
+    {% for m in finished %}
+    <div class="li"><div><b>{{ m.repo }}</b><span class="muted">{{ m.last|int|timestamp }}</span></div>{% if m.pending %}<span class="st review">{{ m.pending }} still to do</span>{% else %}<span class="st complete">complete</span>{% endif %}</div>
+    {% else %}<p class="muted">Nothing downloaded yet.</p>{% endfor %}
+  </div>
+</div>
+
+<div class="grid3">
+  <div class="card mini">
+    <div class="row cardhead"><h2>PCs</h2><a class="btn small" href="{{ url_for('pcs') }}">Manage</a></div>
+    {% for pc in pcfg.pcs %}{% set l = pst.last.get(pc.name) %}
+    <div class="li"><div><b>{{ pc.name }}</b><span class="muted">{% if l %}Last pull {{ l.at|int|timestamp }}{% else %}Not pulled yet{% endif %}</span></div>
+      {% if l %}<span class="st {{ 'complete' if l.result == 'ok' else 'failed' }}">{{ 'pulled' if l.result == 'ok' else l.result }}</span>{% else %}<span class="st queued">waiting</span>{% endif %}</div>
+    {% else %}<p class="muted">No PCs yet.</p>{% endfor %}
+    <p class="muted foot">{% if pcfg.enabled %}Pulls every day at {{ pcfg.daily_time }}{% else %}Daily pull is off{% endif %}</p>
+  </div>
+  <div class="card mini">
+    <div class="row cardhead"><h2>By app</h2></div>
+    {% for k, v in totals.items() %}
+    <div class="li"><div><b>{{ names.get(k, k) }}</b><span class="muted">{{ v[0] }} model{{ 's' if v[0] != 1 }}</span></div><span class="num">{{ v[1]|size }}</span></div>
+    {% else %}<p class="muted">{{ 'Nothing in the archive yet.' if counted else 'Counting…' }}</p>
+    {% endfor %}
+  </div>
+  <div class="card mini">
+    <div class="row cardhead"><h2>Second copy</h2><a class="btn small" href="{{ url_for('mirror_page') }}">Mirror</a></div>
+    {% if mcfg.target %}<div class="li"><div><b>{{ mcfg.target }}</b><span class="muted">{% if mlast.get('at') %}Last mirror {{ mlast.at|int|timestamp }}{% else %}Not mirrored yet{% endif %}</span></div></div>
+    {% else %}<p class="muted">Not set up. Keep a second copy of what matters on another NAS, in case this one is lost.</p>
+    <a class="btn small" href="{{ url_for('mirror_page') }}">Set it up</a>{% endif %}
+  </div>
+</div>
+{% endblock %}

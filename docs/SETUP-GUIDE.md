@@ -485,6 +485,8 @@ Files already on the PC with the same size are skipped, and an interrupted copy 
 
 ## Part 9: Using the app day to day
 
+Every page has a **sidebar** on the left with all the pages (on a phone it slides out from the ☰ button) and a **top bar** with a search box, a pill that says what is running now (a download, a safety scan, a pause, or the archive not being connected) and **Pause everything**. The app opens on **Home**: tiles for the size of the archive, what is still to download, safety findings waiting for you and free space, then the next downloads, the last finished ones, each PC's last pull, the models per app and the second copy (Mirror). The top bar's search finds models already in the Library as you type (pick one to open it on its Library tab); **Enter**, or the last row, searches Hugging Face on Downloads.
+
 ### 9.1 Downloads: get a model from Hugging Face
 
 1. **Find it.** Type in the search box (at least 3 letters) and pick a result, or paste a repo name or link such as `unsloth/Qwen3-30B-A3B-GGUF`. Gated models show a lock: accept the licence on Hugging Face first (Part 3).
@@ -506,7 +508,7 @@ Files already on the PC with the same size are skipped, and an interrupted copy 
 - **At once** (1 to 4) sets how many files download at the same time. Use more than 1 when a single download doesn't fill your connection.
 - **Stop** pauses a download and keeps the partial file, so **Retry** carries on from there. **Cancel** asks first, then deletes the partial file and removes it from the queue. Finished files are never deleted.
 - **Pause all** stops every download at once and starts nothing new, even after the NAS restarts. Partial files are kept. **Resume all** carries on from where each file stopped, and also restarts files you stopped one by one. Use it to free the NAS disks for a big copy, or to check whether the app is what slows the NAS down. To free the disks completely, use **Pause everything** instead (below).
-- **Pause everything** (top right of every page) holds all the app's work: downloads, pulls from PCs, checksum checks, repo and release fetches, installer checks, the duplicate check and Send to PC. Running work stops at its next safe point and keeps its partial files. Pick how long next to the button: until you resume, 1, 3 or 8 hours, or until 08:00. A yellow **Paused** banner shows on every page while it lasts, and the pause is kept across restarts and updates. **Resume everything** carries on where each job stopped; scheduled runs that came due during the pause start then. The health check still says ok while paused.
+- **Pause everything** (in the top bar of every page) holds all the app's work: downloads, pulls from PCs, checksum checks, repo and release fetches, installer checks, the duplicate check and Send to PC. Running work stops at its next safe point and keeps its partial files. Pick how long next to the button: until you resume, 1, 3 or 8 hours, or until 08:00. A yellow **Paused** strip shows on every page while it lasts, and the pause is kept across restarts and updates. **Resume everything** carries on where each job stopped; scheduled runs that came due during the pause start then. The health check still says ok while paused.
 - Downloads carry on with the browser closed. If the NAS switches off overnight, they resume when it starts again.
 - A file that is already on the NAS, anywhere, is copied with a reflink instead of downloaded again.
 
@@ -606,7 +608,7 @@ The **Installers** page keeps the app installers on the NAS, for Windows and Ubu
 
 ### 9.6 Help
 
-The **Help** button at the top of every page has the quick steps (adding a PC, Ubuntu, sending models, folder locations, fixes) and this whole guide.
+**Help** in the sidebar of every page has the quick steps (adding a PC, Ubuntu, sending models, folder locations, fixes) and this whole guide.
 
 ### 9.7 Testing huge models with Colibri
 

@@ -443,7 +443,7 @@ def test_log_txt_has_diagnostics_without_secrets(c):
         assert b"hf_secret_value" not in r.data and b"Hugging Face token set: yes" in r.data
         r = c.get("/log.txt?download=1")
         assert "attachment" in r.headers["Content-Disposition"]
-        assert b"copylog" in c.get("/pcs").data and b"Download log" in c.get("/").data
+        assert b"copylog" in c.get("/pcs").data and b"Download log" in c.get("/downloads").data
     finally:
         del os.environ["HF_TOKEN"]
     assert main.app.test_client().get("/log.txt").status_code in (302, 401)
@@ -501,7 +501,7 @@ def test_search_as_you_type(c):
     assert [m["id"] for m in r] == ["unsloth/Kimi-K2-Instruct-GGUF"]
     assert c.get("/api/search?q=llama").get_json()["results"][0]["gated"] is True
     assert c.get("/api/search?q=k").get_json()["results"] == []          # too short
-    assert b"search.js" in c.get("/").data
+    assert b"search.js" in c.get("/downloads").data
 def test_pull_now_api_for_scripts(c):
     cl = main.app.test_client()          # no login, no CSRF: token only
     assert cl.post("/api/pull-now", data={"pc": "testpc"}).status_code == 401
@@ -2024,7 +2024,7 @@ def test_pause_all_and_resume_all(c, monkeypatch):
         return {j["path"]: j for j in jobs.listing() if j["repo"] == "acme/slow"}
     c.post("/queue", data={"csrf": c.token, "repo": "acme/slow", "target": "hf", "file": ["slow.gguf", "slow2.gguf"]})
     wait_for(lambda: any(j["status"] == "running" and j["done"] > 0 for j in slow().values()))
-    assert b"Pause all" in c.get("/").data
+    assert b"Pause all" in c.get("/downloads").data
     r = c.post("/downloads/pause", data={"csrf": c.token, "action": "pause"}, follow_redirects=True)
     assert b"All downloads paused" in r.data and b"Resume all" in r.data and jobs.paused()
     # the running file goes back to the queue with its partial file; nothing else starts
@@ -2059,7 +2059,7 @@ def test_finished_tab_per_model_and_clear(c):
     assert set(fin) == {"acme/a", "acme/b"}
     assert fin["acme/a"]["files"] == 2 and fin["acme/a"]["size"] == 20 and fin["acme/a"]["pending"] == 0
     assert fin["acme/b"]["files"] == 1 and fin["acme/b"]["pending"] == 1     # b2 failed: not complete
-    page = c.get("/").data
+    page = c.get("/downloads").data
     assert b'data-view="finished"' in page and b'id="donetable"' in page
     # clearing one model only drops that model's finished files; its failed file stays in the queue
     r = c.post("/jobs/clear", data={"csrf": c.token, "repo": "acme/b", "tab": "finished"})
@@ -2081,7 +2081,7 @@ def test_last_speed_kept_between_files(c):
     assert c.get("/api/jobs").json["last_speed"] == 5e6
     main._last_rate.update(at=time.time() - main.LAST_RATE_KEEP - 1)
     assert c.get("/api/jobs").json["last_speed"] == 0
-    assert b"at the last speed" in c.get("/").data
+    assert b"at the last speed" in c.get("/downloads").data
 
 
 # ---------- GitHub repositories ----------
@@ -2617,10 +2617,10 @@ def test_library_and_downloads_hints(c, monkeypatch):
     finally:
         os.remove(inv)
     monkeypatch.setattr(main.hub, "token", lambda *a, **k: "")
-    page = c.get("/").get_data(as_text=True)
+    page = c.get("/downloads").get_data(as_text=True)
     assert "No Hugging Face token set" in page and "DEPLOY-NAS.md" not in page and "HF_TOKEN=" in page
     monkeypatch.setattr(main, "STANDALONE", True)
-    page = c.get("/").get_data(as_text=True)
+    page = c.get("/downloads").get_data(as_text=True)
     assert 'href="/setup"' in page and "HF_TOKEN=" not in page
 
 
@@ -2851,7 +2851,7 @@ def test_app_logs_are_kept_in_data_dir(c):
     for lg in (jobs.LOG, puller.LOG, repos.LOG, installers.LOG, integrity.LOG):
         assert lg.path.startswith(data)
     jobs.LOG.add("test download entry")
-    assert "test download entry" in c.get("/").get_data(as_text=True)
+    assert "test download entry" in c.get("/downloads").get_data(as_text=True)
     text = c.get("/log.txt").get_data(as_text=True)
     for head in ("== Downloads log ==", "== Checksums log ==", "== Installers log ==", "== Repos log ==", "== Pull log =="):
         assert head in text
@@ -2944,7 +2944,7 @@ def test_pause_everything_holds_all_work_and_survives_restart(c, monkeypatch):
         return [j for j in jobs.listing() if j["repo"] == "acme/slow"]
     c.post("/queue", data={"csrf": c.token, "repo": "acme/slow", "target": "hf", "file": ["slow.gguf"]})
     wait_for(lambda: any(j["status"] == "running" and j["done"] > 0 for j in slow()))
-    assert "Pause everything" in c.get("/").get_data(as_text=True)
+    assert "Pause everything" in c.get("/downloads").get_data(as_text=True)
     r = c.post("/pause", data={"csrf": c.token, "for": ""}, follow_redirects=True)
     page = r.get_data(as_text=True)
     assert "Paused: everything is on hold" in page and "Resume everything" in page and storage.is_paused()
@@ -4518,11 +4518,11 @@ def test_deleted_model_drops_its_missing_files_finding(c):
 
 
 def test_pages_ready_for_phones(c):
-    """Every page loads the phone layout script; the header splits menu links from the action buttons."""
-    for u in ("/", "/pcs", "/library", "/servers", "/installers", "/repos", "/help"):
+    """Every page loads the phone layout script and has the sidebar (a slide-out menu on phones)."""
+    for u in ("/", "/downloads", "/pcs", "/library", "/servers", "/installers", "/repos", "/help"):
         d = c.get(u).data
         assert b'name="viewport" content="width=device-width' in d
-        assert b"responsive.js" in d and b'class="navlinks"' in d, u
+        assert b"responsive.js" in d and b'class="side"' in d and b"menubtn" in d, u
     js = c.get("/static/responsive.js")
     assert js.status_code == 200 and b"data-label" in js.data
     css = c.get("/static/style.css").data
@@ -5568,3 +5568,85 @@ def test_mirror_page_and_settings(c, monkeypatch):
     assert s["auto"] and s["every_days"] == 7 and s["at"] == "09:30" and s["since"]
     assert c.get("/api/mirror").get_json()["running"] is False
     assert c.get("/logs/mirror.txt").status_code == 200
+
+
+def test_modern_layout_home_and_sidebar(c, monkeypatch):
+    # v5.20: Home is the start page, Downloads moved to /downloads, every page has the sidebar and top bar
+    home = c.get("/").get_data(as_text=True)
+    assert "Your archive" in home and "Still to download" in home and "Safety" in home
+    for name in ("Downloads", "Library", "PCs", "Servers", "Installers", "Repos", "Offline kit", "Mirror", "Help"):
+        assert f"<span>{name}</span>" in home, name
+    assert 'href="/downloads"' in home and 'id="tq"' in home and "topsearch.js" in home
+    d = c.get("/downloads").get_data(as_text=True)
+    assert "Download from Hugging Face" in d and 'class="nv on" href="/downloads"' in d
+    # the top bar's search box opens Downloads with the words already in Hugging Face's search
+    assert 'value="qwen3 8b"' in c.get("/downloads?q=qwen3+8b").get_data(as_text=True)
+    # pause state shows in the top bar
+    assert "Pause everything" in d
+
+
+def test_top_search_finds_library_models(c, monkeypatch):
+    monkeypatch.setattr(main.library, "cached", lambda: {
+        "lms": [{"name": "Qwen/Qwen3-8B-GGUF", "size": 5 * 1024 ** 3}],
+        "hf": [{"name": "Qwen/Qwen3-8B", "size": 16 * 1024 ** 3}, {"name": "google/gemma-3-4b-it", "size": 1}],
+        "ollama": [], "comfy": [], "colibri": []})
+    r = c.get("/api/find?q=qwen3 8b").get_json()
+    assert [x["name"] for x in r["results"]] == ["Qwen/Qwen3-8B-GGUF", "Qwen/Qwen3-8B"]
+    assert r["results"][0]["app"] == "LM Studio" and r["results"][1]["tab"] == "hf" and r["more"] == 0
+    assert c.get("/api/find?q=").get_json()["results"] == []
+    # Home counts what the Library listed, without walking the archive itself
+    home = c.get("/").get_data(as_text=True)
+    assert "3 models for 2 apps" in home and "Hugging Face copies" in home
+
+
+def test_home_never_walks_the_archive_on_a_page_load(c, monkeypatch):
+    walked = []
+    monkeypatch.setattr(main.library, "cached", lambda: None)
+    monkeypatch.setattr(main.library, "scan", lambda root, max_age=60: walked.append(root) or {})
+    home = c.get("/").get_data(as_text=True)
+    assert "Counting" in home
+    for _ in range(50):
+        if walked:
+            break
+        time.sleep(0.02)
+    assert walked      # started on a side thread, so the next visit has numbers
+    # only one walk at a time, however often Home is reloaded meanwhile
+    gate = threading.Event()
+    monkeypatch.setattr(main.library, "scan", lambda root, max_age=60: walked.append(root) or gate.wait(5))
+    walked.clear()
+    for _ in range(3):
+        c.get("/")
+    time.sleep(0.1)
+    assert len(walked) == 1
+    gate.set()
+
+
+def test_home_reads_free_space_off_the_request(c, monkeypatch):
+    monkeypatch.setattr(main, "_disk_cache", {"at": 0.0, "val": {"free": 0, "total": 0}, "busy": False})
+    gate = threading.Event()
+    monkeypatch.setattr(main, "disk", lambda: gate.wait(5) and {"free": 1, "total": 2})
+    t = time.time()
+    assert "Checking" in c.get("/").get_data(as_text=True)
+    assert time.time() - t < 2          # a stalled disk never holds up the page
+    gate.set()
+
+
+def test_sidebar_safety_dot(c, monkeypatch):
+    monkeypatch.setattr(main.scanner, "unapproved_count", lambda: 2)
+    assert "2 safety findings to look at" in c.get("/pcs").get_data(as_text=True)
+    monkeypatch.setattr(main.scanner, "unapproved_count", lambda: 0)
+    assert "safety findings to look at" not in c.get("/pcs").get_data(as_text=True)
+
+
+def test_unapproved_count_counts_only_open_findings():
+    sc = main.scanner
+    with sc._db() as con:
+        before = con.execute("SELECT COUNT(*) FROM files WHERE level IN ('review','danger') AND approved IS NULL").fetchone()[0]
+        con.executemany("INSERT OR REPLACE INTO files (path, level, approved) VALUES (?,?,?)",
+                        [("zz-dot/a.bin", "danger", None), ("zz-dot/b.bin", "review", None),
+                         ("zz-dot/c.bin", "review", "fp"), ("zz-dot/d.bin", "clean", None)])
+    try:
+        assert sc.unapproved_count() == before + 2
+    finally:
+        with sc._db() as con:
+            con.execute("DELETE FROM files WHERE path LIKE 'zz-dot/%'")

@@ -201,6 +201,8 @@ The app puts a small hidden file, `.model-archive.json`, in the archive folder t
 
 ## Part 5: Download models from Hugging Face
 
+**Getting around.** Every page has a sidebar on the left with all the pages (on a phone it slides out from the ☰ button) and a top bar with a search box, a pill that says what is running now, and **Pause everything**. The app opens on **Home**, which shows the archive at a glance: its size, what is still to download, safety findings waiting for you, free space, the next downloads, each PC's last pull and the second copy. The search box finds models already in your Library as you type; press **Enter** to search Hugging Face instead.
+
 The **Downloads** page is the home page.
 
 ### Step 1: Find a model
@@ -243,7 +245,7 @@ For Comfy-Org style repos, choose **ComfyUI** and **Auto: the folder in each fil
 
 **Pause all** stops every download at once, for example to free the disks for a big copy. Partial files are kept. **Resume all** carries on.
 
-To hold *everything* the app does (pulls, checksum checks, repos, installers and the duplicate check as well as downloads), press **Pause everything** at the top right of any page. Next to it, choose how long: until you resume, 1, 3 or 8 hours, or until 08:00. A yellow **Paused** banner shows until you press **Resume everything**, and the pause is kept even if the app restarts.
+To hold *everything* the app does (pulls, checksum checks, repos, installers and the duplicate check as well as downloads), press **Pause everything** in the top bar of any page. Next to it, choose how long: until you resume, 1, 3 or 8 hours, or until 08:00. A yellow **Paused** strip shows until you press **Resume everything**, and the pause is kept even if the app restarts.
 
 ![Queue paused](images/guide/09-queue-paused.png)
 
