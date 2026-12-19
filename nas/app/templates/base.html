@@ -26,7 +26,7 @@
 <aside class="side" id="side">
   <a class="sbrand" href="{{ url_for('overview') }}">
     <img src="{{ url_for('static', filename='icon.png') }}" alt="">
-    <span><small>PRO SCIENTIA</small><b>AI Models NAS Sync</b></span>
+    <span><small>PRO SCIENTIA</small><b>AI Models NAS Sync</b><em class="sver" title="The version of this app that is running">v{{ app_version }}</em></span>
   </a>
   <a class="nv {{ 'on' if ep == 'overview' }}" href="{{ url_for('overview') }}">{{ icon('home') }}<span>Home</span></a>
   <div class="nvhead">Archive</div>

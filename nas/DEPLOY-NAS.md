@@ -11,7 +11,7 @@ The full, step-by-step instructions are in [`docs/SETUP-GUIDE.md`](../docs/SETUP
 | App data | `nas/data` → `/data` (queue, PC list, servers, settings, session key) |
 | Port | `${BIND_ADDRESS:-0.0.0.0}:${APP_PORT:-3104}` → 8080 |
 | User | `APP_UID:APP_GID` from `.env` (your NAS user, see `id`) |
-| Health | `GET /healthz` answers `ok` (no sign-in needed) |
+| Health | `GET /healthz` answers `ok` (no sign-in needed); its `X-App-Version` header names the version running |
 
 ```bash
 git clone https://github.com/buyu151/model-vault.git ~/model-vault

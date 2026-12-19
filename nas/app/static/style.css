@@ -180,6 +180,8 @@ body{font-size:15px}
 .sbrand img{width:38px;height:38px}
 .sbrand small{display:block;font-size:10.5px;letter-spacing:.18em;color:var(--mu)}
 .sbrand b{font-size:15px;white-space:nowrap}
+.sbrand .sver{display:block;font-style:normal;font-size:11.5px;color:var(--mu);margin-top:2px}
+.login .sver{font-size:12px;margin:18px 0 0}
 .nv{display:flex;align-items:center;gap:12px;padding:9px 12px;border-radius:9px;color:var(--tx);text-decoration:none;font-size:15px;width:100%;background:none;border:0;text-align:left}
 .nv:hover{background:#13201F;border:0}
 .nv.on{background:#192B2C;color:var(--o)}
