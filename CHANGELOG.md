@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- **The app shows its version.** It is under the app's name at the top of the sidebar (and in the ☰ menu on a phone), at the bottom of the sign-in page and in the first line of **Copy log** / **Download log**. `/healthz` also sends it as an `X-App-Version` header, so after an update `curl -sI http://<NAS>:3104/healthz | grep -i x-app-version` shows which version is running. The version lives in `nas/app/version.py`.
 - **Offline kit: the "Ready for a day without internet?" list says why a line is missing, and counts what the hand-run scripts saved.**
   - Every **missing** line now gives the reason under it. Examples: which installer isn't kept yet, "Wikipedia is still downloading (N GB so far)", "no extensions are listed on the VS Code tab", and, for **This app itself**, which of its image, its code on Repos or the Linux Python packages is missing.
   - **Your VS Code extensions** now also counts `.vsix` files saved by hand into `offline/<PC>/vscode-extensions`.

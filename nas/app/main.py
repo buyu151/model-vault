@@ -42,6 +42,7 @@ import servers
 import sends
 import standalone
 import storage
+from version import VERSION
 
 MODELS_ROOT = os.environ.get("MODELS_ROOT", "/models")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
@@ -157,7 +158,7 @@ def inject():
     if "csrf" not in session:
         session["csrf"] = secrets.token_hex(16)
     return {"csrf": session["csrf"], "has_password": bool(PASSWORD), "standalone": STANDALONE,
-            "setup_needed": SETUP_NEEDED, "archive": storage.status(), "scan": scanner.progress(), "navc": _nav_counts()}
+            "setup_needed": SETUP_NEEDED, "app_version": VERSION, "archive": storage.status(), "scan": scanner.progress(), "navc": _nav_counts()}
 
 
 _disk_cache = {"at": 0.0, "val": {"free": 0, "total": 0}, "busy": False}
@@ -269,6 +270,13 @@ def logout():
 
 @app.get("/healthz")
 def healthz():
+    """Health for Docker and the update commands. The X-App-Version header says which version is running,
+    so an update can be checked with  curl -sI .../healthz  (the body stays "ok" for scripts that test it)."""
+    body, code = _health()
+    return body, code, {"X-App-Version": VERSION}
+
+
+def _health():
     if SETUP_NEEDED:
         return "ok (waiting for setup)", 200
     if not STANDALONE:
@@ -1587,7 +1595,7 @@ def log_txt():
     st = puller.status()
     cfg = puller.load_cfg()
     d = disk()
-    out = [f"AI Models NAS Sync diagnostic log, {datetime.now():%Y-%m-%d %H:%M:%S}",
+    out = [f"AI Models NAS Sync v{VERSION} diagnostic log, {datetime.now():%Y-%m-%d %H:%M:%S}",
            f"Models folder {MODELS_ROOT}: {fmt_size(d['free'])} free of {fmt_size(d['total'])}",
            f"Hugging Face token set: {'yes' if hub.token() else 'no'}; SMB user set: {'yes' if os.environ.get('SMB_USERNAME') else 'no'}",
            f"Daily pull: {'on' if cfg['enabled'] else 'off'} at {cfg['daily_time']}; last scheduled run {cfg['last_auto'] or 'never'}",

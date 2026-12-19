@@ -429,6 +429,17 @@ def test_healthz():
     assert main.app.test_client().get("/healthz").data == b"ok"
 
 
+def test_version_shown_everywhere(c):
+    import version
+    v = version.VERSION
+    assert re.fullmatch(r"\d+\.\d+(\.\d+)?", v)
+    r = main.app.test_client().get("/healthz")
+    assert r.data == b"ok" and r.headers["X-App-Version"] == v
+    assert f"v{v}</em>" in c.get("/").get_data(as_text=True)             # sidebar
+    assert f"v{v}<" in main.app.test_client().get("/login").get_data(as_text=True)   # sign-in page
+    assert c.get("/log.txt").get_data(as_text=True).startswith(f"AI Models NAS Sync v{v} diagnostic log")
+
+
 def test_ollama_partial_files_are_skipped():
     assert puller._skip("blobs/sha256-" + "f" * 64 + "-partial-12")
     assert puller._skip("blobs/sha256-" + "f" * 64 + "-partial")
