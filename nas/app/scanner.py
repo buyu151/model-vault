@@ -25,6 +25,7 @@ None of them ever loads or runs a model: files are only read as bytes.
 Results: clean, review (worth a look, Send to PC still works) or danger (quarantined: Send to PC
 refuses it until you approve it on the Library's Safety tab, or delete it). Nothing is deleted,
 moved or changed by the scan itself."""
+import ast
 import io
 import json
 import os
@@ -66,6 +67,11 @@ CLAMAV_PATH = (os.environ.get("CLAMAV_MODELS_PATH") or "").strip().rstrip("/")
 PARTLY = ("deep", "partial", "toobig")      # ClamAV hasn't seen all of it (yet): never "Clean"
 HF_RECHECK_DAYS = 7
 RULES = "1"                 # bump when the checks change: every file is scanned again with the new rules
+PY_RULES = "py2"            # bump when only the helper-script (.py) check changes: just .py files are scanned again
+
+
+def _rules(rel):
+    return f"{RULES}.{PY_RULES}" if rel.lower().endswith(".py") else RULES
 DEFAULTS = {"auto": True, "days": 30, "at": "11:00", "last_auto": "", "unfinished": False}
 SKIP_TOP = {"logs", "#recycle"}
 PICKLE_EXT = {".pt", ".pth", ".bin", ".ckpt", ".pkl", ".pickle", ".joblib", ".mar", ".tar"}
@@ -655,6 +661,72 @@ PY_RISK = re.compile(r"\b(os\.system|os\.popen|os\.exec\w*|os\.spawn\w*|subproce
                      r"ctypes\.|base64\.b64decode|shutil\.rmtree|webbrowser\.open|pty\.spawn)")
 
 
+def _py_lines(text):
+    """Split like Python's own parser (\\n, \\r\\n, \\r only), so line numbers match the syntax tree's. str.splitlines()
+    also breaks at form feeds and Unicode separators, which would shift lines and let an exemption land elsewhere."""
+    return re.split(r"\r\n|\r|\n", text)
+
+
+_BUILTINS = {"builtins", "__builtins__"}
+_RISKY_NAMES = {"eval", "exec", "__import__"}
+
+
+def _py_eval_calls(text):
+    """Read a helper script's syntax tree. Returns (safe, extra): safe = (line, byte column) of each `<object>.eval()`
+    call with no arguments (PyTorch's Module.eval(), which only switches a model to inference mode), so the text check
+    can skip those; extra = lines the text check can't see: eval/exec/__import__ handed around as a value
+    (`e = eval`, `partial(eval, s)`), fetched by name (`getattr(x, "eval")`, `__builtins__["eval"]`) or put onto
+    an object (`setattr(m, "eval", f)`). A script that replaces a `.eval` attribute (`m.eval = ...`) gets no safe
+    calls at all. Bare eval(...), builtins.eval(...) and any .eval(...) given arguments stay flagged. A file that
+    doesn't parse gets (set(), set()): every match is reported as before."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return set(), set()
+    safe, extra, rebinds = set(), set(), False
+    lines = [ln.encode() for ln in _py_lines(text)]
+    builtins_names, call_funcs = set(_BUILTINS), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):                 # import builtins as b
+            builtins_names.update(a.asname for a in node.names if a.name == "builtins" and a.asname)
+        elif isinstance(node, ast.Call):
+            call_funcs.add(id(node.func))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in _RISKY_NAMES:
+            extra.add(node.lineno)                       # direct calls are caught by the text check too; harmless
+            if not isinstance(node.ctx, ast.Load):       # `eval = ...` (e.g. a class attribute): .eval() isn't torch's
+                rebinds = True
+        elif isinstance(node, ast.ImportFrom) and any(a.name in _RISKY_NAMES for a in node.names):
+            extra.add(node.lineno)                       # from builtins import eval as ev
+        elif (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
+              and node.slice.value in _RISKY_NAMES):
+            extra.add(node.lineno)
+        elif isinstance(node, ast.Attribute) and node.attr in _RISKY_NAMES:
+            if node.attr == "eval" and not isinstance(node.ctx, ast.Load):
+                rebinds = True                           # m.eval = ...
+                extra.add(node.lineno)
+            elif id(node) not in call_funcs and (node.attr != "eval" or (
+                    isinstance(node.value, ast.Name) and node.value.id in builtins_names)):
+                extra.add(node.lineno)                   # f = builtins.eval, partial(b.eval, s), x.exec handed around
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "eval":
+            line = lines[node.lineno - 1] if node.lineno <= len(lines) else b""
+            col = line.find(b"eval", node.col_offset)     # `def eval(self):` overriding Module.eval defines, runs nothing
+            if col >= 0:
+                safe.add((node.lineno, col))
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        if (isinstance(f, ast.Attribute) and f.attr == "eval" and not node.args and not node.keywords
+                and not (isinstance(f.value, ast.Name) and f.value.id in builtins_names)
+                and f.end_lineno is not None and f.end_col_offset is not None):
+            safe.add((f.end_lineno, f.end_col_offset - len("eval")))
+        elif (isinstance(f, ast.Name) and f.id in ("getattr", "setattr") and len(node.args) >= 2
+              and isinstance(node.args[1], ast.Constant) and node.args[1].value in _RISKY_NAMES):
+            extra.add(node.lineno)
+            rebinds = rebinds or f.id == "setattr"
+    return (set() if rebinds else safe), extra
+
+
 def check_config(path, out):
     name = os.path.basename(path).lower()
     try:
@@ -665,9 +737,13 @@ def check_config(path, out):
         return
     if name.endswith(".py"):
         hits = []
-        for i, line in enumerate(text.splitlines(), 1):
-            m = PY_RISK.search(line)
-            if m and not line.lstrip().startswith("#"):
+        safe, extra = _py_eval_calls(text)
+        for i, line in enumerate(_py_lines(text), 1):
+            if line.lstrip().startswith("#"):
+                continue
+            risky = [m for m in PY_RISK.finditer(line)
+                     if not (m.group(0).startswith("eval") and (i, len(line[:m.start()].encode())) in safe)]
+            if risky or i in extra:
                 hits.append(f"line {i}: {line.strip()[:100]}")
         if hits:
             _finding(out, "review", "code", "Python code shipped with the model (runs with trust_remote_code) that can run "
@@ -927,7 +1003,7 @@ def _save(con, rel, st, level, findings, clam, clam_db):
                    VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET size=excluded.size, mtime=excluded.mtime,
                    rules=excluded.rules, level=excluded.level, findings=excluded.findings, clam=excluded.clam,
                    clam_db=excluded.clam_db, scanned=excluded.scanned""",
-                (rel, st.st_size, st.st_mtime, RULES, level, json.dumps(findings), clam, clam_db, time.time()))
+                (rel, st.st_size, st.st_mtime, _rules(rel), level, json.dumps(findings), clam, clam_db, time.time()))
     con.commit()
 
 
@@ -952,8 +1028,8 @@ def _walk():
     return found
 
 
-def _due(r, size, mtime, full, days, clam_db):
-    if full or not r or r["rules"] != RULES or r["size"] != size or r["mtime"] != mtime:
+def _due(r, size, mtime, full, days, clam_db, rel=""):
+    if full or not r or r["rules"] != _rules(rel) or r["size"] != size or r["mtime"] != mtime:
         return True
     if clam_db and r["clam"] is None:          # waited for ClamAV, which is there now
         return True
@@ -1016,7 +1092,7 @@ def _run(full, only=None, restore=None, deep=False):
                             con.execute("UPDATE files SET clam=NULL WHERE path=? AND clam='deep'", (rel,))
                         continue
         todo = sorted(rel for rel, (sz, mt) in found.items()
-                      if _due(rows.get(rel), sz, mt, full or only is not None, days, clam_db))
+                      if _due(rows.get(rel), sz, mt, full or only is not None, days, clam_db, rel))
         with _lock:
             _state.update(todo=len(todo), counted_at=time.time())
         if not clam_db and deep:
