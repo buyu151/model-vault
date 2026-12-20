@@ -4001,6 +4001,57 @@ def test_helper_scripts_grouped_per_model(c):
     library.invalidate()
 
 
+@pytest.mark.parametrize("src, flagged", [
+    ("import torch\nclass M(torch.nn.Module):\n    def f(self):\n        self.eval()\n", False),
+    ("model.eval()\nself.draft_model.eval()  # inference mode\n", False),
+    ("model.eval ()\nfor m in mods: m.eval()\n", False),
+    ("x = '\u00e9\u00e9'; model.eval()\n", False),
+    ("eval('1+1')\n", True),
+    ("y = eval(s)\n", True),
+    ("import builtins\nbuiltins.eval('1')\n", True),
+    ("import builtins\nbuiltins.eval()\n", True),
+    ("__builtins__.eval(s)\n", True),
+    ("f = getattr(builtins, 'eval')\n", True),
+    ("f = getattr(__builtins__, \"exec\")\n", True),
+    ("obj.eval(code)\n", True),
+    ("obj.eval(src=code)\n", True),
+    ("model.eval(); eval(s)\n", True),
+    ("model.eval() if ok else os.system(cmd)\n", True),
+    ("def broken(:\n    self.eval()\n", True),
+    ("import functools\nm.eval = functools.partial(eval, s)\nm.eval()\n", True),
+    ("e = eval\ne(s)\n", True),
+    ("__builtins__['eval'](s)\n", True),
+    ("setattr(m, 'eval', f)\nm.eval()\n", True),
+    ("m.eval = f\nm.eval()\n", True),
+    ("import builtins, functools\nP = 'x'\nclass M:\n    eval = functools.partial(builtins.eval, P)\nM.eval()\n", True),
+    ("from builtins import eval as ev\nimport functools\nclass M:\n    run = functools.partial(ev, 'x')\nM.run()\n", True),
+    ("import builtins as b\nimport functools\nm.run = functools.partial(b.eval, 'x')\nm.eval()\n", True),
+    ("import builtins as b\nb.eval()\n", True),
+    ("x = 1  # \x0c\nmodel.eval()\ny = eval(s)\n", True),
+    ("x = '\u2028'\nmodel.eval()\ny = eval(s)\n", True),
+    ("x = '\u2028'; m.eval()\n", False),
+    ("import builtins\nf = builtins.eval\nf(s)\n", True),
+    ("class Wrapper(torch.nn.Module):\n    def eval(self):\n        return super().eval()\nw.eval()\n", False),
+    ("model.train()\nmodel.eval()\nwith torch.no_grad():\n    y = model(x)\n", False),
+])
+def test_scanner_helper_eval_method_not_flagged(src, flagged):
+    """PyTorch's Module.eval() with no arguments only switches a model to inference mode, so it isn't flagged. Bare
+    eval(), builtins.eval, getattr(.., "eval"), eval passed around as a value, a rebound .eval and .eval(...) with
+    arguments still are. A file that doesn't parse falls back to the plain text check."""
+    level = _scan_one("modeling_x.py", src.encode())[0]
+    assert level == ("review" if flagged else "clean"), src
+
+
+def test_scanner_py_rules_rescan_only_helper_scripts():
+    """A change to the helper-script check scans .py files again, never the weights."""
+    now = time.time()
+    old = {"rules": scanner.RULES, "size": 1, "mtime": 2, "clam": 1, "scanned": now}
+    assert scanner._due(old, 1, 2, False, 30, None, "pub/m/modeling_x.py")
+    assert not scanner._due(old, 1, 2, False, 30, None, "pub/m/model.safetensors")
+    new = dict(old, rules=scanner._rules("pub/m/modeling_x.py"))
+    assert not scanner._due(new, 1, 2, False, 30, None, "pub/m/modeling_x.py")
+
+
 def test_scanner_run_quarantine_and_send_block(c):
     evil = os.path.join(M, "LM_Studio", "models", "badpub", "badmodel")
     os.makedirs(evil, exist_ok=True)
@@ -4803,6 +4854,7 @@ def test_quarantine_virustotal_lookup_and_safely_dispose(c, monkeypatch, tmp_pat
     open(bad, "wb").write(b"MZ" + EICAR + b" one")
     open(other, "wb").write(b"MZ" + EICAR + b" two")
     open(bad + ".sha256", "w").write("x  vt-bad-1.0.exe\n")
+    wait_for(lambda: not scanner.running(), timeout=30)     # a scan an earlier test started may still be finishing
     assert scanner.start(only=["installers/vt-bad-1.0.exe", "installers/vt-fp-1.0.exe"])
     wait_for(lambda: not scanner.running(), timeout=30)
     rb, ro = "installers/vt-bad-1.0.exe", "installers/vt-fp-1.0.exe"
