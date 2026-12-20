@@ -651,7 +651,14 @@ The **Installers** page keeps the app installers on the NAS, for Windows and Ubu
 
 ### 9.8 Servers and "Fits on"
 
-The **Servers** page lists the PCs and servers that run models: GPUs (name and VRAM), RAM, SSD space for models, CPU, OS and GPU backend. It starts with two **examples** (GPU-SERVER and DESKTOP): edit them to match your own machines, or remove them. Edit any server and press **Save**, add one with **Add a server** at the bottom, or **Remove** it. The list is saved in `nas/data/servers.json`.
+The **Servers** page lists the PCs and servers that run models: GPUs (name and VRAM), RAM, SSD space for models, CPU, OS, GPU backend and the VRAM each GPU keeps free. It starts with two **examples** (GPU-SERVER and DESKTOP): edit them to match your own machines, or remove them; they go away by themselves once a machine reports its own specs. Edit any server and press **Save**, add one with **Add a server** at the bottom, or **Remove** it. The list is saved in `nas/data/servers.json`.
+
+**Machines report their own specs (v5.22).** The Send to PC helper on each PC (Windows and Ubuntu) sends the PC's GPUs with their real VRAM, RAM, CPU and OS when it starts and then once a day, so a new PC appears on the Servers page by itself. On Windows it reads NVIDIA cards with `nvidia-smi` and AMD/Intel cards from the driver's registry entry; on Ubuntu `nvidia-smi` and `/sys/class/drm` (amdgpu). No admin rights are needed. A PC set up with the setup command or the PC helper download signs its report with its own secret; reinstall the helper on older PCs ("Set up again" on the PC's card) to get the reporting part.
+
+- **VRAM kept free**: a GPU that also drives a screen loses about 1 GB, so a reported machine gets 1 GB (0.5 GB when no screen is attached) taken off each GPU for **Fits on** and **Fit on <PC>**. You can change it.
+- **What you typed wins.** A figure typed on the page is never overwritten. If the machine reports something else (say, a new GPU), its card lists the difference and offers **Use the reported specs**. Fields you never changed keep following the reports. Entries from before v5.22 count as typed, except fields that were empty, which a report fills in.
+- **Old reports**: each card says when the machine last reported; after 60 days it says the specs may be old.
+- **A machine that doesn't back up to the NAS** (a server that only runs models): **Report a machine's specs** at the bottom of the page. Type the name it should have here and press **Make a one-off report**; the page shows a PowerShell line and a `.cmd` download for Windows and a terminal line for Ubuntu. Run one on that machine: it sends the specs once and installs nothing. The code works once, for 30 minutes, and can't be used to set up a PC.
 
 GPUs are written one per line, name then VRAM in GB, for example `RTX 3090, 24`.
 

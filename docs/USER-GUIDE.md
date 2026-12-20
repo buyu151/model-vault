@@ -422,6 +422,8 @@ Duplicates, Missing files, Checksums and Safety remember their last results, and
 
 The **Servers** page lists the machines that run models: their GPUs, RAM and SSD space for models. Two examples are there to start with: edit them to match your own machines, or remove them, and add yours.
 
+You rarely need to type the specs in. Every PC with the Send to PC helper reports its own GPUs, video memory, RAM, CPU and system once a day, so it appears here by itself with the right figures, and the examples go away. For a machine that doesn't back up to the archive, use **Report a machine's specs** at the bottom of the page: it gives you one line to paste (or a file to double-click on Windows) that sends that machine's specs once and installs nothing. Anything you type yourself is never overwritten; if a machine later reports something different, such as a new graphics card, its card shows the difference and asks before using it.
+
 ![Servers page](images/guide/20-servers.png)
 
 From these specs the app labels every model and file:

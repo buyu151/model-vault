@@ -885,8 +885,16 @@ def test_linux_helper_fetches_and_resumes(c):
         assert r.returncode == 0, r.stdout + r.stderr
         assert "Done: acme/sendme" in r.stdout and "Done: tiny:1b" in r.stdout
         _check_pc(pc)
+        # it also reported this machine's specs to the Servers page (once a day: a stamp file says when)
+        import servers
+        s = servers.find(servers.load(), "SENDPC")
+        assert s and s["reported"]["by"] == "helper" and s["ram_gb"] > 0
+        assert os.path.exists(os.path.join(home, ".cache", "ai-models-nas-sync", "specs.sent"))
     finally:
         srv.shutdown()
+        import servers
+        if os.path.exists(servers.PATH):
+            os.remove(servers.PATH)          # later tests expect the starting list
 
 
 @pytest.mark.skipif(not os.path.exists(os.environ.get("PWSH", "/tmp/pwsh/pwsh")), reason="PowerShell not installed")
@@ -5847,3 +5855,123 @@ def test_offline_kiwix_renamed_book_and_near_names(monkeypatch):
         assert offline.LOG.lines()[-1].endswith("(there is: wiktionary_en_all_nopic)")
     finally:
         offline.update_settings(lambda s: s.update(books=keep))
+
+
+def test_servers_report_their_own_specs(c, monkeypatch):
+    import servers
+    had = os.path.exists(servers.PATH)
+    saved = open(servers.PATH).read() if had else None
+    try:
+        if had:
+            os.remove(servers.PATH)
+        # cleaning: VRAM from MiB rounds to whole GB, iGPUs with a little shared memory drop out, RAM snaps up
+        sp = servers.clean_specs({"gpus": [{"name": "RTX 3090", "vram_gb": 23.99, "display": True},
+                                           {"name": "Radeon Graphics", "vram_gb": 0.5}],
+                                  "ram_gb": 62.7, "cpu": "Ryzen", "os": "Ubuntu 24.04", "backend": "CUDA"})
+        assert sp["gpus"] == [{"name": "RTX 3090", "vram_gb": 24}] and sp["ram_gb"] == 64 and sp["vram_free_gb"] == 1
+        assert servers.clean_specs({"gpus": [{"name": "RX 9070", "vram_gb": 15.98}], "ram_gb": 31.3})["vram_free_gb"] == 0.5
+        with pytest.raises(ValueError):
+            servers.clean_specs({"ram_gb": -5})
+
+        # a PC's helper reports: PCs with their own secret must send it; a PC added by hand uses PULL_TOKEN
+        with puller.edit_cfg() as cfg:
+            cfg["pcs"] = [p for p in cfg["pcs"] if p["name"] not in ("SPECPC", "HANDSPEC")]
+            cfg["pcs"].append({"name": "SPECPC", "enabled": False, "sources": {},
+                               "helper_hash": hashlib.sha256(b"sekret").hexdigest()})
+            cfg["pcs"].append({"name": "HANDSPEC", "enabled": False, "sources": {}})
+        cl = main.app.test_client()
+        body = {"gpus": [{"name": "NVIDIA GeForce RTX 5090", "vram_gb": 31.84, "display": True}], "ram_gb": 127.8,
+                "cpu": "AMD Ryzen 9 9950X", "os": "Windows 11 Pro (build 26200)", "backend": "CUDA"}
+        assert cl.post("/api/pc/SPECPC/specs", json=body).status_code == 401
+        assert cl.post("/api/pc/SPECPC/specs", json=body, headers={"Authorization": "Bearer tok123"}).status_code == 403
+        r = cl.post("/api/pc/SPECPC/specs", json=body, headers={"Authorization": "Bearer tok123", "X-PC-Secret": "sekret"})
+        assert r.get_json() == {"result": "added"}
+        items = servers.load()
+        assert "GPU-SERVER" not in [s["name"] for s in items]  # the starting examples are dropped once a machine reports
+        s = servers.find(items, "SPECPC")
+        assert s["gpus"] == [{"name": "NVIDIA GeForce RTX 5090", "vram_gb": 32}] and s["ram_gb"] == 128
+        assert s["vram_free_gb"] == 1 and s["typed"] == [] and s["reported"]["by"] == "helper"
+        assert servers.usable_vram(s) == [31.0]
+        r = cl.post("/api/pc/SPECPC/specs", json=body, headers={"Authorization": "Bearer tok123", "X-PC-Secret": "sekret"})
+        assert r.get_json() == {"result": "same"}
+        r = cl.post("/api/pc/HANDSPEC/specs", json={"gpus": [], "ram_gb": 16}, headers={"Authorization": "Bearer tok123"})
+        assert r.get_json() == {"result": "added"}
+        assert cl.post("/api/pc/NOSUCHPC/specs", json=body, headers={"Authorization": "Bearer tok123"}).status_code == 404
+
+        # typed by hand: never overwritten, offered instead; untouched fields keep following the reports
+        c.post("/servers/save", data={"csrf": c.token, "old_name": "SPECPC", "name": "SPECPC", "gpus": "RTX 5090, 32",
+                                      "ram_gb": "96", "cpu": "AMD Ryzen 9 9950X", "os": "Windows 11 Pro (build 26200)",
+                                      "backend": "CUDA", "vram_free_gb": "1", "role": "Big box"})
+        s = servers.find(servers.load(), "SPECPC")
+        assert sorted(s["typed"]) == ["gpus", "ram_gb"] and s["role"] == "Big box"
+        body2 = dict(body, cpu="AMD Ryzen 9 9950X3D")
+        cl.post("/api/pc/SPECPC/specs", json=body2, headers={"Authorization": "Bearer tok123", "X-PC-Secret": "sekret"})
+        s = servers.find(servers.load(), "SPECPC")
+        assert s["ram_gb"] == 96 and s["cpu"] == "AMD Ryzen 9 9950X3D"
+        labels = [o[0] for o in servers.offers(s)]
+        assert labels == ["GPUs", "RAM"]
+        page = c.get("/servers").get_data(as_text=True)
+        assert "reports something else" in page and "Use the reported specs" in page and "today" in page
+        c.post("/servers/use-reported", data={"csrf": c.token, "name": "SPECPC"})
+        s = servers.find(servers.load(), "SPECPC")
+        assert s["ram_gb"] == 128 and s["gpus"][0]["vram_gb"] == 32 and not servers.offers(s)
+
+        # an entry from before v5.22 (no "typed"): a report fills only what is empty
+        items = servers.load()
+        items.append({"name": "OLDBOX", "role": "", "cpu": "typed cpu", "ram_gb": 0, "gpus": [], "ssd_gb": 100,
+                      "os": "", "backend": "", "notes": ""})
+        with servers._lock:
+            servers._save([servers._clean(x) for x in items])
+        assert servers.report("OLDBOX", {"gpus": [{"name": "RTX 3060", "vram_gb": 12}], "ram_gb": 32, "cpu": "other"}) == "updated"
+        s = servers.find(servers.load(), "OLDBOX")
+        assert s["cpu"] == "typed cpu" and s["ram_gb"] == 32 and s["gpus"][0]["vram_gb"] == 12 and s["ssd_gb"] == 100
+        assert [o[0] for o in servers.offers(s)] == ["CPU"]
+
+        # a reading that comes back empty (nvidia-smi broken after a driver update) never wipes the GPUs
+        hdr = {"Authorization": "Bearer tok123", "X-PC-Secret": "sekret"}
+        assert cl.post("/api/pc/SPECPC/specs", json=dict(body2, gpus=[]), headers=hdr).get_json() == {"result": "same"}
+        s = servers.find(servers.load(), "SPECPC")
+        assert s["gpus"][0]["vram_gb"] == 32 and s["reported"]["specs"]["gpus"][0]["vram_gb"] == 32
+        # a typed 0 is a value: "keep no VRAM free" stays when the machine reports 1 GB
+        c.post("/servers/save", data={"csrf": c.token, "old_name": "SPECPC", "name": "SPECPC", "gpus": "NVIDIA GeForce RTX 5090, 32",
+                                      "ram_gb": "128", "cpu": "AMD Ryzen 9 9950X3D", "os": "Windows 11 Pro (build 26200)",
+                                      "backend": "CUDA", "vram_free_gb": "0", "role": "Big box"})
+        assert servers.find(servers.load(), "SPECPC")["typed"] == ["vram_free_gb"]
+        cl.post("/api/pc/SPECPC/specs", json=body2, headers=hdr)
+        s = servers.find(servers.load(), "SPECPC")
+        assert s["vram_free_gb"] == 0 and [o[0] for o in servers.offers(s)] == ["VRAM kept free"]
+        # the specs routes read at most 64 KB, with or without a Content-Length, and want a JSON object
+        big = b'{"cpu": "' + b"x" * (70 * 1024) + b'"}'
+        assert cl.post("/api/pc/SPECPC/specs", data=big, headers=dict(hdr, **{"Content-Type": "application/json"})).status_code == 413
+        assert cl.post("/api/pc/SPECPC/specs", data=b"[1, 2]", headers=hdr).status_code == 400
+        assert cl.post("/api/pc/SPECPC/specs", data=b"\xef\xbb\xbf" + json.dumps(body2).encode(), headers=hdr).get_json() == {"result": "same"}
+
+        # one-off reporter for a machine without the helper: a code made on the page, used once
+        r = c.post("/servers/reporter", data={"csrf": c.token, "name": "ROCI2"})
+        code = re.search(r"code=([A-Z0-9]+)", r.headers["Location"]).group(1)
+        page = c.get(f"/servers?code={code}").get_data(as_text=True)
+        assert f"/specs/{code}/report.ps1 | iex" in page and f"/specs/{code}/report.sh | bash" in page
+        ps = cl.get(f"/specs/{code}/report.ps1").get_data(as_text=True)
+        assert "function Get-MachineSpecs" in ps and f"'{code}'" in ps and "'ROCI2'" in ps and "\r\n" in ps
+        sh = cl.get(f"/specs/{code}/report.sh").get_data(as_text=True)
+        assert "machine_specs()" in sh and f"CODE={code}" in sh and "SERVER=ROCI2" in sh
+        assert cl.get(f"/specs/{code}/report-specs.cmd").status_code == 200
+        assert cl.post(f"/api/join/{code}/smb").status_code == 404          # a specs code can't set up a PC
+        r = cl.post(f"/api/specs/{code}", json={"gpus": [{"name": "AMD Radeon RX 9070 XT", "vram_gb": 15.92}], "ram_gb": 31.9})
+        assert r.status_code == 200 and "ROCI2 added to" in r.get_json()["message"]
+        assert cl.post(f"/api/specs/{code}", json={"ram_gb": 8}).status_code == 404     # used up
+        assert cl.get(f"/specs/{code}/report.ps1").status_code == 404
+        s = servers.find(servers.load(), "ROCI2")
+        assert s["gpus"] == [{"name": "AMD Radeon RX 9070 XT", "vram_gb": 16}] and s["reported"]["by"] == "reporter"
+
+        # the PC scripts carry the same self-contained block the reporter serves
+        root = os.path.join(os.path.dirname(__file__), "..", "..")
+        assert "# <<< machine specs" in open(os.path.join(root, "Get-Models-From-NAS.ps1"), encoding="utf-8-sig").read()
+        assert "# <<< machine specs" in open(os.path.join(root, "linux", "nas-fetch.sh")).read()
+    finally:
+        with puller.edit_cfg() as cfg:
+            cfg["pcs"] = [p for p in cfg["pcs"] if p["name"] not in ("SPECPC", "HANDSPEC")]
+        if had:
+            open(servers.PATH, "w").write(saved)
+        elif os.path.exists(servers.PATH):
+            os.remove(servers.PATH)

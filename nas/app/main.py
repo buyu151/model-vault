@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import secrets
 import threading
 import shutil
@@ -129,7 +130,7 @@ def login_required(f):
 @app.before_request
 def csrf():
     if request.method == "POST" and request.endpoint not in ("login", "api_pull_now", "api_pc_send_report", "api_join_smb", "api_join_register",
-                                                          "api_join_helper"):
+                                                          "api_join_helper", "api_pc_specs", "api_specs_report"):
         sent = request.form.get("csrf") or request.headers.get("X-CSRF")
         if not sent or not hmac.compare_digest(sent, session.get("csrf", "")):
             abort(400, "Form expired - reload the page and try again.")
@@ -775,7 +776,118 @@ def _delete_blocked(plan):
 @login_required
 def servers_page():
     items = servers.load()
-    return render_template("servers.html", items=items, seeded=not os.path.exists(servers.PATH), error=servers.error())
+    code = pairing.normalize(request.args.get("code", ""))
+    rep = None
+    rec = pairing.check(code, request.remote_addr or "") if code else None
+    if rec and rec.get("via") == "specs":
+        u = _nas_url()
+        rep = {"code": code, "server": rec["server"], "expires": rec["expires"],
+               "win": f'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm {u}/specs/{code}/report.ps1 | iex"',
+               "linux": f"curl -fsS {u}/specs/{code}/report.sh | bash"}
+    return render_template("servers.html", items=items, seeded=not os.path.exists(servers.PATH), error=servers.error(),
+                           offers=servers.offers, age=servers.report_age_days, stale=servers.STALE_DAYS, reporter=rep)
+
+
+@app.post("/servers/use-reported")
+@login_required
+def servers_use_reported():
+    name = request.form.get("name", "")
+    flash(f"{name} now uses the specs it reported." if servers.use_reported(name) else f"{name} has no report to use.")
+    return redirect(url_for("servers_page"))
+
+
+@app.post("/servers/reporter")
+@login_required
+def servers_reporter():
+    """A one-off "Report this machine's specs" for a machine that doesn't back up to the NAS (no PC helper)."""
+    name = (request.form.get("name") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}", name):
+        flash("Give the machine a name for the Servers page (letters, numbers, spaces, . _ -).")
+        return redirect(url_for("servers_page"))
+    code, _exp = pairing.new_code(via="specs", server=name)
+    return redirect(url_for("servers_page", code=code) + "#reporter")
+
+
+def _specs_rec(code):
+    who = request.remote_addr or ""
+    rec = None if pairing.locked_out(who) else pairing.check(code, who)
+    return rec if rec and rec.get("via") == "specs" and not rec.get("used") else None
+
+
+def _spec_block(path, start, end):
+    """The self-contained "machine specs" block of a PC script, so the one-off reporter runs the same code."""
+    with open(path, encoding="utf-8-sig") as f:
+        text = f.read().replace("\r\n", "\n")
+    a, b = text.index(start), text.index(end)
+    return text[a:b + len(end)]
+
+
+@app.get("/specs/<code>/<name>")
+def specs_script(code, name):
+    rec = _specs_rec(code)
+    if not rec:
+        return Response("This code has expired or was already used. Make a new one on the NAS app's Servers page "
+                        "(Report a machine's specs).\n", status=404, mimetype="text/plain")
+    code = pairing.normalize(code)
+    try:
+        if name == "report.ps1":
+            block = _spec_block(os.path.join(PC_SCRIPTS_DIR, "Get-Models-From-NAS.ps1"), "# >>> machine specs", "# <<< machine specs")
+            body = render_template("report_specs.ps1", nas=_ps_quote(_nas_url()), code=_ps_quote(code),
+                                   server=_ps_quote(rec["server"]), block=block)
+            return Response(body.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8"), mimetype="text/plain")
+        if name == "report.sh":
+            block = _spec_block(os.path.join(PC_SCRIPTS_DIR, "linux", "nas-fetch.sh"), "# >>> machine specs", "# <<< machine specs")
+            body = render_template("report_specs.sh", nas=shlex.quote(_nas_url()), code=shlex.quote(code),
+                                   server=shlex.quote(rec["server"]), block=block)
+            return Response(body, mimetype="text/plain")
+    except (OSError, ValueError):
+        return Response(f"The PC scripts are not on the NAS (PC_SCRIPTS_DIR={PC_SCRIPTS_DIR}).\n", status=500,
+                        mimetype="text/plain")
+    if name in ("Report this machine's specs.cmd", "report-specs.cmd"):
+        u = _nas_url()
+        body = ("@echo off\r\necho Sending this machine's specs to the NAS app (Servers page)...\r\n"
+                f'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm {u}/specs/{code}/report.ps1 | iex"\r\npause\r\n')
+        return Response(body.encode("ascii"), mimetype="application/octet-stream",
+                        headers={"Content-Disposition": 'attachment; filename="Report this machine\'s specs.cmd"'})
+    abort(404)
+
+
+SPECS_MAX_BODY = 64 * 1024      # a machine's specs are well under 2 KB
+
+
+def _small_json(limit):
+    """(the request's JSON object, None) reading at most `limit` bytes, also without a Content-Length;
+    (None, error response) if it is bigger (413) or isn't a JSON object (400)."""
+    if (request.content_length or 0) > limit:
+        return None, (jsonify(error="too much data"), 413)
+    raw = request.stream.read(limit + 1)
+    if len(raw) > limit:
+        return None, (jsonify(error="too much data"), 413)
+    try:
+        body = json.loads(raw.decode("utf-8-sig") or "{}")
+    except (ValueError, UnicodeDecodeError):
+        body = None
+    if not isinstance(body, dict):
+        return None, (jsonify(error="not a JSON object"), 400)
+    return body, None
+
+
+@app.post("/api/specs/<code>")
+def api_specs_report(code):
+    """From the one-off reporter: this machine's specs for the Servers page. Uses the code up."""
+    rec = _specs_rec(code)
+    if not rec:
+        return jsonify(error="This code has expired or was already used. Make a new one on the Servers page."), 404
+    body, bad = _small_json(SPECS_MAX_BODY)
+    if bad:
+        return bad
+    try:
+        result = servers.report(rec["server"], body, by="reporter")
+    except (ValueError, TypeError) as e:
+        return jsonify(error=f"The specs didn't make sense: {e}"), 400
+    pairing.use_up(code)
+    word = {"added": "added to", "updated": "updated on", "same": "already up to date on"}[result]
+    return jsonify(result=result, message=f"{rec['server']} {word} the NAS app's Servers page.")
 
 
 @app.post("/servers/save")
@@ -1390,7 +1502,7 @@ def _join_rec(code):
     if pairing.locked_out(who):
         return None, _join_error("Too many wrong setup codes; wait a minute and try again.", 429)
     rec = pairing.check(code, who)
-    if not rec:
+    if not rec or rec.get("via") == "specs":        # a specs code only reports specs: it can't set up a PC
         return None, _join_error("This setup code has expired or was already used. "
                                  "Make a new one on the PCs page (Add a PC).")
     return rec, None
@@ -1762,6 +1874,28 @@ def api_pc_sends(name):
     return jsonify(items=[{"id": s["id"], "kind": s["kind"], "name": s["name"], "total": s["total"], "status": s["status"],
                            "files": [{"i": i, "dest": f["dest"], "size": f["size"]} for i, f in enumerate(s["files"])]}
                           for s in sends.pending(name)])
+
+
+@app.post("/api/pc/<name>/specs")
+def api_pc_specs(name):
+    """From the PC helper (at start, then once a day): this PC's GPUs, RAM, CPU and OS for the Servers page.
+    A PC set up with the setup command or helper download must send its own secret; one added by hand
+    (no secret on the NAS) is trusted with PULL_TOKEN, like its other helper calls."""
+    bad = _helper_auth()
+    if bad:
+        return bad
+    name = _pc_or_404(name)
+    has_secret = any(p.get("helper_hash") for p in puller.load_cfg()["pcs"] if p["name"] == name)
+    if has_secret and not _pc_secret_ok(name):
+        return jsonify(error="this PC's own secret is missing or wrong"), 403
+    body, bad = _small_json(SPECS_MAX_BODY)
+    if bad:
+        return bad
+    try:
+        result = servers.report(name, body, by="helper")
+    except (ValueError, TypeError) as e:
+        return jsonify(error=f"bad specs: {e}"), 400
+    return jsonify(result=result)
 
 
 SEND_CHUNK = 4 * 1024 * 1024
