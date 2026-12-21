@@ -19,6 +19,7 @@ Mirror page), or as a folder mounted into the container under MIRROR_ROOT (/mirr
 - A marker file (.model-mirror.json) at the top of the copy makes sure it writes only to the folder it was set
   up with (not, say, the empty folder an unmounted share leaves behind).
 """
+import errno
 import hashlib
 import json
 import os
@@ -52,7 +53,8 @@ BUSY_EVERY = 256 * 1024 * 1024
 EVERY_CHOICES = (1, 2, 3, 7, 14, 30)
 RETRY_MIN = 30              # an interrupted run (second NAS away, Pause everything) tries again after this
 MAX_TRIES = 6               # ... this many times, then waits for the next scheduled run (or Mirror now)
-SKIP_DIRS = {"#recycle", "@eaDir", "#snapshot", "@Recycle", "lost+found", ".Trash-1000", REMOVED}
+SKIP_DIRS = {"#recycle", "@eaDir", "#snapshot", "@Recycle", "lost+found", ".Trash-1000", REMOVED,
+             ".gguf-work"}     # Make GGUF's half-made files (LM_Studio/models/nas-converted/.gguf-work)
 SKIP_SUFFIX = (".part", ".partial", ".tmp", ".download", ".crdownload", "-partial", PART, ".db-wal", ".db-shm",
                ".db-journal", ".sqlite-wal", ".sqlite-shm")
 SKIP_NAMES = {"desktop.ini", "thumbs.db", ".ds_store"}
@@ -219,7 +221,8 @@ def top_folders(root=None):
 
 def _skip(name):
     low = name.lower()
-    return low in SKIP_NAMES or low.endswith(SKIP_SUFFIX) or low.startswith("~$") or low.endswith(".pull.part")
+    return low in SKIP_NAMES or low.endswith(SKIP_SUFFIX) or low.startswith("~$") or low.endswith(".pull.part") \
+        or low.startswith(".incoming-")        # a GGUF Make GGUF is still copying in
 
 
 def _walk(src, rel, files, errors, secrets_ok=True):
@@ -232,7 +235,8 @@ def _walk(src, rel, files, errors, secrets_ok=True):
     for dirpath, dirs, names in os.walk(src, onerror=err):
         sub = os.path.relpath(dirpath, src)
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not os.path.islink(os.path.join(dirpath, d))
-                         and (secrets_ok or sub != "." or d not in SECRET_DIRS))
+                         and (secrets_ok or sub != "." or d not in SECRET_DIRS)
+                         and not (src == DATA_DIR and sub == "gguf" and d == "out"))   # the converter's outbox
         for n in sorted(names):
             if _skip(n) or (not secrets_ok and sub == "." and n in SECRET_FILES):
                 continue
@@ -303,6 +307,8 @@ def expand(item, cfg=None):
         _walk(DATA_DIR, APPDATA, f, e, secrets_ok=cfg["secrets"])
         f[:] = [x for x in f if not x["rel"].startswith(APPDATA + "/.mirror-tmp/")]
         f[:] = [x for x in f if x["rel"] != APPDATA + "/state/mirror-part.json"]
+        # the Make GGUF converter writes gguf/out and can run code that came with a model: never copied
+        f[:] = [x for x in f if not x["rel"].startswith(APPDATA + "/gguf/out/")]
         for x in f:
             # the app keeps writing its own data (logs, lists): each file is copied from a snapshot taken first,
             # SQLite databases through SQLite's own backup, so the copy is consistent
@@ -677,6 +683,9 @@ def _snapshot(src, kind):
     tmpd = os.path.join(DATA_DIR, ".mirror-tmp")
     os.makedirs(tmpd, exist_ok=True)
     dst = os.path.join(tmpd, "snap-" + hashlib.sha1(src.encode()).hexdigest()[:12])
+    st = os.lstat(src)
+    if not statmod.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, "not a plain file any more", src)
     if kind == "db":
         try:
             a = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=30)
@@ -691,7 +700,15 @@ def _snapshot(src, kind):
             return dst
         except sqlite3.Error:
             pass                    # not a database after all: copy it as it is
-    shutil.copyfile(src, dst)
+    # opened without following a link, and checked again on the open file: a file swapped for a link (or a
+    # device) since the walk is refused, so only what the walk saw gets copied
+    fd = os.open(src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_BINARY", 0))         # Windows (PC mode): binary, never text mode
+    with os.fdopen(fd, "rb") as f:
+        if not statmod.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise OSError(errno.EINVAL, "not a plain file any more", src)
+        with open(dst, "wb") as out:
+            shutil.copyfileobj(f, out, 1024 * 1024)
     return dst
 
 

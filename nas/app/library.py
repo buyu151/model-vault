@@ -20,7 +20,7 @@ def _dir_size(path, weights=None, newest=None):
     total, files, latest = 0, 0, 0.0
     for root, _dirs, names in os.walk(path):
         for n in names:
-            if n.endswith(".part"):
+            if n.endswith(".part") or n.startswith(".incoming-"):    # a download, or Make GGUF copying in
                 continue
             try:
                 st = os.stat(os.path.join(root, n))

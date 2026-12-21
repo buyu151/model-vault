@@ -44,7 +44,8 @@
     <td data-sort="{{ {'bad': 0, 'none': 1, 'ok': 2}[m.verify.state] if m.verify else 1 }}">{% if m.verify %}{% if m.verify.state == 'none' %}<span class="muted" style="font-size:12px">{{ m.verify.label }}</span>{% else %}<a href="#verify" class="st {{ 'complete' if m.verify.state == 'ok' else 'problem' }}">{{ m.verify.label }}</a>{% endif %}{% endif %}</td>
     <td class="safety" data-sort="{{ {'danger': 0, 'review': 1, 'partial': 2, 'none': 3, 'ok': 4}[m.safety.state] if m.safety else 3 }}">{% if m.safety %}{% if m.safety.state == 'none' %}<span class="muted" style="font-size:12px">{{ m.safety.label }}</span>{% else %}<a href="#safety" class="st {{ {'ok': 'complete', 'review': 'review', 'partial': 'partial', 'danger': 'problem'}[m.safety.state] }}">{{ m.safety.label }}</a>{% endif %}{% endif %}</td>
     {% if servers %}{% set fits = m.fits %}{% include "_fitcell.html" %}{% endif %}
-    <td style="width:1%;white-space:nowrap"><button type="button" class="small scanone" data-store="{{ key }}" data-name="{{ m.name }}" title="Safety-scan this model's files now (never loads the model)">Scan</button>
+    <td style="width:1%;white-space:nowrap">{% if key == 'hf' and not standalone %}<a class="btn small" href="{{ url_for('gguf_page', model=m.name) }}#make" title="Convert this model to GGUF files for LM Studio (on the NAS)">Make GGUF</a>
+      {% endif %}<button type="button" class="small scanone" data-store="{{ key }}" data-name="{{ m.name }}" title="Safety-scan this model's files now (never loads the model)">Scan</button>
       <button type="button" class="small danger delgood" data-preview="{{ url_for('library_delete_preview', store=key, name=m.name) }}" data-action="{{ url_for('library_delete') }}"
       data-fields='{{ {"store": key, "name": m.name}|tojson }}' data-csrf="{{ csrf }}" title="Delete this model's files from the NAS. Asks you to type a code first.">Delete</button></td></tr>
   {% endfor %}

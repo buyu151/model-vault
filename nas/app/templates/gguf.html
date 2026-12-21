@@ -1,0 +1,158 @@
+{% extends "base.html" %}
+{% block title %}Make GGUF · AI Models NAS Sync{% endblock %}
+{% block body %}
+{% if standalone %}
+<div class="card">
+  <h2>Not available in PC/laptop mode</h2>
+  <p>Make GGUF runs llama.cpp's converter in its own locked-down Docker container next to the app, so it only works
+  when the app runs with Docker on a NAS or server.</p>
+  <p class="muted">To do it by hand on this computer: install llama.cpp (Installers or Repos keep a copy), then in its folder run
+  <code>python convert_hf_to_gguf.py &lt;model folder&gt; --outtype bf16 --outfile model-BF16.gguf</code> and
+  <code>llama-quantize model-BF16.gguf model-Q4_K_M.gguf Q4_K_M</code>. Only convert models the safety scan passed:
+  the converter can run Python that comes with a model.</p>
+</div>
+{% else %}
+
+{% if not worker.ok %}
+<div class="card offline">
+  <h2>{{ 'The converter has stopped' if worker.why == 'stopped' else 'The converter isn\'t set up yet' }}</h2>
+  <p>Make GGUF needs the <b>gguf-worker</b> container (llama.cpp, about 1 GB to download once). It is part of the app's
+  compose file, so an update with <code>docker compose up -d</code> starts it.
+  {% if worker.why == 'stopped' %}Its last sign of life was {{ worker.at|timestamp }}.{% endif %}
+  You can still queue jobs: they wait until it runs.</p>
+  <p><b>With internet</b>, on the NAS (SSH):</p>
+  <pre style="white-space:pre-wrap">{{ fix.online|join('\n') }}</pre>
+  <p><b>Without internet</b>, from the copy the Offline kit saved (Offline kit &gt; Docker images, once the converter has run there):</p>
+  <pre style="white-space:pre-wrap">{{ fix.offline|join('\n') }}</pre>
+  <p class="muted">Then reload this page: it shows the llama.cpp version once the converter is up. Image: <code>{{ fix.image }}</code>.</p>
+</div>
+{% endif %}
+{% if unwritable %}
+<div class="card offline"><h2>Can't write the Make GGUF folder</h2>
+  <p>The app can't write <code>data/gguf</code> ({{ unwritable }}). Docker probably made it as root. On the NAS:</p>
+  <pre style="white-space:pre-wrap">cd {{ host_app_dir_sh }}
+sudo chown -R "$(stat -c %u:%g data)" data/gguf</pre></div>
+{% endif %}
+
+<div class="card" id="make">
+  <h2>Make a GGUF</h2>
+  <p class="muted" style="margin-top:0">Pick a model from <a href="{{ url_for('library_page') }}#tab-hf">Hugging Face copies</a>.
+  The original download is never changed: the GGUFs go to <code>LM_Studio/models/nas-converted/</code>, where the
+  Library and Send to PC find them. Only models the safety scan passed can be converted.</p>
+  <form method="get" action="{{ url_for('gguf_page') }}" class="row">
+    <select name="model" aria-label="Model" style="min-width:280px">
+      <option value="">Choose a model...</option>
+      {% for m in models %}<option {{ 'selected' if m == model }}>{{ m }}</option>{% endfor %}
+    </select>
+    <button>Check this model</button>
+  </form>
+
+  {% if info %}
+  {% if not info.ok %}
+  {% for b in blockers %}<p class="st problem">{{ b }}</p>{% endfor %}
+  {% else %}
+  <div class="stats" style="margin-top:12px">
+    <div class="stat"><span class="muted">Model type</span><b style="font-size:15px">{{ info.arch or '?' }}</b>{{ 'Mistral format' if info.mistral_format }}</div>
+    <div class="stat"><span class="muted">Parameters</span><b>{{ '%.1f'|format(info.params / 1e9) }} B</b>{% if info.moe %}{{ '%.0f'|format(100 * info.experts / info.params) }}% in experts (MoE){% endif %}</div>
+    <div class="stat"><span class="muted">Download</span><b>{{ info.src_bytes|size }}</b>{{ info.dtype }}</div>
+    <div class="stat"><span class="muted">Vision</span><b>{{ 'Yes' if info.vision else 'No' }}</b>{% if info.vision %}mmproj {{ mmproj|size }} (F16){% endif %}</div>
+    <div class="stat"><span class="muted">Safety</span><b style="font-size:15px">{{ info.safety.label if info.safety and info.safety.label else 'Not scanned' }}</b></div>
+  </div>
+  {% for n in info.notes %}<p class="muted">{{ n }}</p>{% endfor %}
+  {% for b in blockers %}<p class="st problem">{{ b }}</p>{% endfor %}
+
+  <h3>Sizes, memory and where each one runs</h3>
+  <p class="muted" style="margin-top:0">Memory = the file + the context's KV cache + about 1.5 GB for the runtime{{ ' + the vision projector' if info.vision }}.
+  Context length is a setting when you load the model in LM Studio, so both are shown: 8K for chat, 32K for long documents or coding.
+  Estimates, not promises. Machines come from <a href="{{ url_for('servers_page') }}">Servers</a>.</p>
+  <form method="post" action="{{ url_for('gguf_make') }}" id="makeform">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="model" value="{{ info.name }}">
+    <div style="overflow-x:auto"><table class="fittable">
+      <thead><tr><th></th><th>Size</th><th class="num">File</th>{% for c in contexts %}<th class="num">Needs at {{ c // 1024 }}K</th>{% endfor %}
+        {% for s in servers %}<th>{{ s }}<br><span class="muted" style="font-weight:normal">8K · 32K</span></th>{% endfor %}</tr></thead>
+      <tbody>
+      {% for r in rows %}
+      <tr>
+        <td>{% if r.q == 'BF16' %}<input type="checkbox" name="keep_bf16" value="1" aria-label="Keep the BF16 file">{% else %}<input type="checkbox" name="q" value="{{ r.q }}" data-size="{{ r.size }}" {{ 'checked' if r.q in picked }} aria-label="{{ r.q }}">{% endif %}</td>
+        <td><b>{{ r.q }}</b>{% if r.q in have %} <span class="st complete" title="Already in nas-converted. To make it again, tick it and &quot;Make ticked sizes again&quot;: the old file is kept as .old-&lt;date&gt;">made</span>{% endif %}<br><span class="muted" style="font-size:12px">{{ r.note }}</span></td>
+        <td class="num">{{ r.size|size }}</td>
+        {% for c in contexts %}<td class="num">{{ r.need[c] }} GB</td>{% endfor %}
+        {% for f in r.fits %}<td>{% for v in f.by_ctx %}<span class="st fitc r{{ v.rank if v.rank is not none else 1 }}">{{ v.label }}</span>{% if not loop.last %}<br>{% endif %}{% endfor %}</td>{% endfor %}
+      </tr>
+      {% endfor %}
+      </tbody></table></div>
+    {% if not servers %}<p class="muted">No machines with specs on the <a href="{{ url_for('servers_page') }}">Servers</a> page yet, so only the memory figures are shown.</p>{% endif %}
+    {% if info.vision %}<p><label><input type="checkbox" name="text_only" value="1"> Text only: skip the vision projector (mmproj). Left unticked, it is made at F16 so LM Studio can see images{{ ' (already made: it is kept, and made again only with "Make ticked sizes again")' if mm_made }}.</label></p>{% endif %}
+    <p><label><input type="checkbox" name="replace" value="1"> Make ticked sizes again. A size that is already made (marked <i>made</i>) or queued is refused unless this is ticked; the old file is then kept beside the new one as <code>.old-&lt;date&gt;</code> for you to delete.</label></p>
+    <p class="muted" id="makenote" data-bf16="{{ bf16 }}" data-mm="{{ mmproj if info.vision else 0 }}" data-free="{{ free or 0 }}" data-minfree="{{ (min_free * 1073741824)|int }}"
+       data-src="{{ info.src_bytes }}" data-conv="{{ rates.convert_s_per_gb }}" data-quant="{{ rates.quant_s_per_gb }}"></p>
+    <p class="muted" style="font-size:12px">Goes to <code>LM_Studio/models/nas-converted/{{ out_name }}-GGUF/</code> with the model's licence and a note of where it came from.
+    Converting runs at the lowest priority and freezes when you Pause everything or the NAS is busy.</p>
+    <button class="primary" {{ 'disabled' if blockers }}>Make GGUF</button>
+  </form>
+  {% endif %}
+  {% endif %}
+</div>
+{% endif %}
+
+<div class="card" id="jobs">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">Jobs</h2>
+    <span class="row" style="gap:6px">{% if worker and worker.ok %}<span class="muted" style="font-size:12px">llama.cpp {{ worker.build or '?' }}</span>{% endif %}
+    {% if jobs|selectattr('status', 'in', ['done','failed','cancelled'])|list %}
+    <form method="post" action="{{ url_for('gguf_clear') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="small">Clear finished</button></form>{% endif %}</span></div>
+  {% if not jobs %}<p class="muted">Nothing yet.</p>{% else %}
+  <div style="overflow-x:auto"><table id="ggufjobs">
+    <thead><tr><th>Model</th><th>Sizes</th><th>Status</th><th>Progress</th><th></th></tr></thead><tbody>
+    {% for j in jobs %}
+    <tr data-id="{{ j.id }}">
+      <td class="mono">{{ j.model }}<br><span class="muted" style="font-size:12px">{{ j.created|timestamp }}</span></td>
+      <td>{{ (j.quants + (['BF16'] if j.keep_bf16 else []))|join(', ') }}{{ ' + mmproj' if j.mmproj }}</td>
+      <td class="jst"><span class="st {{ {'done':'done','failed':'failed','running':'running','cancelled':'cancelled'}.get(j.status, 'queued') }}">{{ j.status }}</span></td>
+      <td class="jprog">{% if j.status == 'running' %}<div class="bar"><i style="width:{{ j.pct }}%"></i></div>
+        <span class="muted" style="font-size:12px">{{ j.step_n }}/{{ j.steps }} {{ j.step_label }} {{ j.pct }}%{% if j.frozen %} · paused ({{ j.frozen }}){% endif %}</span>
+        {% elif j.status == 'done' %}<span style="font-size:12px">{{ j.out_dir }}</span>{% if j.warning %}<br><span class="warn" style="font-size:12px">{{ j.warning }}</span>{% endif %}
+        {% elif j.message %}<span class="{{ 'st problem' if j.status == 'failed' else 'muted' }}" style="font-size:12px">{{ j.message }}</span>{% endif %}</td>
+      <td style="white-space:nowrap"><a class="small btn" href="{{ url_for('gguf_log', jid=j.id) }}" target="_blank">Log</a>
+        {% if j.status in ('queued', 'running', 'finishing') %}<form method="post" action="{{ url_for('gguf_cancel') }}" style="display:inline" onsubmit="return confirm('Stop this job? Its half-made files are removed; files already in the LM Studio folder are kept.')">
+          <input type="hidden" name="csrf" value="{{ csrf }}"><button class="small danger" name="id" value="{{ j.id }}">Cancel</button></form>{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </tbody></table></div>{% endif %}
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+(function(){
+  const note=document.getElementById('makenote');
+  function gb(b){return (b/1073741824).toFixed(b<10737418240?1:0)+' GB'}
+  function dur(s){const h=Math.floor(s/3600),m=Math.ceil(s%3600/60);return h?h+' h '+m+' min':m+' min'}
+  function upd(){
+    if(!note)return;
+    const qs=[...document.querySelectorAll('#makeform input[name=q]:checked')];
+    const keep=document.querySelector('#makeform input[name=keep_bf16]:checked');
+    const to=document.querySelector('#makeform input[name=text_only]:checked');
+    const mm=to?0:+note.dataset.mm;
+    const onlyq8=qs.length===1&&qs[0].value==='Q8_0'&&!keep;
+    let need=qs.reduce((a,q)=>a+ +q.dataset.size,0)+mm+(onlyq8?0:+note.dataset.bf16);
+    let secs=+note.dataset.src/1e9*+note.dataset.conv+(onlyq8?0:+note.dataset.bf16/1e9*+note.dataset.quant*qs.length)+60;
+    if(!qs.length&&!keep){note.textContent='Tick at least one size.';return}
+    const free=+note.dataset.free, left=free-need;
+    note.textContent='Needs about '+gb(need)+' of space while converting'+(onlyq8||keep?'':' (the BF16 in between is removed at the end)')+
+      '; '+gb(free)+' free. About '+dur(secs)+' on this NAS'+(left<+note.dataset.minfree?'. Not enough space: '+gb(+note.dataset.minfree)+' is always kept free.':'.');
+    note.className=left<+note.dataset.minfree?'st problem':'muted';
+  }
+  document.querySelectorAll('#makeform input').forEach(i=>i.addEventListener('change',upd));upd();
+  const t=document.getElementById('ggufjobs');
+  if(t&&t.querySelector('.st.running,.st.queued')){
+    const iv=setInterval(async()=>{try{
+      const d=await (await fetch('/api/gguf')).json();let live=false;
+      for(const j of d.jobs){const tr=t.querySelector('tr[data-id="'+j.id+'"]');if(!tr)continue;
+        if(['queued','running','finishing','cancelling'].includes(j.status))live=true;
+        const st=tr.querySelector('.jst .st');if(st.textContent!==j.status){if(['done','failed','cancelled'].includes(j.status)){location.reload();return}st.textContent=j.status;st.className='st '+(j.status==='running'?'running':'queued')}
+        if(j.status==='running'){const p=tr.querySelector('.jprog');p.replaceChildren();const b=document.createElement('div');b.className='bar';const i=document.createElement('i');i.style.width=j.pct+'%';b.append(i);
+          const s=document.createElement('span');s.className='muted';s.style.fontSize='12px';
+          s.textContent=j.step_n+'/'+j.steps+' '+j.step_label+' '+j.pct+'%'+(j.frozen?' · paused ('+j.frozen+')':'')+(j.left?' · about '+dur(j.left)+' left':'');p.append(b,s)}}
+      if(!live)clearInterval(iv)}catch(e){}},4000)}
+})();
+</script>
+{% endblock %}

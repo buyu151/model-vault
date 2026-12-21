@@ -25,6 +25,7 @@ from urllib.parse import quote, unquote, urlparse
 import requests
 
 import applog
+import dockerpull
 import nasload
 import storage
 
@@ -39,6 +40,9 @@ PYPI_INDEX = os.environ.get("PYPI_INDEX", "https://pypi.org/simple")
 COMFY_REQS = os.environ.get("COMFY_REQS", "https://raw.githubusercontent.com/comfyanonymous/ComfyUI/master/requirements.txt")
 # Docker's API through the read-only docker-proxy container (lists and exports images, nothing else). Empty: no Docker
 DOCKER_API = os.environ.get("DOCKER_API", "").rstrip("/")
+# The pull-only proxy (compose service docker-pull): pulls an image the NAS doesn't have yet, nothing else. Empty: the
+# "Pull and save" box says how to set it up
+DOCKER_PULL_API = os.environ.get("DOCKER_PULL_API", "").rstrip("/")
 PIP_TIMEOUT = int(os.environ.get("OFFLINE_PIP_TIMEOUT_MIN", "120")) * 60
 VSCODE_GALLERY = os.environ.get("VSCODE_GALLERY", "https://marketplace.visualstudio.com/_apis/public/gallery").rstrip("/")
 # keep this much free on the archive for models; a file that would go below it is left for later
@@ -221,7 +225,12 @@ def settings(strict=False):
         "extra": [x for x in w.get("extra", []) if isinstance(x, str) and PKG_RE.match(x)],
     }
     d = s.get("docker") if isinstance(s.get("docker"), dict) else {}
-    s["docker"] = {"skip": [x for x in d.get("skip", []) if isinstance(x, str) and IMAGE_RE.match(x)]}
+    s["docker"] = {"skip": [x for x in d.get("skip", []) if isinstance(x, str) and IMAGE_RE.match(x)],
+                   # well-formed entries are kept even if the registry list changed (the proxy decides at pull time)
+                   "pull": [x for x in d.get("pull", []) if isinstance(x, str) and parse_image(x, True) == x][:200]}
+    # pulled once already: not pulled again by itself (you may have removed it from Docker on purpose), only when
+    # you press Pull and save for it again
+    s["docker"]["pulled"] = [x for x in d.get("pulled", []) if x in s["docker"]["pull"]]
     if not isinstance(s.get("keep"), dict):
         s["keep"] = {}
     for k, n in (("kiwix", 1), ("ubuntu", 1), ("nvidia", 2), ("vscode", 2), ("wheels", 2), ("docker", 2)):
@@ -1005,6 +1014,123 @@ def _run_wheels(http, cfg):
 
 
 # ---------- Docker images ----------
+def parse_image(text, any_registry=False):
+    """'vaultwarden/server' -> 'vaultwarden/server:latest'; None if it isn't an image name with an optional tag
+    (digests aren't taken: a pull by digest has no name to save it under)."""
+    t = (text or "").strip()
+    for pre in ("https://", "http://"):
+        if t.lower().startswith(pre):
+            t = t[len(pre):]
+    # a Docker Hub page address, e.g. hub.docker.com/r/vaultwarden/server or hub.docker.com/_/nginx
+    m = re.match(r"^hub\.docker\.com/(?:r/([^/?#]+/[^/?#]+)|_/([^/?#]+))(?:/tags)?/?(?:[?#].*)?$", t, re.I)
+    if m:
+        t = m.group(1) or m.group(2)
+    name, tag = t, "latest"
+    last = t.rsplit("/", 1)[-1]
+    if ":" in last:
+        name, tag = t[:len(t) - len(last)] + last.split(":", 1)[0], last.split(":", 1)[1]
+    if not dockerpull.valid_name(name, any_registry) or not dockerpull.TAG_RE.fullmatch(tag):
+        return None
+    return _canon(f"{name}:{tag}")
+
+
+def parse_images(text):
+    good, bad = [], []
+    for x in re.split(r"[\s,]+", text or ""):
+        if x:
+            r = parse_image(x)
+            (good if r else bad).append(r or x)
+    return list(dict.fromkeys(good)), bad
+
+
+def _canon(ref):
+    """The name Docker shows for an image (its RepoTags): docker.io/library/nginx:latest and library/nginx:latest
+    are both nginx:latest."""
+    for pre in ("docker.io/", "index.docker.io/"):
+        if ref.startswith(pre):
+            ref = ref[len(pre):]
+            break
+    if ref.startswith("library/") and ref.count("/") == 1:
+        ref = ref[len("library/"):]
+    return ref
+
+
+def _pull(http, ref):
+    """docker pull <ref> through the pull-only proxy, with progress. True if pulled."""
+    name, tag = ref.rsplit(":", 1)
+    _state.update(file=f"{ref} (docker pull)", done=0, total=0, speed=0.0)
+    layers, t0 = {}, time.time()
+    url = f"{DOCKER_PULL_API}/images/create?fromImage={quote(name, safe='')}&tag={quote(tag, safe='')}"
+    with http.post(url, stream=True, timeout=(30, 1800)) as r:
+        if r.status_code != 200:
+            try:
+                msg = r.json().get("message") or r.text[:300]
+            except ValueError:
+                msg = r.text[:300]
+            _log(f"Docker {ref}: not pulled: {msg[:200]}")
+            return False
+        err, finished = None, False
+        for line in r.iter_lines():
+            _check_stop()           # leaving the with block closes the connection, and Docker stops the pull
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("error"):
+                err = str(ev.get("error"))[:300]
+                continue
+            # Docker's last line: "Status: Downloaded newer image for ..." or "Status: Image is up to date for ..."
+            if str(ev.get("status", "")).startswith(("Status: Downloaded newer image", "Status: Image is up to date")):
+                finished = True
+            pd = ev.get("progressDetail") if isinstance(ev.get("progressDetail"), dict) else {}
+            if ev.get("status") == "Downloading" and isinstance(pd.get("total"), int) and ev.get("id"):
+                layers[ev["id"]] = (pd.get("current") or 0, pd["total"])
+            elif ev.get("status") in ("Download complete", "Pull complete", "Already exists") and ev.get("id") in layers:
+                layers[ev["id"]] = (layers[ev["id"]][1], layers[ev["id"]][1])
+            done, total = sum(c for c, _ in layers.values()), sum(t for _, t in layers.values())
+            _state.update(done=done, total=total, speed=done / max(time.time() - t0, 0.1))
+    if err:
+        _log(f"Docker {ref}: pull failed: {err[:200]}")
+        return False
+    if not finished:        # the stream was cut (Docker or the proxy restarted): tried again at the next run
+        _log(f"Docker {ref}: the pull didn't finish; it is tried again at the next run")
+        return False
+    _log(f"Docker {ref}: pulled onto the NAS")
+    return True
+
+
+def _pull_wanted(http, cfg):
+    """Pull each image on the "Pull and save" list that the NAS doesn't have yet and that wasn't pulled before. One
+    already there is left as it is (pulling it again could change the image a project on the NAS runs); it is saved
+    like any other. One pulled before and since removed from Docker isn't pulled back by itself."""
+    wanted = [r for r in cfg["docker"]["pull"] if r not in cfg["docker"]["pulled"]]
+    if not wanted:
+        return
+    if not DOCKER_PULL_API:
+        _log("Docker images: the pull list needs the docker-pull container (update the app with the usual commands)")
+        return
+    have = {_canon(t) for im in _docker_get(http, "/images/json").json() for t in (im.get("RepoTags") or []) if t}
+    for ref in wanted:
+        _check_stop()
+        if _canon(ref) in have:     # already on the NAS: counts as pulled (a later docker rmi doesn't bring it back)
+            update_settings(lambda s: s["docker"].update(
+                pulled=list(dict.fromkeys(s["docker"]["pulled"] + [ref])) if ref in s["docker"]["pull"]
+                else s["docker"]["pulled"]))
+            continue
+        nasload.wait_quiet(_stop, note=_note_busy)
+        try:
+            if _pull(http, ref):
+                update_settings(lambda s: s["docker"].update(
+                    pulled=list(dict.fromkeys(s["docker"]["pulled"] + [ref])) if ref in s["docker"]["pull"]
+                    else s["docker"]["pulled"]))
+        except Stopped:
+            raise
+        except Exception as e:
+            _log(f"Docker {ref}: not pulled: {e}")
+
+
 def _docker_get(http, path, **kw):
     r = http.get(DOCKER_API + path, timeout=kw.pop("timeout", 30), **kw)
     r.raise_for_status()
@@ -1023,8 +1149,18 @@ class _HashWriter:
         self.f.flush()
 
 
+def _image_stem(tag):
+    """The start of an image's file name. "/" and ":" become "_"; a name that has "_" of its own gets a short hash
+    of the whole name too, so two images never share a name (and the "keep newest N" of each)."""
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", tag)
+    # also when it could pass for another name's hashed form, or has a registry port (host:5000/a vs host/5000/a)
+    if "_" in tag or re.search(r"-h[0-9a-f]{8}$", stem) or tag.count(":") > 1:
+        stem += "-h" + hashlib.sha256(tag.encode()).hexdigest()[:8]
+    return stem
+
+
 def _image_file(tag, image_id):
-    return re.sub(r"[^A-Za-z0-9._-]+", "_", tag) + "__" + image_id.split(":")[-1][:12] + ".tar.gz"
+    return _image_stem(tag) + "__" + image_id.split(":")[-1][:12] + ".tar.gz"
 
 
 def _run_docker(http, cfg):
@@ -1032,15 +1168,17 @@ def _run_docker(http, cfg):
         _log("Docker images: not set up (needs the docker-proxy container and DOCKER_API, see the page)")
         return
     import fnmatch
+    _pull_wanted(http, cfg)
     images = _docker_get(http, "/images/json").json()
     d = folder("docker-images")
     os.makedirs(d, exist_ok=True)
     keep = cfg["keep"]["docker"]
     skip = cfg["docker"]["skip"]
+    wanted = {_canon(x) for x in cfg["docker"]["pull"]}     # what you asked for is saved even if "leave out" matches
     tags = []
     for im in images:
         for t in im.get("RepoTags") or []:
-            if t and "<none>" not in t and not any(fnmatch.fnmatch(t, p) for p in skip):
+            if t and "<none>" not in t and (_canon(t) in wanted or not any(fnmatch.fnmatch(t, p) for p in skip)):
                 tags.append((t, im.get("Id", ""), im.get("Size") or 0))
     new = 0
     for tag, iid, size in sorted(tags):
@@ -1086,7 +1224,12 @@ def _run_docker(http, cfg):
                 "\n"
                 "This app: its image is saved here as it was built, so load it and start it WITHOUT building\n"
                 "(a build needs the internet for its base image, git and pip):\n"
-                "  cd <the app's project folder>/nas && docker compose -f compose.nas.yaml up -d --no-build --pull never\n"
+                "  cd <the app's project folder>/nas && sudo sh prepare-dirs.sh\n"
+                "  docker compose -f compose.nas.yaml up -d --no-build --pull never\n"
+                "(prepare-dirs.sh makes the folders the containers write to, owned by the app's user; without it\n"
+                "Docker makes them as root.) If no llama.cpp image was saved here (a kit from before Make GGUF),\n"
+                "start everything but the converter:\n"
+                "  docker compose -f compose.nas.yaml up -d --no-build --pull never ai-models-nas-sync clamav docker-proxy docker-pull\n"
                 "Its code is on the Repos page if it's on the list (git clone from GitHub/<owner>/<name>.git), and its\n"
                 "Python packages are in python-wheels/linux-py3.12. ClamAV's signatures folder (nas/clamav-db) can be\n"
                 "copied as it is; without it ClamAV waits for the internet to fetch new ones.\n")
@@ -1176,6 +1319,9 @@ def summary(cfg=None):
                                "at": max((f["at"] for f in fs), default=0)})
     docker = [dict(f, image=re.sub(r"__[0-9a-f]{12}\.tar\.gz(\.part)?$", "", f["name"]))
               for f in _files_in(folder("docker-images")) if f["name"].endswith((".tar.gz", ".tar.gz.part"))]
+    saved = {f["image"] for f in docker if not f["partial"]}
+    pulls = [{"ref": r, "saved": _image_stem(_canon(r)) in saved, "pulled": r in cfg["docker"]["pulled"]}
+             for r in cfg["docker"]["pull"]]
     parts = {"kiwix": sum(f["size"] for k in kiwix for f in k["files"] + k["partial"]),
              "wheels": sum(x["size"] for x in wheels), "docker": sum(f["size"] for f in docker),
              "ubuntu": sum(f["size"] for f in ubuntu),
@@ -1183,7 +1329,8 @@ def summary(cfg=None):
              "vscode": sum(e["size"] for e in exts),
              "manual": sum(f["size"] for m in manual for f in m["files"])}
     return {"kiwix": kiwix, "ubuntu": ubuntu, "nvidia": nv, "extensions": exts, "manual": manual, "wheels": wheels,
-            "docker": docker, "docker_ready": bool(DOCKER_API),
+            "docker": docker, "docker_ready": bool(DOCKER_API), "pull_ready": bool(DOCKER_PULL_API), "pulls": pulls,
+            "registries": [r for r in dockerpull.REGISTRIES if "docker.io" not in r],
             "sizes": parts, "total": sum(parts.values())}
 
 

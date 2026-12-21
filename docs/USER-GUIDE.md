@@ -120,6 +120,7 @@ No `git` on the NAS? Download the repo as a ZIP from GitHub (**Code → Download
 
 ```bash
 sudo chown "$(id -u):$(id -g)" data && chmod 750 data
+sudo sh prepare-dirs.sh      # folders the containers write to (data/gguf, LM_Studio/models/nas-converted), owned by APP_UID:APP_GID
 sudo docker compose -f compose.nas.yaml up -d --build
 sleep 30; sudo docker compose -f compose.nas.yaml ps; curl -s http://localhost:3104/healthz; echo
 ```
@@ -422,6 +423,8 @@ Duplicates, Missing files, Checksums and Safety remember their last results, and
 
 The **Servers** page lists the machines that run models: their GPUs, RAM and SSD space for models. Two examples are there to start with: edit them to match your own machines, or remove them, and add yours.
 
+You rarely need to type the specs in. Every PC with the Send to PC helper reports its own GPUs, video memory, RAM, CPU and system once a day, so it appears here by itself with the right figures, and the examples go away. For a machine that doesn't back up to the archive, use **Report a machine's specs** at the bottom of the page: it gives you one line to paste (or a file to double-click on Windows) that sends that machine's specs once and installs nothing. Anything you type yourself is never overwritten; if a machine later reports something different, such as a new graphics card, its card shows the difference and asks before using it.
+
 ![Servers page](images/guide/20-servers.png)
 
 From these specs the app labels every model and file:
@@ -431,6 +434,18 @@ From these specs the app labels every model and file:
 - **Colibri**: too big for VRAM and RAM, but fits on the SSD, so [Colibri](https://justvugg.github.io/colibri/) can stream it. Slowest.
 
 It is an estimate from file sizes (size plus 10%, plus 1.5 GB for context). Long contexts need more. Give a server the same name as its entry on the PCs page, and **Send to PC** shows the labels for it too.
+
+### Make GGUF for LM Studio
+
+LM Studio loads GGUF files, but Hugging Face downloads are usually the original weights (safetensors). **Make GGUF** (in the sidebar, or the **Make GGUF** button on a **Library › Hugging Face copies** row) converts one on the NAS with llama.cpp. The original download is never changed.
+
+1. Pick the model and press **Check this model**. The page shows its type, size, whether it can see images, and its safety-scan result. Only models the safety scan passed, that have finished downloading and whose type llama.cpp knows can be converted.
+2. Tick the sizes. For each one the table shows the file size, the memory it needs at **8K** and **32K** of context (context is a setting when you load the model in LM Studio, so both are shown), and for each machine on **Servers**: **GPU**, **GPU + experts in RAM** (mixture-of-experts models: the shared part on the GPU, the experts in system RAM), **GPU + RAM**, or **Too big**. **Q4_K_M** is the usual choice. Tick **BF16** to keep the full-precision file too. A size already made shows **made** and is skipped unless you also tick **Make ticked sizes again**; the old file is then kept beside the new one as `.old-<date>` for you to delete.
+3. The line under the table says how much space the work needs and roughly how long it takes. Press **Make GGUF**. The **Jobs** list shows the progress; **Cancel** removes the half-made files.
+
+The files go to `LM_Studio/models/nas-converted/<model>-GGUF/`, with the model's licence. They appear in the Library under LM Studio, are safety-scanned, and **Send to PC** sends them like any other model. Converting runs at the lowest priority and freezes while you **Pause everything**.
+
+The converter is the **gguf-worker** container, which `docker compose up` downloads (llama.cpp, about 1 GB) and starts with the app. If it isn't running, the page shows the commands to start it, with or without internet. If a big model fails with "ran out of memory", raise `GGUF_MEM_LIMIT` in `.env` and run the `docker compose` line again. Make GGUF isn't available when the app runs on a PC or laptop without Docker.
 
 ---
 
@@ -504,7 +519,8 @@ cd ~/model-vault
 sudo cp -a nas/data "../model-vault-data-backup-$(date +%Y%m%d-%H%M%S)"
 ls -1d ../model-vault-data-backup-* | sort | head -n -5 | xargs -r sudo rm -rf
 git pull --ff-only
-cd nas && sudo docker compose -f compose.nas.yaml up -d --build
+cd nas && sudo sh prepare-dirs.sh && sudo docker compose -f compose.nas.yaml up -d --build
+sudo docker compose -f compose.nas.yaml restart gguf-worker      # it runs the app's own gguf_worker.py: reload it
 sleep 30; curl -s http://localhost:3104/healthz; echo
 ```
 

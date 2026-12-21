@@ -35,15 +35,16 @@ def _prune(now):
         _bad.pop(0)
 
 
-def new_code(for_pc=None, via="command"):
+def new_code(for_pc=None, via="command", server=None):
     """A fresh code (older unused codes stay valid until they expire). Returns (code, expires_at).
     for_pc: the code can only set up that PC again (it keeps its name on the NAS).
-    via: "command" (shown on the PCs page) or "download" (inside a PC helper .zip, not shown)."""
+    via: "command" (shown on the PCs page), "download" (inside a PC helper .zip, not shown) or "specs" (only
+    reports one machine's specs to the Servers page under the name `server`; it can't set up a PC)."""
     with _lock:
         now = _now()
         _prune(now)
         code = "".join(secrets.choice(ALPHABET) for _ in range(8))
-        _codes[code] = {"expires": now + TTL, "pc": None, "for_pc": for_pc, "used": False, "via": via}
+        _codes[code] = {"expires": now + TTL, "pc": None, "for_pc": for_pc, "used": False, "via": via, "server": server}
         return code, now + TTL
 
 

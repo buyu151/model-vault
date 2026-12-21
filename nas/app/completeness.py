@@ -388,6 +388,8 @@ def _run(online):
     targets = []
     lbase = os.path.join(root, "LM_Studio", "models")
     for pub in _subdirs(lbase):
+        if pub == "nas-converted":      # GGUFs the NAS made itself (Make GGUF): never "missing" anything on HF
+            continue
         for mod in _subdirs(os.path.join(lbase, pub)):
             targets.append(("lms", f"{pub}/{mod}", os.path.join(lbase, pub, mod), f"{pub}/{mod}"))
     hbase = os.path.join(root, "HuggingFace")

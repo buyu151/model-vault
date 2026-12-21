@@ -35,6 +35,7 @@ Open-weights models get pulled, re-licensed, renamed or quietly replaced. Instal
 - **Installers**: keeps every version of LM Studio, Ollama, ComfyUI, Cline, OpenCode, Claude, Claude Code, ChatGPT, Hermes, Colibri, Git, NVIDIA drivers and more, for Windows and Linux, so you can reinstall offline or roll back.
 - **Repos**: keeps full Git copies of GitHub repositories (every branch, tag and the whole history) and checks them for new commits on a schedule. Branches or tags deleted or force-pushed upstream keep their old version, and a repo removed from GitHub stays on your NAS.
 - **Servers and "Fits on"**: enter your machines' GPUs, RAM and SSD space, and filter models by what runs on each: on the GPUs, with GPU + RAM, or streamed from SSD with [Colibri](https://justvugg.github.io/colibri/).
+- **Make GGUF**: turns a Hugging Face copy into GGUF files for LM Studio on the NAS with llama.cpp, in its own locked-down container (no network, archive read-only). Before you start it shows each size's memory at 8K and 32K of context and which of your machines can run it (GPU, GPU + experts in RAM for MoE models, GPU + RAM). Only models the safety scan passed.
 - **Help** page with the whole setup guide built in.
 
 **PC app** (Windows 10/11, PowerShell + WinForms)

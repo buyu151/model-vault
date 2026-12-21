@@ -311,6 +311,10 @@ def pull_source(pc, kind, src):
     if not fs.exists(src):
         raise FileNotFoundError(f"can't open {src} (PC off, share missing or no permission)")
     files = [f for f in fs.walk(src) if not _skip(f[0])]
+    if kind == "lms":
+        # Make GGUF's folder: the NAS made those files and is their source. A copy a PC got with Send to PC is
+        # never pulled back (it would put an older GGUF over one made again on the NAS).
+        files = [f for f in files if f[0].replace("\\", "/").split("/", 1)[0] != "nas-converted"]
     if fs.errors:
         for e in fs.errors[:20]:
             _log(f"[{pc}] {label}: could not read {e}")
