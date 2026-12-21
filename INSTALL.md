@@ -74,6 +74,7 @@ Don't use `$` in any value: Docker Compose cuts the value short there. `HF_TOKEN
 
 ```bash
 cd ~/model-vault/nas
+sudo sh prepare-dirs.sh      # folders the containers write to (data/gguf, LM_Studio/models/nas-converted), owned by APP_UID:APP_GID
 sudo docker compose -f compose.nas.yaml up -d --build
 sleep 30; curl -s http://localhost:3104/healthz; echo
 ```
@@ -82,9 +83,11 @@ It prints `ok` when the app is up (if you changed `APP_PORT`, use that port inst
 
 The same command also starts **ClamAV** (container `ai-models-nas-sync-clamav`) for the Library's **Safety** scan. It needs about 1.5 GB of RAM, capped at 3 GB (its peak for a minute when it loads new signatures once a day), and on its first start it downloads about 300 MB of signatures into `nas/clamav-db`, so the Safety tab shows ClamAV as not reachable for a few minutes. On a NAS with little RAM (4 GB or less), delete the `clamav:` service and the `CLAMAV_ADDRESS` line from `compose.nas.yaml` before starting: the model checks still run without it.
 
+It also starts **gguf-worker** (container `ai-models-nas-sync-gguf`), llama.cpp's converter for the **Make GGUF** page. The first start downloads it (about 1 GB). It has no network access, reads the models folder read-only (it writes only into its work folder `LM_Studio/models/nas-converted/.gguf-work`; the app copies finished files into place) and sits idle until you convert something. On a NAS with little RAM or CPU, set `GGUF_MEM_LIMIT` (about half your RAM; with 8 GB or less the default 8g is no cap at all, so set it, e.g. `3g`) and `GGUF_CPUS` in `.env`, or keep it stopped with `sudo docker compose -f compose.nas.yaml stop gguf-worker` after each update (don't delete it from `compose.nas.yaml`: the next update brings the file back, and with `git` a changed file stops `git pull --ff-only`). Everything else works without it.
+
 Now open **http://&lt;nas-ip&gt;:3104** on any PC on your network and sign in with `APP_PASSWORD`. Keep it on your home network: don't forward this port on your router.
 
-> **Only one copy per NAS.** The compose file always names the containers `ai-models-nas-sync` and `ai-models-nas-sync-clamav`. If you run `docker compose` in a second copy of this folder (an older download, a test copy), Docker replaces the running app (and its ClamAV) with that copy. Always start, stop and update from the same folder. Don't run two copies on one NAS.
+> **Only one copy per NAS.** The compose file always names the containers `ai-models-nas-sync`, `ai-models-nas-sync-clamav` and `ai-models-nas-sync-gguf`. If you run `docker compose` in a second copy of this folder (an older download, a test copy), Docker replaces the running app (and its ClamAV) with that copy. Always start, stop and update from the same folder. Don't run two copies on one NAS.
 
 ### 5. Add your PCs
 
@@ -96,7 +99,8 @@ Open the **PCs** page, press **Add a PC → Get a setup command**, and paste the
 cd ~/model-vault
 sudo cp -a nas/data "../model-vault-data-backup-$(date +%Y%m%d-%H%M%S)"
 curl -fL https://github.com/buyu151/model-vault/archive/refs/heads/main.tar.gz | tar xz --strip-components=1
-cd nas && sudo docker compose -f compose.nas.yaml up -d --build
+cd nas && sudo sh prepare-dirs.sh && sudo docker compose -f compose.nas.yaml up -d --build
+sudo docker compose -f compose.nas.yaml restart gguf-worker      # it runs the app's own gguf_worker.py: reload it
 sleep 30; curl -s http://localhost:3104/healthz; echo
 ```
 

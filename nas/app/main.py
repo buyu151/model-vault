@@ -6,7 +6,9 @@ import io
 import ipaddress
 import json
 import os
+import posixpath
 import re
+import shlex
 import secrets
 import threading
 import shutil
@@ -24,6 +26,7 @@ import completeness
 import dedup
 import delcode
 import export
+import gguf
 import hub
 import installers
 import integrity
@@ -31,6 +34,7 @@ import jobs
 import library
 import mirror
 import offline
+import dockerpull
 import origins
 import pairing
 import puller
@@ -129,7 +133,7 @@ def login_required(f):
 @app.before_request
 def csrf():
     if request.method == "POST" and request.endpoint not in ("login", "api_pull_now", "api_pc_send_report", "api_join_smb", "api_join_register",
-                                                          "api_join_helper"):
+                                                          "api_join_helper", "api_pc_specs", "api_specs_report"):
         sent = request.form.get("csrf") or request.headers.get("X-CSRF")
         if not sent or not hmac.compare_digest(sent, session.get("csrf", "")):
             abort(400, "Form expired - reload the page and try again.")
@@ -184,7 +188,7 @@ def _disk_cached():
 def _nav_counts():
     """The small numbers in the sidebar and the activity pill in the top bar. Only cheap reads: the queue
     database, small settings files and the Library's last listing (never a walk of the archive)."""
-    c = {"queue": 0, "models": 0, "pcs": 0, "servers": 0, "repos": 0, "flagged": 0, "now": "", "free": 0, "total": 0, "usedpct": 0}
+    c = {"queue": 0, "models": 0, "pcs": 0, "servers": 0, "repos": 0, "flagged": 0, "gguf": 0, "now": "", "free": 0, "total": 0, "usedpct": 0}
     try:
         act = jobs.active()
         c["queue"] = sum(1 for j in act if j["status"] in ("queued", "running"))
@@ -198,6 +202,8 @@ def _nav_counts():
         c["servers"] = len(servers.load())
         c["repos"] = len(repos.load().get("repos") or [])
         c["flagged"] = scanner.unapproved_count()
+        if not STANDALONE:
+            c["gguf"] = gguf.active_count()
         dk = _disk_cached()
         c["free"], c["total"] = dk["free"], dk["total"]
         c["usedpct"] = round(100 * (dk["total"] - dk["free"]) / dk["total"]) if dk["total"] else 0
@@ -775,7 +781,118 @@ def _delete_blocked(plan):
 @login_required
 def servers_page():
     items = servers.load()
-    return render_template("servers.html", items=items, seeded=not os.path.exists(servers.PATH), error=servers.error())
+    code = pairing.normalize(request.args.get("code", ""))
+    rep = None
+    rec = pairing.check(code, request.remote_addr or "") if code else None
+    if rec and rec.get("via") == "specs":
+        u = _nas_url()
+        rep = {"code": code, "server": rec["server"], "expires": rec["expires"],
+               "win": f'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm {u}/specs/{code}/report.ps1 | iex"',
+               "linux": f"curl -fsS {u}/specs/{code}/report.sh | bash"}
+    return render_template("servers.html", items=items, seeded=not os.path.exists(servers.PATH), error=servers.error(),
+                           offers=servers.offers, age=servers.report_age_days, stale=servers.STALE_DAYS, reporter=rep)
+
+
+@app.post("/servers/use-reported")
+@login_required
+def servers_use_reported():
+    name = request.form.get("name", "")
+    flash(f"{name} now uses the specs it reported." if servers.use_reported(name) else f"{name} has no report to use.")
+    return redirect(url_for("servers_page"))
+
+
+@app.post("/servers/reporter")
+@login_required
+def servers_reporter():
+    """A one-off "Report this machine's specs" for a machine that doesn't back up to the NAS (no PC helper)."""
+    name = (request.form.get("name") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}", name):
+        flash("Give the machine a name for the Servers page (letters, numbers, spaces, . _ -).")
+        return redirect(url_for("servers_page"))
+    code, _exp = pairing.new_code(via="specs", server=name)
+    return redirect(url_for("servers_page", code=code) + "#reporter")
+
+
+def _specs_rec(code):
+    who = request.remote_addr or ""
+    rec = None if pairing.locked_out(who) else pairing.check(code, who)
+    return rec if rec and rec.get("via") == "specs" and not rec.get("used") else None
+
+
+def _spec_block(path, start, end):
+    """The self-contained "machine specs" block of a PC script, so the one-off reporter runs the same code."""
+    with open(path, encoding="utf-8-sig") as f:
+        text = f.read().replace("\r\n", "\n")
+    a, b = text.index(start), text.index(end)
+    return text[a:b + len(end)]
+
+
+@app.get("/specs/<code>/<name>")
+def specs_script(code, name):
+    rec = _specs_rec(code)
+    if not rec:
+        return Response("This code has expired or was already used. Make a new one on the NAS app's Servers page "
+                        "(Report a machine's specs).\n", status=404, mimetype="text/plain")
+    code = pairing.normalize(code)
+    try:
+        if name == "report.ps1":
+            block = _spec_block(os.path.join(PC_SCRIPTS_DIR, "Get-Models-From-NAS.ps1"), "# >>> machine specs", "# <<< machine specs")
+            body = render_template("report_specs.ps1", nas=_ps_quote(_nas_url()), code=_ps_quote(code),
+                                   server=_ps_quote(rec["server"]), block=block)
+            return Response(body.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8"), mimetype="text/plain")
+        if name == "report.sh":
+            block = _spec_block(os.path.join(PC_SCRIPTS_DIR, "linux", "nas-fetch.sh"), "# >>> machine specs", "# <<< machine specs")
+            body = render_template("report_specs.sh", nas=shlex.quote(_nas_url()), code=shlex.quote(code),
+                                   server=shlex.quote(rec["server"]), block=block)
+            return Response(body, mimetype="text/plain")
+    except (OSError, ValueError):
+        return Response(f"The PC scripts are not on the NAS (PC_SCRIPTS_DIR={PC_SCRIPTS_DIR}).\n", status=500,
+                        mimetype="text/plain")
+    if name in ("Report this machine's specs.cmd", "report-specs.cmd"):
+        u = _nas_url()
+        body = ("@echo off\r\necho Sending this machine's specs to the NAS app (Servers page)...\r\n"
+                f'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm {u}/specs/{code}/report.ps1 | iex"\r\npause\r\n')
+        return Response(body.encode("ascii"), mimetype="application/octet-stream",
+                        headers={"Content-Disposition": 'attachment; filename="Report this machine\'s specs.cmd"'})
+    abort(404)
+
+
+SPECS_MAX_BODY = 64 * 1024      # a machine's specs are well under 2 KB
+
+
+def _small_json(limit):
+    """(the request's JSON object, None) reading at most `limit` bytes, also without a Content-Length;
+    (None, error response) if it is bigger (413) or isn't a JSON object (400)."""
+    if (request.content_length or 0) > limit:
+        return None, (jsonify(error="too much data"), 413)
+    raw = request.stream.read(limit + 1)
+    if len(raw) > limit:
+        return None, (jsonify(error="too much data"), 413)
+    try:
+        body = json.loads(raw.decode("utf-8-sig") or "{}")
+    except (ValueError, UnicodeDecodeError):
+        body = None
+    if not isinstance(body, dict):
+        return None, (jsonify(error="not a JSON object"), 400)
+    return body, None
+
+
+@app.post("/api/specs/<code>")
+def api_specs_report(code):
+    """From the one-off reporter: this machine's specs for the Servers page. Uses the code up."""
+    rec = _specs_rec(code)
+    if not rec:
+        return jsonify(error="This code has expired or was already used. Make a new one on the Servers page."), 404
+    body, bad = _small_json(SPECS_MAX_BODY)
+    if bad:
+        return bad
+    try:
+        result = servers.report(rec["server"], body, by="reporter")
+    except (ValueError, TypeError) as e:
+        return jsonify(error=f"The specs didn't make sense: {e}"), 400
+    pairing.use_up(code)
+    word = {"added": "added to", "updated": "updated on", "same": "already up to date on"}[result]
+    return jsonify(result=result, message=f"{rec['server']} {word} the NAS app's Servers page.")
 
 
 @app.post("/servers/save")
@@ -1390,7 +1507,7 @@ def _join_rec(code):
     if pairing.locked_out(who):
         return None, _join_error("Too many wrong setup codes; wait a minute and try again.", 429)
     rec = pairing.check(code, who)
-    if not rec:
+    if not rec or rec.get("via") == "specs":        # a specs code only reports specs: it can't set up a PC
         return None, _join_error("This setup code has expired or was already used. "
                                  "Make a new one on the PCs page (Add a PC).")
     return rec, None
@@ -1762,6 +1879,28 @@ def api_pc_sends(name):
     return jsonify(items=[{"id": s["id"], "kind": s["kind"], "name": s["name"], "total": s["total"], "status": s["status"],
                            "files": [{"i": i, "dest": f["dest"], "size": f["size"]} for i, f in enumerate(s["files"])]}
                           for s in sends.pending(name)])
+
+
+@app.post("/api/pc/<name>/specs")
+def api_pc_specs(name):
+    """From the PC helper (at start, then once a day): this PC's GPUs, RAM, CPU and OS for the Servers page.
+    A PC set up with the setup command or helper download must send its own secret; one added by hand
+    (no secret on the NAS) is trusted with PULL_TOKEN, like its other helper calls."""
+    bad = _helper_auth()
+    if bad:
+        return bad
+    name = _pc_or_404(name)
+    has_secret = any(p.get("helper_hash") for p in puller.load_cfg()["pcs"] if p["name"] == name)
+    if has_secret and not _pc_secret_ok(name):
+        return jsonify(error="this PC's own secret is missing or wrong"), 403
+    body, bad = _small_json(SPECS_MAX_BODY)
+    if bad:
+        return bad
+    try:
+        result = servers.report(name, body, by="helper")
+    except (ValueError, TypeError) as e:
+        return jsonify(error=f"bad specs: {e}"), 400
+    return jsonify(result=result)
 
 
 SEND_CHUNK = 4 * 1024 * 1024
@@ -2230,7 +2369,7 @@ LOGS = {"repos": lambda: repos.LOG, "installers": lambda: installers.LOG, "check
 
 # ---------- Offline kit ----------
 # this app's Docker image and GitHub repo, for "Ready for a day without internet?"
-APP_IMAGE_FILE = re.sub(r"[^A-Za-z0-9._-]+", "_", os.environ.get("APP_IMAGE", "ai-models-nas-sync:local"))
+APP_IMAGE_FILE = offline._image_stem(os.environ.get("APP_IMAGE", "ai-models-nas-sync:local"))
 APP_REPO = os.environ.get("APP_REPO", "buyu151/model-vault")
 
 
@@ -2538,6 +2677,48 @@ def offline_run():
     elif not storage.ok():
         flash("Not started: " + storage.reason())
     return redirect(url_for("offline_page") + ("#" + ("os" if part == "ubuntu" else part) if parts else ""))
+
+
+@app.post("/offline/docker-pull")
+@login_required
+def offline_docker_pull():
+    """Pull and save: add an image to the pull list and start the Docker part (or take one off the list)."""
+    gone = request.form.get("remove")
+    if gone is not None:
+        try:
+            offline.update_settings(lambda s: s["docker"].update(pull=[x for x in s["docker"]["pull"] if x != gone],
+                                                                 pulled=[x for x in s["docker"]["pulled"] if x != gone]))
+            flash(f"{gone} is off the list. Copies already saved in offline/docker-images are kept.")
+        except ValueError:
+            flash("The Offline kit settings (data/offline.json) couldn't be read. Nothing was changed; fix or remove the file.")
+        return redirect(url_for("offline_page") + "#docker")
+    good, bad = offline.parse_images(request.form.get("image", ""))
+    if bad or not good:
+        flash("Not an image name this can pull: " + (", ".join(bad[:5]) or "nothing typed")
+              + ". Type it as on Docker Hub, e.g. vaultwarden/server, vaultwarden/server:1.34.3 or ghcr.io/kiwix/kiwix-serve:3.7.0."
+              " Only from Docker Hub or " + ", ".join(r for r in dockerpull.REGISTRIES if "docker.io" not in r)
+              + " (PULL_REGISTRIES in .env), and no digests.")
+        return redirect(url_for("offline_page") + "#docker")
+    if not offline.DOCKER_API or not offline.DOCKER_PULL_API:
+        flash("Not set up yet: this needs the docker-proxy and docker-pull containers. Update the app with the usual commands, then try again.")
+        return redirect(url_for("offline_page") + "#docker")
+
+    def add(s):     # pressing Pull and save again pulls it again if Docker no longer has it
+        s["docker"]["pull"] = list(dict.fromkeys(s["docker"]["pull"] + good))[-200:]
+        s["docker"]["pulled"] = [x for x in s["docker"]["pulled"] if x not in good]
+    try:
+        offline.update_settings(add)
+    except ValueError:
+        flash("The Offline kit settings (data/offline.json) couldn't be read. Nothing was changed; fix or remove the file.")
+        return redirect(url_for("offline_page") + "#docker")
+    names = ", ".join(good)
+    if offline.start(["docker"]):
+        flash(f"Pulling {names} and saving it to offline/docker-images. It runs in the background; you can leave this page.")
+    elif offline._state["running"]:
+        flash(f"{names} is on the list. The Offline kit is busy right now: press Get now on this tab when it has finished.")
+    else:
+        flash(f"{names} is on the list, but nothing was started: " + (storage.reason() if not storage.ok() else "press Get now."))
+    return redirect(url_for("offline_page") + "#docker")
 
 
 @app.post("/offline/stop")
@@ -2903,6 +3084,143 @@ def pcs_add_this_pc():
     return redirect(url_for("pcs"))
 
 
+# ---------- Make GGUF (v5.23): Hugging Face copies into GGUFs for LM Studio, done by the gguf-worker container ----------
+def _gguf_pending(rel):
+    """Files of this Hugging Face copy still queued or downloading."""
+    base = os.path.join(MODELS_ROOT, rel) + os.sep
+    return sum(1 for j in jobs.unfinished() if j["dest"].startswith(base))    # failed or stopped shards count too
+
+
+def _gguf_check(name, quants=(), keep_bf16=False):
+    """(info, blockers, worker) for one model."""
+    w = gguf.worker()
+    info = gguf.inspect(name)
+    safety = None
+    if info.get("ok"):
+        safety, _ = _model_safety("hf", name)
+        safety = safety or {"state": "none"}
+    bl = gguf.blockers(info, supported=w.get("supported") if w.get("ok") else None, safety=safety,
+                       pending=_gguf_pending(info["rel"]) if info.get("ok") else 0, quants=quants, keep_bf16=keep_bf16)
+    info["safety"] = safety
+    return info, bl, w
+
+
+@app.get("/gguf")
+@login_required
+def gguf_page():
+    name = (request.args.get("model") or "").strip()
+    ctx = {"models": [], "model": name, "jobs": [], "quants": gguf.QUANTS, "contexts": gguf.CONTEXTS,
+           "standalone": STANDALONE, "info": None, "blockers": [], "rows": [], "servers": [], "fix": None}
+    if STANDALONE:
+        return render_template("gguf.html", **ctx)
+    ctx.update(models=[m["name"] for m in (library.cached() or library.scan(MODELS_ROOT)).get("hf", [])],
+               jobs=gguf.listing())
+    w = gguf.worker()
+    ctx.update(worker=w, fix=None if w["ok"] else gguf.fix_commands(w["why"]), unwritable=gguf.writable(),
+               host_app_dir=gguf.HOST_APP_DIR, host_app_dir_sh=gguf._sh(gguf.HOST_APP_DIR + "/nas"))
+    if name:
+        info, bl, _ = _gguf_check(name, quants=gguf.DEFAULT_QUANTS)
+        ctx.update(info=info, blockers=[b for b in bl if not b.startswith("Tick")])
+        if info.get("ok"):
+            rows, names = gguf.table(info)
+            have = gguf.existing(info)
+            ctx.update(rows=rows, servers=names, have=have, out_name=gguf.out_name(info), free=gguf.free_bytes(),
+                       min_free=gguf.MIN_FREE_GB, bf16=gguf.bf16_bytes(info), mm_made=gguf.has_mmproj(info),
+                       mmproj=0 if gguf.has_mmproj(info) else gguf.mmproj_bytes(info),
+                       rates=gguf.rates(),
+                       picked=[q for q in gguf.DEFAULT_QUANTS if q not in have] or [])
+    return render_template("gguf.html", **ctx)
+
+
+@app.post("/gguf/make")
+@login_required
+def gguf_make():
+    if STANDALONE:
+        abort(404)
+    name = (request.form.get("model") or "").strip()
+    quants = [q for q in request.form.getlist("q") if q in gguf.BPW and q != "BF16"]
+    keep = request.form.get("keep_bf16") == "1"
+    back = redirect(url_for("gguf_page", model=name))
+    info, bl, w = _gguf_check(name, quants=quants, keep_bf16=keep)
+    if bl:
+        flash("Not queued: " + " ".join(bl))
+        return back
+    err = gguf.writable()
+    if err:
+        flash(f"Not queued: the app can't write its Make GGUF folder (data/gguf): {err}. See Help > Make GGUF.")
+        return back
+    replace = request.form.get("replace") == "1"
+    again = gguf.again(info, quants, keep_bf16=keep)
+    if again and not replace:
+        flash(f"Not queued: {', '.join(again)} {'is' if len(again) == 1 else 'are'} already made or queued for this model. "
+              "Untick it, or tick \"Make ticked sizes again\" (the old file is kept beside the new one as .old-<date>).")
+        return back
+    # the vision projector: made once; again only with "Make ticked sizes again"
+    mmproj = request.form.get("text_only") != "1" and bool(info.get("vision")) and (replace or not gguf.has_mmproj(info))
+    need = gguf.space_needed(info, quants, keep, mmproj)
+    free = gguf.free_bytes()
+    if free is not None and free - need < gguf.MIN_FREE_GB * gguf.GIB:
+        flash(f"Not queued: it needs about {need / gguf.GIB:.0f} GB while converting and "
+              f"{free / gguf.GIB:.0f} GB is free ({gguf.MIN_FREE_GB:.0f} GB is always kept free for downloads).")
+        return back
+    job = gguf.submit(info, quants, keep_bf16=keep, mmproj=mmproj, replace=replace)
+    sizes = ", ".join(quants + (["BF16"] if keep else []))
+    flash(f"Queued {name} ({sizes}). It goes to LM_Studio/models/nas-converted/{job['name']}-GGUF/"
+          + ("" if w.get("ok") else ". The converter isn't running yet: it starts once the gguf-worker container is up."))
+    return redirect(url_for("gguf_page") + "#jobs")
+
+
+@app.post("/gguf/cancel")
+@login_required
+def gguf_cancel():
+    if STANDALONE:
+        abort(404)
+    flash("Stopping it: the half-made files are removed; files already in the LM Studio folder are kept." if gguf.cancel(request.form.get("id")) else "Nothing to stop.")
+    return redirect(url_for("gguf_page") + "#jobs")
+
+
+@app.post("/gguf/clear")
+@login_required
+def gguf_clear():
+    if STANDALONE:
+        abort(404)
+    n = gguf.clear_finished()
+    flash(f"Cleared {n} finished job(s). The GGUF files stay in the LM Studio folder.")
+    return redirect(url_for("gguf_page") + "#jobs")
+
+
+@app.get("/gguf/log/<jid>")
+@login_required
+def gguf_log(jid):
+    text = gguf.log_text(jid) if not STANDALONE else None
+    if text is None:
+        abort(404)
+    r = Response(text or "(nothing logged yet)", mimetype="text/plain; charset=utf-8")
+    r.headers["X-Content-Type-Options"] = "nosniff"       # the converter wrote it: never let a browser sniff it as HTML
+    return r
+
+
+@app.get("/api/gguf")
+@login_required
+def api_gguf():
+    if STANDALONE:
+        abort(404)
+    w = gguf.worker()
+    return jsonify(jobs=gguf.listing(), worker={"ok": w["ok"], "why": w["why"], "busy": w.get("busy"),
+                                                "paused": w.get("paused"), "build": w.get("build")})
+
+
+def _gguf_done(jid, st):
+    """A finished job: show the new files in the Library and safety-scan them."""
+    outs = [o for o in st.get("outputs") or [] if isinstance(o, str)
+            and posixpath.normpath(o) == o and o.startswith(gguf.OUT_REL + "/") and "/.gguf-work/" not in o]
+    library.invalidate()
+    if outs:
+        try:
+            scanner.scan_paths(outs)
+        except Exception:
+            traceback.print_exc()
+
 if not SETUP_NEEDED:
     # in-memory "is anything running?" for the heartbeat; never touches the disks
     storage.set_busy(lambda: jobs.downloading() or bool(puller._state["running"]) or integrity._state["running"]
@@ -2926,6 +3244,15 @@ if not SETUP_NEEDED:
     if os.environ.get("SCAN_AUTO", "1") != "0":
         scanner.start_scheduler()     # scans new downloads and PC copies, plus what is due once a day
         quarantine.start()            # looks each quarantined file up on VirusTotal (hash only)
+    if not STANDALONE:
+        try:
+            gguf.ensure_dirs()          # before the gguf-worker container's first start, so it isn't root's
+        except OSError:
+            pass
+        # LM_Studio/models/nas-converted (the one archive folder the worker may write) is made by the watcher once
+        # the archive is connected; nothing is brought in while it isn't
+        if os.environ.get("GGUF_WATCH", "1") != "0":     # tests turn it off and call finish_ready themselves
+            gguf.start_watcher(_gguf_done, paused=storage.paused, connected=storage.connected)
     installers.start_auto()
     repos.start_auto()          # brings the GitHub copies up to date at the set interval
     offline.start_auto()        # the Offline kit's monthly update, only once it is turned on

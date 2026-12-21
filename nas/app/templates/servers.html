@@ -4,7 +4,8 @@
   <h2 style="margin:0">Servers</h2>
   <p class="muted">The PCs and servers that run models. Their GPUs, RAM and SSD space decide the <b>Fits on</b> filter in the Library and on the Hugging Face file list.
   {% if seeded %}These two servers are <b>examples</b>: edit them to match your own machines, or remove them. The list is saved once you change anything.{% endif %}
-  Keep the specs up to date here.</p>
+  Each PC with the Send to PC helper reports its own GPUs, VRAM, RAM, CPU and OS (when the helper starts, then once a day), so a new PC appears here by itself.
+  For a machine that doesn't back up to the NAS, use <a href="#reporter">Report a machine's specs</a> below. Figures you type yourself are never overwritten: if the machine reports something else, its card asks first.</p>
   <p class="muted" style="margin:0">Fit is an estimate from file sizes: a model needs about its size plus 10% and 1.5 GB for the context.
     <b>GPU</b> = fits in one GPU or split across the server's GPUs. <b>GPU + RAM</b> = some layers or experts sit in RAM, so it runs much slower.
     <b>Colibri</b> = too big for VRAM and RAM, but fits on the SSD space for models, so <a href="https://justvugg.github.io/colibri/" target="_blank" rel="noopener">Colibri</a> can stream it from disk, slowly. Long contexts need more.
@@ -17,11 +18,20 @@
     <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="old_name" value="{{ s.name if s else '' }}">
     <h2 style="margin:0 0 8px">{{ s.name if s else 'Add a server' }}{% if s and s.role %} <span class="muted">{{ s.role }}</span>{% endif %}</h2>
     {% if s and s.notes %}<p class="muted" style="margin:0 0 8px">{{ s.notes }}</p>{% endif %}
+    {% if s and s.reported %}{% set d = age(s) %}
+    <p class="muted" style="margin:0 0 8px">Specs reported by the machine itself{% if s.reported.by == 'reporter' %} (one-off report){% endif %},
+      {{ 'today' if d == 0 else ('yesterday' if d == 1 else d ~ ' days ago') }}{% if d is not none and d >= stale %}: <b>old</b>, check they still match{% endif %}.</p>
+    {% elif s %}<p class="muted" style="margin:0 0 8px">Typed in by hand: no report from this machine yet.</p>{% endif %}
+    {% if s %}{% set offer = offers(s) %}{% if offer %}
+    <div class="warn" style="margin:0 0 8px">The machine reports something else than what was typed here:
+      <ul style="margin:4px 0">{% for label, typed, rep in offer %}<li>{{ label }}: <b>{{ rep }}</b> (typed: {{ typed }})</li>{% endfor %}</ul>
+    </div>{% endif %}{% endif %}
     <table>
       <tr><td class="muted" style="width:190px">Name</td><td><input type="text" name="name" value="{{ s.name if s else '' }}" required></td></tr>
       <tr><td class="muted">Role</td><td><input type="text" name="role" value="{{ s.role if s else '' }}" style="width:100%"></td></tr>
       <tr><td class="muted">GPUs (one per line: name, VRAM GB)</td><td><textarea name="gpus" rows="2" style="width:100%" placeholder="RTX 3090, 24">{% if s %}{% for g in s.gpus %}{{ g.name }}, {{ g.vram_gb }}
 {% endfor %}{% endif %}</textarea></td></tr>
+      <tr><td class="muted">VRAM kept free (GB per GPU)</td><td><input type="number" name="vram_free_gb" min="0" max="64" step="0.5" value="{{ s.vram_free_gb if s else '' }}"> <span class="muted">a GPU that also drives a screen loses about 1 GB; reported machines fill this in</span></td></tr>
       <tr><td class="muted">RAM (GB)</td><td><input type="number" name="ram_gb" min="0" step="1" value="{{ s.ram_gb if s else '' }}"></td></tr>
       <tr><td class="muted">SSD space for models (GB)</td><td><input type="number" name="ssd_gb" min="0" step="1" value="{{ s.ssd_gb if s else '' }}"> <span class="muted">for Colibri, which streams weights from a local SSD</span></td></tr>
       <tr><td class="muted">CPU</td><td><input type="text" name="cpu" value="{{ s.cpu if s else '' }}" style="width:100%"></td></tr>
@@ -34,8 +44,29 @@
       {% if s %}<span class="muted">{{ s.gpus|sum(attribute='vram_gb') }} GB VRAM, {{ s.ram_gb }} GB RAM</span>{% endif %}
     </div>
   </form>
+  {% if s and offers(s) %}<form method="post" action="{{ url_for('servers_use_reported') }}" style="margin-top:6px">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><button class="small primary" name="name" value="{{ s.name }}">Use the reported specs</button></form>{% endif %}
   {% if s %}<form method="post" action="{{ url_for('servers_delete') }}" style="margin-top:6px" onsubmit="return confirm('Remove {{ s.name }} from the list? This only changes the list here.')">
     <input type="hidden" name="csrf" value="{{ csrf }}"><button class="small" name="name" value="{{ s.name }}">Remove</button></form>{% endif %}
 </div>
 {% endfor %}
+<div class="card" id="reporter">
+  <h2 style="margin:0 0 8px">Report a machine's specs</h2>
+  <p class="muted" style="margin:0 0 8px">For a server or PC that doesn't back up to the NAS (PCs with the Send to PC helper report by themselves).
+    It sends the machine's GPUs, VRAM, RAM, CPU and OS here once, and installs nothing. The code works once, for 30 minutes.</p>
+  {% if reporter %}
+  <p style="margin:0 0 6px">For <b>{{ reporter.server }}</b>, on that machine:</p>
+  <p class="muted" style="margin:0 0 4px">Windows: download <a href="{{ url_for('specs_script', code=reporter.code, name='report-specs.cmd') }}">Report this machine's specs.cmd</a> and double-click it, or paste this into PowerShell:</p>
+  <pre style="white-space:pre-wrap">{{ reporter.win }}</pre>
+  <p class="muted" style="margin:6px 0 4px">Ubuntu, in a terminal:</p>
+  <pre style="white-space:pre-wrap">{{ reporter.linux }}</pre>
+  <p class="muted" style="margin:6px 0 0">Reload this page once it has run.</p>
+  {% else %}
+  <form method="post" action="{{ url_for('servers_reporter') }}" class="row" style="gap:8px">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="text" name="name" placeholder="Name on this page, e.g. GPU-SERVER" required>
+    <button class="primary">Make a one-off report</button>
+  </form>
+  {% endif %}
+</div>
 {% endblock %}

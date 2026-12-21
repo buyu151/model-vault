@@ -25,6 +25,66 @@ COMFY_DIR=""
 [ -f "$CONF" ] && . "$CONF"
 MODE="${1:-run}"
 
+# >>> machine specs (the NAS app also serves this block as "Report this machine's specs": keep it self-contained)
+machine_specs() {
+  # GPUs with their real VRAM, RAM, CPU and OS as JSON, for the NAS app's Servers page. No root needed.
+  python3 - <<'SPECS'
+import glob, json, os, re, shutil, subprocess
+gpus = []
+smi = shutil.which("nvidia-smi")
+if smi:
+    try:
+        out = subprocess.run([smi, "--query-gpu=name,memory.total,display_active", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=30).stdout
+        for line in out.splitlines():
+            p = [x.strip() for x in line.split(",")]
+            if len(p) >= 2 and p[1][:1].isdigit():
+                gpus.append({"name": p[0], "vram_gb": round(float(p[1]) / 1024, 2), "display": len(p) > 2 and p[2] == "Enabled"})
+    except Exception:
+        pass
+seen = set()
+for f in sorted(glob.glob("/sys/class/drm/card*/device/mem_info_vram_total")):      # AMD (amdgpu driver)
+    dev = os.path.realpath(os.path.dirname(f))
+    if dev in seen:
+        continue
+    seen.add(dev)
+    try:
+        size = int(open(f).read().strip())
+    except (OSError, ValueError):
+        continue
+    name = "AMD GPU"
+    try:
+        desc = subprocess.run(["lspci", "-s", os.path.basename(dev)], capture_output=True, text=True, timeout=10).stdout
+        br = re.findall(r"\[([^\]]+)\]", desc)
+        name = br[-1] if br else (desc.split(": ", 1)[1].strip() if ": " in desc else name)
+    except Exception:
+        pass
+    card = os.path.basename(os.path.dirname(os.path.dirname(f)))
+    shown = any(open(s).read().strip() == "connected" for s in glob.glob(f"/sys/class/drm/{card}-*/status"))
+    gpus.append({"name": name[:60], "vram_gb": round(size / 1024 ** 3, 2), "display": shown})
+ram = 0
+try:
+    ram = int(re.search(r"MemTotal:\s+(\d+)", open("/proc/meminfo").read()).group(1)) / 1024 ** 2
+except Exception:
+    pass
+cpu = ""
+try:
+    cpu = re.search(r"model name\s*:\s*(.+)", open("/proc/cpuinfo").read()).group(1).strip()
+except Exception:
+    pass
+osname = ""
+try:
+    osname = re.search(r'PRETTY_NAME="?([^"\n]+)', open("/etc/os-release").read()).group(1)
+except Exception:
+    pass
+backend = "CUDA" if any("NVIDIA" in g["name"].upper() or "RTX" in g["name"].upper() for g in gpus) else \
+    ("ROCm" if shutil.which("rocm-smi") else "Vulkan") if gpus else ""
+print(json.dumps({"gpus": gpus, "ram_gb": round(ram, 2), "cpu": cpu, "os": osname, "backend": backend}))
+SPECS
+}
+# <<< machine specs
+
+
 save_conf() {
   mkdir -p "$(dirname "$CONF")"
   umask 077
@@ -148,6 +208,22 @@ exec 9>"$LOCK"
 flock -n 9 || exit 0
 
 export NAS_URL PC TOKEN
+
+# this machine's GPUs, RAM, CPU and OS for the NAS app's Servers page: once a day (an hour later if it failed)
+SPECS_STAMP="${XDG_CACHE_HOME:-$HOME/.cache}/ai-models-nas-sync/specs.sent"
+if [ ! -f "$SPECS_STAMP" ] || [ -n "$(find "$SPECS_STAMP" -mmin +1440 2>/dev/null)" ]; then
+  mkdir -p "$(dirname "$SPECS_STAMP")"
+  if machine_specs 2>/dev/null | python3 -c '
+import os, sys, urllib.request
+u = os.environ["NAS_URL"].rstrip("/") + "/api/pc/" + urllib.request.quote(os.environ["PC"].strip().upper()) + "/specs"
+h = {"Authorization": "Bearer " + os.environ["TOKEN"].strip(), "Content-Type": "application/json"}
+urllib.request.urlopen(urllib.request.Request(u, data=sys.stdin.buffer.read(), headers=h), timeout=30)
+' 2>/dev/null; then
+    touch "$SPECS_STAMP"
+  else
+    touch -d '-23 hours' "$SPECS_STAMP" 2>/dev/null || touch "$SPECS_STAMP"
+  fi
+fi
 export LMS_DIR="${LMS_DIR:-$(lms_models)}" OLLAMA_DIR="${OLLAMA_DIR:-$(ollama_models)}" COMFY_DIR="${COMFY_DIR:-$(comfy_models)}"
 exec python3 - <<'PY'
 import json, os, sys, time, urllib.error, urllib.request

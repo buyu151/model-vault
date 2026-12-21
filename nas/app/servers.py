@@ -22,7 +22,7 @@ PATH = os.path.join(DATA_DIR, "servers.json")
 GIB = 1024 ** 3
 LEVELS = {3: "GPU", 2: "GPU + RAM", 1: "Colibri", 0: "Too big"}
 SHORT = {3: "GPU", 2: "+RAM", 1: "Colibri", 0: "no"}
-_lock = threading.Lock()
+_lock = threading.RLock()     # re-entrant: load() takes it too, inside report/upsert/delete
 
 # Examples shown until you save your own servers on the Servers page.
 SEED = [
@@ -107,10 +107,164 @@ def _clean(s):
     for g in s.get("gpus") or []:
         if isinstance(g, dict) and _num(g.get("vram_gb") or 0, 0, 1024) > 0:
             gpus.append({"name": str(g.get("name") or "GPU")[:60], "vram_gb": _num(g.get("vram_gb"), 0, 1024)})
-    return {"name": str(s.get("name") or "").strip()[:40], "role": str(s.get("role") or "")[:80],
-            "cpu": str(s.get("cpu") or "")[:80], "ram_gb": _num(s.get("ram_gb") or 0, 0, 16384),
-            "gpus": gpus, "ssd_gb": _num(s.get("ssd_gb") or 0, 0, 1000000), "os": str(s.get("os") or "")[:80],
-            "backend": str(s.get("backend") or "")[:40], "notes": str(s.get("notes") or "")[:300]}
+    out = {"name": str(s.get("name") or "").strip()[:40], "role": str(s.get("role") or "")[:80],
+           "cpu": str(s.get("cpu") or "")[:80], "ram_gb": _num(s.get("ram_gb") or 0, 0, 16384),
+           "gpus": gpus, "ssd_gb": _num(s.get("ssd_gb") or 0, 0, 1000000), "os": str(s.get("os") or "")[:80],
+           "backend": str(s.get("backend") or "")[:40], "notes": str(s.get("notes") or "")[:300],
+           "vram_free_gb": _num(s.get("vram_free_gb") or 0, 0, 64)}
+    # Which spec fields were typed on the Servers page (a report never overwrites those; it offers instead).
+    # Missing = an entry from before v5.22: everything in it counts as typed.
+    typed = s.get("typed")
+    if isinstance(typed, list):
+        out["typed"] = [f for f in SPEC_FIELDS if f in typed]
+    rep = s.get("reported")
+    if isinstance(rep, dict) and isinstance(rep.get("specs"), dict):
+        try:
+            out["reported"] = {"at": float(rep.get("at") or 0), "by": str(rep.get("by") or "")[:20],
+                               "specs": clean_specs(rep["specs"])}
+        except (ValueError, TypeError):
+            pass
+    return out
+
+
+# ---------- specs the machines report themselves (v5.22) ----------
+SPEC_FIELDS = ("gpus", "ram_gb", "cpu", "os", "backend", "vram_free_gb")
+SPEC_LABELS = {"gpus": "GPUs", "ram_gb": "RAM", "cpu": "CPU", "os": "OS", "backend": "GPU backend",
+               "vram_free_gb": "VRAM kept free"}
+STALE_DAYS = 60
+
+
+def _gb(v, hi):
+    """GB as reported (from MiB or bytes): whole GB when it is within 0.35 of one (a 24 GB card says 23.9)."""
+    x = float(v)
+    if not 0 <= x <= hi:
+        raise ValueError(f"Out of range: {v}")
+    r = round(x)
+    return int(r) if abs(x - r) <= 0.35 else round(x, 1)
+
+
+def clean_specs(d):
+    """A machine's own report -> the Servers fields (raises ValueError on nonsense)."""
+    if not isinstance(d, dict):
+        raise ValueError("specs must be an object")
+    gpus = []
+    for g in (d.get("gpus") or [])[:16]:
+        if not isinstance(g, dict):
+            continue
+        v = _gb(g.get("vram_gb") or 0, 1024)
+        if v >= 2:              # integrated graphics with a little shared memory don't run models
+            gpus.append({"name": str(g.get("name") or "GPU").strip()[:60] or "GPU", "vram_gb": v})
+    free = d.get("vram_free_gb")
+    if free is None:
+        free = 1 if any((g or {}).get("display") for g in (d.get("gpus") or []) if isinstance(g, dict)) else 0.5
+        free = free if gpus else 0
+    ram = float(d.get("ram_gb") or 0)
+    if not 0 <= ram <= 16384:
+        raise ValueError(f"Out of range: {ram}")
+    up = -(-ram // 4) * 4          # the OS reports a little less than what is fitted (64 GB shows as 62.7 on Linux)
+    ram = int(up) if ram >= 4 and up - ram <= up * 0.06 else _gb(ram, 16384)
+    return {"gpus": gpus, "ram_gb": ram, "cpu": str(d.get("cpu") or "").strip()[:80],
+            "os": str(d.get("os") or "").strip()[:80], "backend": str(d.get("backend") or "").strip()[:40],
+            "vram_free_gb": _num(free, 0, 64)}
+
+
+def _empty(v):
+    return v in (None, "", 0, [])
+
+
+def _blank(v):
+    """Nothing typed at all (a 0 that was typed is a value)."""
+    return v is None or v == "" or v == []
+
+
+def _typed(s):
+    t = s.get("typed")
+    return list(SPEC_FIELDS) if t is None else list(t)
+
+
+def report(name, specs, by="helper"):
+    """A machine sent its own specs. A new name is added to the list; for a known one, fields that were not
+    typed by hand (or are still empty) take the reported value, the rest stay as typed and are offered on the
+    page. Returns "added", "updated" or "same". A list that was never saved (the starting list) is saved now."""
+    spec = clean_specs(specs)
+    rep = {"at": time.time(), "by": by, "specs": spec}
+    with _lock:
+        saved = os.path.exists(PATH)
+        items = load()
+        if not saved:       # the starting list: keep real entries, drop examples meant to be edited or removed
+            items = [x for x in items if not str(x.get("role") or "").startswith("Example")]
+        s = find(items, name)
+        if s is None:
+            new = _clean(dict(spec, name=name, typed=[], reported=rep))
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}", new["name"]):
+                raise ValueError("Bad machine name")
+            items.append(new)
+            _save(items)
+            return "added"
+        legacy = not isinstance(s.get("typed"), list)
+        typed = _typed(s)
+        prev = (s.get("reported") or {}).get("specs") or {}
+        changed = False
+        for f in SPEC_FIELDS:
+            if f in typed and not (_blank(s.get(f)) or legacy and s.get(f) == 0):
+                continue        # typed by hand (a typed 0 counts: e.g. "keep no VRAM free"); only an empty one fills
+            if _empty(spec[f]) and not _empty(s.get(f)):
+                # the machine couldn't read this one this time (nvidia-smi broken after a driver update, say):
+                # keep what is there, and keep offering the last real reading
+                if not _empty(prev.get(f)):
+                    spec[f] = prev[f]
+                continue
+            if s.get(f) != spec[f]:
+                s[f] = spec[f]
+                changed = True
+            if f in typed:
+                typed.remove(f)
+        s["typed"], s["reported"] = typed, rep
+        _save(items)
+        return "updated" if changed else "same"
+
+
+def offers(s):
+    """[(label, typed text, reported text)] where the machine reports something else than what was typed."""
+    rep = (s.get("reported") or {}).get("specs")
+    if not rep:
+        return []
+    out = []
+    for f in _typed(s):
+        if _empty(rep.get(f)) or rep.get(f) == s.get(f):
+            continue
+        out.append((SPEC_LABELS[f], spec_text(f, s.get(f)), spec_text(f, rep.get(f))))
+    return out
+
+
+def spec_text(f, v):
+    if f == "gpus":
+        return ", ".join(f"{g['name']} {g['vram_gb']:g} GB" for g in v or []) or "none"
+    if f in ("ram_gb", "vram_free_gb"):
+        return f"{v or 0:g} GB"
+    return v or "(empty)"
+
+
+def use_reported(name):
+    """Take every reported value over what was typed (the "Use it" button). True if the entry exists."""
+    with _lock:
+        items = load()
+        s = next((x for x in items if x["name"] == name), None)
+        rep = (s or {}).get("reported", {}).get("specs")
+        if not s or not rep:
+            return False
+        for f in SPEC_FIELDS:
+            if not _empty(rep.get(f)):
+                s[f] = rep[f]
+        s["typed"] = []
+        _save(items)
+        return True
+
+
+def report_age_days(s):
+    at = (s.get("reported") or {}).get("at")
+    return None if not at else max(0, int((time.time() - at) // 86400))
+
 
 
 def parse_gpus(text):
@@ -130,14 +284,21 @@ def parse_gpus(text):
 def upsert(old_name, form):
     s = _clean({"name": form.get("name"), "role": form.get("role"), "cpu": form.get("cpu"),
                 "ram_gb": form.get("ram_gb"), "gpus": parse_gpus(form.get("gpus")), "ssd_gb": form.get("ssd_gb"),
-                "os": form.get("os"), "backend": form.get("backend"), "notes": form.get("notes")})
+                "os": form.get("os"), "backend": form.get("backend"), "notes": form.get("notes"),
+                "vram_free_gb": form.get("vram_free_gb")})
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}", s["name"]):
         raise ValueError("Give the server a name (letters, numbers, spaces, . _ -).")
-    items = load()
     with _lock:
+        items = load()
         if any(x["name"].lower() == s["name"].lower() and x["name"] != old_name for x in items):
             raise ValueError(f"There is already a server called {s['name']}.")
         i = next((n for n, x in enumerate(items) if x["name"] == old_name), None) if old_name else None
+        prev = items[i] if i is not None else None
+        rep = (prev or {}).get("reported")
+        if rep:
+            # typed = what differs from the machine's own report (a field left as reported keeps following it)
+            s["reported"] = rep
+            s["typed"] = [f for f in SPEC_FIELDS if s.get(f) != rep["specs"].get(f)]
         if i is None:
             items.append(s)
         else:
@@ -147,15 +308,21 @@ def upsert(old_name, form):
 
 
 def delete(name):
-    items = load()
     with _lock:
+        items = load()
         _save([x for x in items if x["name"] != name])
 
 
 # ---------- fit ----------
+def usable_vram(server):
+    """Each GPU's VRAM less what the machine keeps free (a GPU driving a screen loses about 1 GB)."""
+    free = float(server.get("vram_free_gb") or 0)
+    return [max(0.0, float(g["vram_gb"]) - free) for g in server.get("gpus") or []]
+
+
 def fit(size, server):
     """Rank 0-3 (see LEVELS) for weights of `size` bytes on `server`. None when the server has no specs."""
-    vram = [float(g["vram_gb"]) for g in server.get("gpus") or []]
+    vram = usable_vram(server)
     ram = float(server.get("ram_gb") or 0)
     if not vram and not ram:
         return None
@@ -175,7 +342,7 @@ def label(rank, size, server):
     if rank is None:
         return "No specs"
     if rank == 3:
-        vram = [float(g["vram_gb"]) for g in server.get("gpus") or []]
+        vram = usable_vram(server)
         if size / GIB * 1.1 + 1.5 > max(vram) and len(vram) > 1:
             return f"GPU (split over {len(vram)})"
     return LEVELS[rank]

@@ -16,7 +16,10 @@ services:
       CLAMAV_ADDRESS: clamav:3310       # the ClamAV container below (Library > Safety); remove to scan without ClamAV
       CLAMAV_MODELS_PATH: /models       # where ClamAV sees the archive: it reads files itself, no temporary copies
       DOCKER_API: http://docker-proxy:2375   # Offline kit > Docker images, through the read-only proxy below
-    networks: [default, dockerapi]   # default: LAN and ClamAV; dockerapi: the docker-proxy below
+      DOCKER_PULL_API: http://docker-pull:2375   # Offline kit > Pull and save, through the pull-only proxy below
+      HOST_MODELS_DIR: ${MODELS_DIR}    # for the commands Make GGUF shows when its converter isn't running
+      HOST_APP_DIR: ${HOST_APP_DIR:-}   # the same: the folder you cloned the app into (set it in .env)
+    networks: [default, dockerapi]   # default: LAN and ClamAV; dockerapi: docker-proxy and docker-pull below
     ports:
       - "${BIND_ADDRESS:-0.0.0.0}:${APP_PORT:-3104}:8080"
     volumes:
@@ -85,6 +88,89 @@ services:
     labels:
       com.centurylinklabs.watchtower.enable: "false"
 
+  # Offline kit > Pull and save: pulls a public image the NAS doesn't have yet, so the read-only docker-proxy
+  # above can save it. It holds the Docker socket, so it is this app's own tiny proxy (app/dockerpull.py, standard
+  # library only) that lets through exactly one kind of request: "pull <name>:<tag>" from Docker Hub or a registry
+  # on its list (PULL_REGISTRIES; never an IP, localhost or a port: Docker pulls from the NAS's own network), and
+  # only when the NAS doesn't have <name>:<tag> yet (so it can never change the image another project runs). No import from
+  # a file, no registry login, no delete, tag, push, load or build, nothing about containers. One pull at a time.
+  # Not published on the LAN, no way out of its network (Docker itself does the download): only the app reaches it.
+  docker-pull:
+    image: ai-models-nas-sync:local   # the app's own image (built by the app service above), never pulled
+    pull_policy: never
+    container_name: ai-models-nas-sync-docker-pull
+    restart: unless-stopped
+    user: "0:0"                     # to open the Docker socket (root-owned); no capabilities, read-only
+    command: ["python", "-u", "-B", "dockerpull.py"]
+    environment:
+      TZ: ${TZ:-UTC}
+      PULL_REGISTRIES: ${PULL_REGISTRIES:-}   # the same list the app reads from .env (empty: the built-in list)
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks: [dockerapi]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+    pids_limit: 32
+    healthcheck:
+      disable: true                 # the image's healthcheck is the app's (port 8080), not this proxy's
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+
+  # Make GGUF: llama.cpp's converter, waiting for jobs from the app's Make GGUF page. It sits idle (a sleeping
+  # Python loop, a few MB of RAM) until asked. While converting it runs at the lowest CPU and disk priority, freezes
+  # when you Pause everything or the NAS gets swamped, and can't reach any network. It reads the archive read-only
+  # and, since it runs code that can come with a model, writes only to its work folder (nas-converted/.gguf-work)
+  # and its outbox (data/gguf/out); the app's requests (data/gguf/in) are read-only here, and the app itself checks
+  # and copies the finished files in. Run `sudo sh prepare-dirs.sh` first so Docker doesn't make those as root.
+  # `compose up` pulls and starts it with the rest (the app itself can't create containers). Not needed? Run
+  # `compose stop gguf-worker` after each update (an update replaces this file, so an edit here wouldn't last); it idles at a few
+  # MB and writes nothing anyway.
+  gguf-worker:
+    # pinned: a converter changes what it writes, so move to a newer llama.cpp on purpose (GGUF_IMAGE in .env).
+    # Pinned by tag, not digest, so a copy saved by the Offline kit loads back under the same name with no internet.
+    # (full-b13499 = index sha256:e4889c621bd14346c6c6dec31a30d6e6134d335d0bdbb5aa376741cab253537a, about 1 GB)
+    image: ${GGUF_IMAGE:-ghcr.io/ggml-org/llama.cpp:full-b13499}
+    container_name: ai-models-nas-sync-gguf
+    restart: unless-stopped
+    user: "${APP_UID:-1000}:${APP_GID:-100}"
+    entrypoint: ["python3", "-u", "-B", "/worker/gguf_worker.py"]
+    init: true                      # reaps the converter's child processes
+    environment:
+      TZ: ${TZ:-UTC}
+      GGUF_THREADS: ${GGUF_CPUS:-0}           # 0 = half the machine's cores
+      GGUF_MIN_FREE_GB: ${GGUF_MIN_FREE_GB:-50}
+      NAS_BUSY_CHECK: ${NAS_BUSY_CHECK:-1}
+      GGUF_MEM_LIMIT: ${GGUF_MEM_LIMIT:-8g}     # only to name it in the "ran out of memory" message
+      GGUF_KILL_STRAYS: "1"                    # after each tool, kill anything model code left running in here
+      GGUF_CLEAN_TMP: "1"                      # and empty its /tmp before each job
+    network_mode: none              # no network at all: model folders can carry Python the converter may run
+    volumes:
+      - ${MODELS_DIR:?Set MODELS_DIR in .env to your models folder on the NAS}:/models:ro   # the archive, read-only
+      # the one archive folder it may write: its half-made files (the app moves finished ones into nas-converted)
+      - ${MODELS_DIR}/LM_Studio/models/nas-converted/.gguf-work:/models/LM_Studio/models/nas-converted/.gguf-work
+      - ./data/gguf/in:/gguf/in:ro                         # jobs, Cancel and Pause everything from the app
+      - ./data/gguf/out:/gguf/out                          # progress, logs and its heartbeat, for the app
+      - ./app:/worker:ro                                   # gguf_worker.py + nasload.py (updates with the app)
+    read_only: true
+    tmpfs:
+      - /tmp:size=2g                # the converter's scratch space (tokenizer files, Python caches)
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${GGUF_MEM_LIMIT:-8g}    # converting reads the weights in pieces, so 8 GB is usually enough; a model
+                                        # that needs more fails with "ran out of memory": raise GGUF_MEM_LIMIT in .env
+    pids_limit: 1024                    # model code can't fork-bomb the NAS (llama.cpp's threads fit easily)
+    oom_score_adj: 1000                 # if the NAS itself runs out of memory, the converter goes first, never the app
+    stop_grace_period: 30s              # a running tool gets 15 s to stop; a stop is then never taken for a crash
+    memswap_limit: ${GGUF_MEM_LIMIT:-8g}  # the same: no swap on top, so a model too big fails fast instead of
+                                        # thrashing swap on the hard drives
+    cpus: ${GGUF_CPUS:-0}               # 0 = no cap (Docker refuses a cap above the machine's core count)
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+
 networks:
   dockerapi:
-    internal: true                  # the app <-> docker-proxy link: nothing else on it, no way out
+    internal: true                  # the app <-> docker-proxy and docker-pull link: nothing else on it, no way out

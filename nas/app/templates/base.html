@@ -13,6 +13,7 @@
  'browse': ('Downloads', 'Pick the files you want from this model.'),
  'pcs': ('PCs', 'Pull models from your PCs every day, and send models back to them.'),
  'library_page': ('Library', 'Everything in the archive, checked for missing files, bad checksums, duplicates and malware.'),
+ 'gguf_page': ('Make GGUF', 'Turn a Hugging Face copy into GGUF files that LM Studio can load, made here on the NAS.'),
  'servers_page': ('Servers', 'Your AI machines, so the Library can show which models fit on which one.'),
  'installers_page': ('Installers', 'Every version of the AI apps you use, ready to reinstall offline.'),
  'repos_page': ('Repos', 'Mirrors of the GitHub projects you rely on, with their releases.'),
@@ -32,6 +33,7 @@
   <div class="nvhead">Archive</div>
   <a class="nv {{ 'on' if ep in ('downloads','browse') }}" href="{{ url_for('downloads') }}">{{ icon('download') }}<span>Downloads</span>{% if navc.queue %}<em>{{ navc.queue }}</em>{% endif %}</a>
   <a class="nv {{ 'on' if ep == 'library_page' }}" href="{{ url_for('library_page') }}">{{ icon('library') }}<span>Library</span>{% if navc.models %}<em>{{ navc.models }}</em>{% endif %}{% if navc.flagged %}<i class="dot" title="{{ navc.flagged }} safety findings to look at"></i>{% endif %}</a>
+  <a class="nv {{ 'on' if ep == 'gguf_page' }}" href="{{ url_for('gguf_page') }}">{{ icon('convert') }}<span>Make GGUF</span>{% if navc.gguf %}<em>{{ navc.gguf }}</em>{% endif %}</a>
   <a class="nv {{ 'on' if ep in ('pcs','send_page') }}" href="{{ url_for('pcs') }}">{{ icon('pc') }}<span>PCs</span>{% if navc.pcs %}<em>{{ navc.pcs }}</em>{% endif %}</a>
   <a class="nv {{ 'on' if ep == 'servers_page' }}" href="{{ url_for('servers_page') }}">{{ icon('server') }}<span>Servers</span>{% if navc.servers %}<em>{{ navc.servers }}</em>{% endif %}</a>
   <div class="nvhead">Rebuild kit</div>

@@ -105,6 +105,7 @@ Then start it:
 
 ```bash
 sudo chown "$(id -u):$(id -g)" data && chmod 750 data
+sudo sh prepare-dirs.sh      # folders the containers write to (data/gguf, LM_Studio/models/nas-converted), owned by APP_UID:APP_GID
 sudo docker compose -f compose.nas.yaml up -d --build
 sleep 30; sudo docker compose -f compose.nas.yaml ps; curl -s http://localhost:3104/healthz; echo
 ```
@@ -298,7 +299,8 @@ cd ~/model-vault
 sudo cp -a nas/data "../model-vault-data-backup-$(date +%Y%m%d-%H%M%S)"
 ls -1d ../model-vault-data-backup-* | sort | head -n -5 | xargs -r sudo rm -rf
 git pull --ff-only
-cd nas && sudo docker compose -f compose.nas.yaml up -d --build
+cd nas && sudo sh prepare-dirs.sh && sudo docker compose -f compose.nas.yaml up -d --build
+sudo docker compose -f compose.nas.yaml restart gguf-worker      # it runs the app's own gguf_worker.py: reload it
 sleep 30; sudo docker compose -f compose.nas.yaml ps; curl -s http://localhost:3104/healthz; echo
 ```
 
@@ -651,7 +653,14 @@ The **Installers** page keeps the app installers on the NAS, for Windows and Ubu
 
 ### 9.8 Servers and "Fits on"
 
-The **Servers** page lists the PCs and servers that run models: GPUs (name and VRAM), RAM, SSD space for models, CPU, OS and GPU backend. It starts with two **examples** (GPU-SERVER and DESKTOP): edit them to match your own machines, or remove them. Edit any server and press **Save**, add one with **Add a server** at the bottom, or **Remove** it. The list is saved in `nas/data/servers.json`.
+The **Servers** page lists the PCs and servers that run models: GPUs (name and VRAM), RAM, SSD space for models, CPU, OS, GPU backend and the VRAM each GPU keeps free. It starts with two **examples** (GPU-SERVER and DESKTOP): edit them to match your own machines, or remove them; they go away by themselves once a machine reports its own specs. Edit any server and press **Save**, add one with **Add a server** at the bottom, or **Remove** it. The list is saved in `nas/data/servers.json`.
+
+**Machines report their own specs (v5.22).** The Send to PC helper on each PC (Windows and Ubuntu) sends the PC's GPUs with their real VRAM, RAM, CPU and OS when it starts and then once a day, so a new PC appears on the Servers page by itself. On Windows it reads NVIDIA cards with `nvidia-smi` and AMD/Intel cards from the driver's registry entry; on Ubuntu `nvidia-smi` and `/sys/class/drm` (amdgpu). No admin rights are needed. A PC set up with the setup command or the PC helper download signs its report with its own secret; reinstall the helper on older PCs ("Set up again" on the PC's card) to get the reporting part.
+
+- **VRAM kept free**: a GPU that also drives a screen loses about 1 GB, so a reported machine gets 1 GB (0.5 GB when no screen is attached) taken off each GPU for **Fits on** and **Fit on <PC>**. You can change it.
+- **What you typed wins.** A figure typed on the page is never overwritten. If the machine reports something else (say, a new GPU), its card lists the difference and offers **Use the reported specs**. Fields you never changed keep following the reports. Entries from before v5.22 count as typed, except fields that were empty, which a report fills in.
+- **Old reports**: each card says when the machine last reported; after 60 days it says the specs may be old.
+- **A machine that doesn't back up to the NAS** (a server that only runs models): **Report a machine's specs** at the bottom of the page. Type the name it should have here and press **Make a one-off report**; the page shows a PowerShell line and a `.cmd` download for Windows and a terminal line for Ubuntu. Run one on that machine: it sends the specs once and installs nothing. The code works once, for 30 minutes, and can't be used to set up a PC.
 
 GPUs are written one per line, name then VRAM in GB, for example `RTX 3090, 24`.
 
@@ -761,7 +770,7 @@ The **Offline kit** page keeps what you'd need to set your AI machines up again 
 | Operating systems | Ubuntu ISOs (newest point release of each version you list), checked against `SHA256SUMS`. Folders for the Windows ISO and NAS firmware, which you download by hand | `offline\os` |
 | CUDA and cuDNN | NVIDIA's offline archives for Windows and Linux, each checked against NVIDIA's SHA-256, with `HOW-TO-INSTALL.txt` | `offline\nvidia` |
 | Python packages | Wheels for Linux and Windows (Python 3.12 to start): PyTorch with CUDA, ComfyUI's requirements, vLLM, Unsloth, everyday tools and any you add. Install with `pip install --no-index --find-links <folder> <package>` | `offline\python-wheels` |
-| Docker images | Every image the NAS's Docker has, saved with `docker save` (through the read-only `docker-proxy` container). Restore with `gunzip -c <file> \| docker load` | `offline\docker-images` |
+| Docker images | Every image the NAS's Docker has, saved with `docker save` (through the read-only `docker-proxy` container), plus any public image you type under **Pull and save** (pulled through the pull-only `docker-pull` container, only if the NAS doesn't have it yet). Restore with `gunzip -c <file> \| docker load` | `offline\docker-images` |
 | VS Code | Your extensions as `.vsix` (paste `code --list-extensions`) | `offline\vscode\extensions` |
 | ComfyUI nodes | Adds custom node repos to the Repos page in one go | `GitHub\<owner>\<name>.git` |
 | Starter models | Queues Whisper large v3, Kokoro, BGE-M3 and Qwen3 4B GGUF (about 15 GB) on Downloads | the usual model folders |
@@ -774,7 +783,7 @@ The **Offline kit** page keeps what you'd need to set your AI machines up again 
 - **Windows 11 ISO**: Microsoft only gives it to a browser, so download it from microsoft.com/software-download/windows11 (or with Rufus's Download button) into `offline\os\windows`. Do it again once or twice a year. Rufus is on the Installers page; when you write the USB stick, tick its options to remove the online Microsoft account requirement and create a local account, so setup works with no network.
 - **Drivers**: put each PC's network, Wi-Fi and chipset drivers in `offline\drivers\<PC>`. A fresh Windows without its network driver can't download anything else.
 - **ComfyUI**: keep the **portable** version (Installers › ComfyUI); it brings its own Python and PyTorch, while Comfy Desktop downloads PyTorch on its first start.
-- **This app**: its image is among the saved Docker images. With no internet, load it and start it without building: `docker compose -f compose.nas.yaml up -d --no-build --pull never` (see `offline/docker-images/HOW-TO-RESTORE.txt`).
+- **This app**: its image is among the saved Docker images. With no internet, load it, run `sudo sh prepare-dirs.sh` in the app's `nas` folder, and start it without building: `docker compose -f compose.nas.yaml up -d --no-build --pull never` (see `offline/docker-images/HOW-TO-RESTORE.txt`). If the kit has no llama.cpp image (saved before Make GGUF), add `ai-models-nas-sync clamav docker-proxy docker-pull` to that line to start everything but the converter.
 - **Ready for a day without internet?** at the top of the page lists what is kept and what is still missing, each with a link to fix it.
 
 To rebuild a PC from all this, see the app's Help page, **Rebuild with no internet**.
@@ -803,6 +812,19 @@ How it behaves:
 - **Safety**: a `.model-mirror.json` file at the top of the copy makes sure it only ever writes to the folder it was set up in. If it's missing (a different share, an emptied folder), the run stops and writes nothing until you press **Use this folder**.
 - Instead of an SMB address, a folder of the second NAS mounted on this NAS (UGOS Remote Mount) can be mounted into the app under `/mirror` (see the comment in `compose.nas.yaml`) and given as `/mirror/<name>`. The app refuses a `/mirror` folder that is on this NAS's own disk (an unmounted share).
 - Log: `nas/data/logs/mirror.log`, with **Copy log** on the page.
+
+### 9.14 Make GGUF: turn a Hugging Face copy into files for LM Studio
+
+LM Studio loads GGUF files, but the archive keeps the original Hugging Face weights (safetensors). **Make GGUF** (in the sidebar, or the **Make GGUF** button on a **Library › Hugging Face copies** row) converts one on the NAS with llama.cpp, and leaves the original untouched.
+
+1. **Pick the model** and press **Check this model**. The page shows its type, size, whether it has vision, and its safety-scan result. It only converts models the safety scan passed, that have finished downloading, and whose type this llama.cpp knows.
+2. **Pick the sizes.** Each row shows the file size, the memory it needs at **8K** and **32K** of context (context is a setting when you load the model in LM Studio, so both are shown), and for each machine on **Servers**: **GPU**, **GPU + experts in RAM** (MoE models: the shared part on the GPU, the experts in system RAM), **GPU + RAM**, or **Too big**. **Q4_K_M** is ticked by default. Tick **BF16** to keep the full-precision file as well (otherwise it is removed at the end). A size already made shows **made** and is refused unless you also tick **Make ticked sizes again**; the old file is then kept beside the new one as `.old-<date>` for you to delete. A vision model also gets its vision projector (`mmproj-...-F16.gguf`) unless you tick **Text only**.
+3. The line under the table says how much space the work needs (the BF16 in between plus every size) and about how long it takes on this NAS (the estimate learns from the jobs it has done). **Make GGUF** queues it.
+4. The **Jobs** list shows each step with a progress bar. **Cancel** stops it and removes the half-made files; **Log** shows everything llama.cpp printed.
+
+The files go to `LM_Studio/models/nas-converted/<model>-GGUF/`, with the model's licence and `gguf-source.json` (where it came from, the llama.cpp version). The Library shows them under **LM Studio**, they are safety-scanned by themselves, and **Send to PC** sends them like any other LM Studio model.
+
+The converting is done by the **gguf-worker** container, which `docker compose up` installs and starts with the app (no network, archive read-only except its own work folder `nas-converted/.gguf-work`, at most 1024 processes, lowest priority, frozen during **Pause everything**; the app itself checks the finished files and copies them into place as new files). If a big model fails with "ran out of memory", raise `GGUF_MEM_LIMIT` in `.env`. If it isn't running, the page shows the commands to start it, with and without internet (from the copy the Offline kit saved). Details: `nas/DEPLOY-NAS.md`, "Make GGUF". Not available when the app runs on a PC or laptop (Part 10).
 
 ## Part 10: Run on a PC or laptop (no NAS)
 
@@ -880,6 +902,7 @@ New Python packages are installed by themselves at the next start, and your sett
 
 - **Duplicates** are found on every system. Sharing their space (reflinks) needs a Btrfs or XFS drive on Linux. On Windows and macOS the Library only lists the duplicates.
 - **Safety scan**: the model checks run, but there is no ClamAV unless you run one yourself and set `CLAMAV_ADDRESS=host:3310`.
+- **Make GGUF** needs Docker (its converter is a separate locked-down container), so it isn't available here. The page says how to convert by hand with llama.cpp.
 - **The PC app** (`AI-Models-NAS-Sync GUI.cmd`) and **Send models to this PC** are still meant for the NAS setup. On a single computer, copy models back out of the archive folder, or point LM Studio at it.
 
 ## Optional extras

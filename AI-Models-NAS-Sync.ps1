@@ -886,7 +886,8 @@ if ($BackupLMStudio) {
         $lmsModels = Get-LmsModelsDir
         Write-Log "[LM Studio] models folder: $lmsModels"
         $dstMachine = Join-Path $MachineDir 'LM_Studio'
-        Invoke-Sync $lmsModels (Join-Path $NasRoot 'LM_Studio\models') 'LM Studio models'
+        # nas-converted holds GGUFs the NAS made itself: a PC's copy of them never goes back over them
+        Invoke-Sync $lmsModels (Join-Path $NasRoot 'LM_Studio\models') 'LM Studio models' @((Join-Path $lmsModels 'nas-converted'))
         Invoke-Sync (Join-Path $LmsHome 'extensions')     (Join-Path $dstMachine 'extensions')     'LM Studio runtimes'
         Invoke-Sync (Join-Path $LmsHome 'hub')            (Join-Path $dstMachine 'hub')            'LM Studio hub metadata'
         Invoke-Sync (Join-Path $LmsHome 'config-presets') (Join-Path $dstMachine 'config-presets') 'LM Studio config presets'

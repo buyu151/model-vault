@@ -91,8 +91,8 @@ def _lms_files(pub, mod):
     out = []
     for fp in _walk(d):
         n = os.path.basename(fp)
-        if n in ("HF_FILES.json", "MODEL_CARD.md"):
-            continue     # NAS-side notes, not part of the model
+        if n in ("HF_FILES.json", "MODEL_CARD.md", "gguf-source.json") or ".gguf.old-" in n:
+            continue     # NAS-side notes and older GGUFs Make GGUF kept aside, not part of the model
         out.append({"src": _rel(fp), "dest": f"{pub}/{mod}/" + os.path.relpath(fp, d).replace(os.sep, "/"),
                     "size": os.path.getsize(fp)})
     return out

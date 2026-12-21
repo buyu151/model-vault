@@ -155,6 +155,7 @@ os.environ["INSTALLERS_AUTO"] = "0"
 os.environ["INSTALLERS_MIN_FREE_GB"] = "0"
 os.environ["INTEGRITY_AUTO"] = "0"
 os.environ["SCAN_AUTO"] = "0"
+os.environ["GGUF_WATCH"] = "0"
 
 
 # ---------- a fake ClamAV daemon (clamd's TCP protocol: VERSION and INSTREAM) ----------
@@ -330,6 +331,12 @@ def test_pull_from_pc_folder(c):
     os.makedirs(os.path.join(oll, "manifests", "registry.ollama.ai", "library", "llama3"))
     open(os.path.join(lms, "m.gguf"), "wb").write(b"g" * 5000)
     open(os.path.join(lms, "m.gguf.part"), "wb").write(b"skip me")
+    # a Make GGUF file the PC got with Send to PC never comes back over the NAS's own (newer) one
+    os.makedirs(os.path.join(pc, "lms", "nas-converted", "x-GGUF"))
+    open(os.path.join(pc, "lms", "nas-converted", "x-GGUF", "x-Q4_K_M.gguf"), "wb").write(b"old" * 2000)
+    nas_conv = os.path.join(M, "LM_Studio", "models", "nas-converted", "x-GGUF")
+    os.makedirs(nas_conv, exist_ok=True)
+    open(os.path.join(nas_conv, "x-Q4_K_M.gguf"), "wb").write(b"new made again")
     open(os.path.join(oll, "blobs", "sha256-" + "a" * 64), "wb").write(b"b" * 300)
     open(os.path.join(oll, "blobs", "sha256-" + "c" * 64), "wb").write(b"{}")
     open(os.path.join(oll, "manifests", "registry.ollama.ai", "library", "llama3", "8b"), "w").write(
@@ -346,6 +353,8 @@ def test_pull_from_pc_folder(c):
     assert cfg["pcs"][0]["name"] == "TESTPC"
     assert puller.run(["TESTPC"])
     assert open(os.path.join(M, "LM_Studio", "models", "pub", "m", "m.gguf"), "rb").read() == b"g" * 5000
+    assert open(os.path.join(nas_conv, "x-Q4_K_M.gguf"), "rb").read() == b"new made again"
+    shutil.rmtree(os.path.dirname(nas_conv))
     assert not os.path.exists(os.path.join(M, "LM_Studio", "models", "pub", "m", "m.gguf.part"))
     assert os.path.exists(os.path.join(M, "Ollama", "models", "blobs", "sha256-" + "a" * 64))
     mdir = os.path.join(M, "Ollama", "models", "manifests", "registry.ollama.ai", "library", "llama3")
@@ -566,7 +575,8 @@ def test_cancel_deletes_partial_but_keeps_finished_files(c, monkeypatch):
     r = c.post(f"/jobs/{jid}/discard", data={"csrf": c.token}, follow_redirects=True)
     assert b"Cancelling" in r.data
     wait_for(lambda: not slow())
-    assert not os.path.exists(dest + ".part") and not os.path.exists(dest)
+    wait_for(lambda: not os.path.exists(dest + ".part"))    # the entry goes a moment before its .part does
+    assert not os.path.exists(dest)
     # 2) cancel a stopped job: its .part is deleted (and the freed size reported)
     c.post("/queue", data={"csrf": c.token, "repo": "acme/slow", "target": "hf", "file": ["slow.gguf"]})
     wait_for(lambda: any(j["status"] == "running" and j["done"] > 0 for j in slow()))
@@ -885,8 +895,16 @@ def test_linux_helper_fetches_and_resumes(c):
         assert r.returncode == 0, r.stdout + r.stderr
         assert "Done: acme/sendme" in r.stdout and "Done: tiny:1b" in r.stdout
         _check_pc(pc)
+        # it also reported this machine's specs to the Servers page (once a day: a stamp file says when)
+        import servers
+        s = servers.find(servers.load(), "SENDPC")
+        assert s and s["reported"]["by"] == "helper" and s["ram_gb"] > 0
+        assert os.path.exists(os.path.join(home, ".cache", "ai-models-nas-sync", "specs.sent"))
     finally:
         srv.shutdown()
+        import servers
+        if os.path.exists(servers.PATH):
+            os.remove(servers.PATH)          # later tests expect the starting list
 
 
 @pytest.mark.skipif(not os.path.exists(os.environ.get("PWSH", "/tmp/pwsh/pwsh")), reason="PowerShell not installed")
@@ -5417,6 +5435,261 @@ def test_offline_docker_images(monkeypatch, c):
         srv.shutdown()
 
 
+def test_offline_parse_image():
+    import offline
+    assert offline.parse_image("vaultwarden/server") == "vaultwarden/server:latest"
+    assert offline.parse_image(" vaultwarden/server:1.34.3 ") == "vaultwarden/server:1.34.3"
+    assert offline.parse_image("https://hub.docker.com/r/vaultwarden/server") == "vaultwarden/server:latest"
+    assert offline.parse_image("hub.docker.com/_/nginx") == "nginx:latest"
+    assert offline.parse_image("ghcr.io/kiwix/kiwix-serve:3.7.0") == "ghcr.io/kiwix/kiwix-serve:3.7.0"
+    assert offline.parse_image("lscr.io/linuxserver/plex") == "lscr.io/linuxserver/plex:latest"
+    # written the way Docker names it, so it matches the NAS's own image list
+    assert offline.parse_image("library/nginx") == "nginx:latest"
+    assert offline.parse_image("docker.io/library/nginx:1.27") == "nginx:1.27"
+    assert offline.parse_image("docker.io/vaultwarden/server") == "vaultwarden/server:latest"
+    for bad in ("", "Vaultwarden/Server", "nginx@sha256:" + "a" * 64, "a b", "../x", "x:", "x:-bad", "x;rm", "alp\nine",
+                # Docker pulls from the NAS's own network: never the NAS itself, the LAN or an unknown registry
+                "localhost/x", "localhost:5000/x", "127.0.0.1:2375/x", "127.0.0.1/x", "192.168.1.10:5000/x",
+                "registry.local:5000/team/app:v1", "evil.example.com/x", "ghcr.io:443/x", "registry-1.docker.io/x",
+                "[::1]:5000/x", "nginx:１"):
+        assert offline.parse_image(bad) is None, bad
+    assert offline.parse_images("nginx, bad@x vaultwarden/server nginx") == (["nginx:latest", "vaultwarden/server:latest"], ["bad@x"])
+    assert offline._canon("docker.io/library/nginx:latest") == "nginx:latest"
+    assert offline._canon("docker.io/vaultwarden/server:latest") == "vaultwarden/server:latest"
+    assert offline._canon("library/nginx:latest") == "nginx:latest"
+    assert offline._canon("registry-1.docker.io/x:1") == "registry-1.docker.io/x:1"
+    # file names: unchanged without "_", never shared between two images with one
+    assert offline._image_stem("ai-models-nas-sync:local") == "ai-models-nas-sync_local"
+    assert offline._image_stem("ghcr.io/ggml-org/llama.cpp:full-b13499") == "ghcr.io_ggml-org_llama.cpp_full-b13499"
+    a, b = offline._image_stem("x/y_z:t"), offline._image_stem("x/y:z_t")
+    assert a != b and a.startswith("x_y_z_t-h") and b.startswith("x_y_z_t-h")
+    c1, c2 = offline._image_stem("a/b:c-h" + a[-8:]), offline._image_stem("a_b:c")    # passes for a hashed name
+    assert c1 != c2 and offline._image_stem("host:5000/a:b") != offline._image_stem("host/5000/a:b")
+    # Make GGUF's offline restore commands look for the file the kit saves
+    import gguf
+    old = gguf.IMAGE
+    try:
+        gguf.IMAGE = "someone/llama_cpp:full"
+        cmds = "\n".join(sum((v for v in (gguf.fix_commands("x") or {}).values() if isinstance(v, list)), []))
+        assert offline._image_stem("someone/llama_cpp:full") + "__*.tar.gz" in cmds
+    finally:
+        gguf.IMAGE = old
+    # registry list entries that could point at the NAS or the LAN are never used
+    import dockerpull
+    assert [h for h in ("ghcr.io", "my.registry.example.com") if dockerpull._public_host(h)] == ["ghcr.io", "my.registry.example.com"]
+    assert not [h for h in ("localhost", "127.0.0.1", "10.0.0.5", "nas", "nas.local", "box.lan", "x.home", "a.internal",
+                            "ghcr.io:443", "") if dockerpull._public_host(h)]
+    # a list entry stays in the settings even if the registry list no longer has its registry
+    assert offline.parse_image("example.com/a/b:1") is None and offline.parse_image("example.com/a/b:1", True) == "example.com/a/b:1"
+
+
+def test_dockerpull_proxy_allows_only_new_pulls(tmp_path):
+    """The pull-only proxy: only GET /_ping and POST /images/create?fromImage&tag for an image Docker doesn't have."""
+    import socketserver
+    import requests as rq
+    import dockerpull
+    from http.server import BaseHTTPRequestHandler
+    have = {"nginx:latest"}
+    seen = []
+
+    class FakeDocker(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, body, ctype="application/json"):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            seen.append(("GET", self.path, dict(self.headers)))
+            if self.path == "/_ping":
+                return self._send(200, b"OK", "text/plain")
+            m = re.match(r"^/images/(.+)/json$", self.path)
+            from urllib.parse import unquote
+            if m and unquote(m.group(1)) in have:
+                return self._send(200, b"{}")
+            self._send(404, b'{"message":"no such image"}')
+
+        def do_POST(self):
+            seen.append(("POST", self.path, dict(self.headers)))
+            self._send(200, b'{"status":"Pulling from x"}\n{"status":"Downloading","id":"l1","progressDetail":{"current":5,"total":10}}\n')
+
+    sock = str(tmp_path / "docker.sock")
+
+    class S(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+
+        def get_request(self):
+            req, _ = super().get_request()
+            return req, ("local", 0)
+    fake_d = S(sock, FakeDocker)
+    threading.Thread(target=fake_d.serve_forever, daemon=True).start()
+    old = dockerpull.SOCKET
+    dockerpull.SOCKET = sock
+    import http.server as hs
+    px = hs.ThreadingHTTPServer(("127.0.0.1", 18783), dockerpull.Handler)
+    threading.Thread(target=px.serve_forever, daemon=True).start()
+    B = "http://127.0.0.1:18783"
+    try:
+        assert rq.get(B + "/_ping").text == "OK"
+        assert rq.get(B + "/v1.47/_ping").status_code == 200
+        r = rq.post(B + "/images/create?fromImage=vaultwarden%2Fserver&tag=latest", headers={"X-Registry-Auth": "secret"})
+        assert r.status_code == 200 and "Downloading" in r.text
+        post = [x for x in seen if x[0] == "POST"]
+        assert post[-1][1] == "/images/create?fromImage=vaultwarden%2Fserver&tag=latest"
+        assert "X-Registry-Auth" not in post[-1][2]
+        n = len(post)
+        # already on the NAS: refused, Docker is never asked to pull
+        assert rq.post(B + "/images/create?fromImage=nginx&tag=latest").status_code == 409
+        # everything else is refused before Docker sees it
+        for method, path in [("GET", "/images/json"), ("GET", "/containers/json"), ("GET", "/images/x/get"),
+                             ("POST", "/images/create?fromSrc=-&repo=nginx&tag=latest"),
+                             ("POST", "/images/create?fromImage=evil&tag=latest&fromSrc=-"),
+                             ("POST", "/images/create?fromImage=evil"),
+                             ("POST", "/images/create?fromImage=evil%40sha256%3Aabc&tag=x"),
+                             ("POST", "/images/create?fromImage=evil&tag=latest&tag=x"),
+                             ("POST", "/images/create?fromImage=Evil&tag=latest"),
+                             ("POST", "/images/load"), ("POST", "/images/nginx/tag?repo=x&tag=y"),
+                             ("POST", "/build"), ("POST", "/containers/create"), ("DELETE", "/images/nginx"),
+                             ("PUT", "/images/create?fromImage=evil&tag=latest"),
+                             ("POST", "/images/create?fromImage=localhost%3A8080%2Fx&tag=latest"),
+                             ("POST", "/images/create?fromImage=127.0.0.1%3A2375%2Fx&tag=latest"),
+                             ("POST", "/images/create?fromImage=192.168.1.5%2Fx&tag=latest"),
+                             ("POST", "/images/create?fromImage=evil.example.com%2Fx&tag=latest"),
+                             ("POST", "/images/create?fromImage=alpine%0a&tag=latest"),
+                             ("POST", "/images/create?fromImage=alpine&tag=latest%0a"),
+                             ("POST", "/v1.47/x/images/create?fromImage=evil&tag=latest")]:
+            assert rq.request(method, B + path).status_code == 403, (method, path)
+        assert rq.post(B + "/images/create?fromImage=evil&tag=latest", data=b"body").status_code == 403
+        assert rq.post(B + "/images/create?fromImage=evil&tag=latest", headers={"Content-Length": "abc"}).status_code == 403
+        # more than 8 connections at once: a clean 503, no crash
+        import socket as so
+        held = [so.create_connection(("127.0.0.1", 18783)) for _ in range(8)]
+        try:
+            time.sleep(0.3)
+            r9 = rq.get(B + "/_ping", timeout=5)
+            assert r9.status_code == 503
+        finally:
+            for h in held:
+                h.close()
+        time.sleep(0.3)
+        assert rq.get(B + "/_ping").status_code == 200
+        # an allowed registry gets through
+        assert rq.post(B + "/images/create?fromImage=ghcr.io%2Fkiwix%2Fkiwix-serve&tag=3.7.0").status_code == 200
+        n += 1
+        assert len([x for x in seen if x[0] == "POST"]) == n
+    finally:
+        px.shutdown()
+        fake_d.shutdown()
+        dockerpull.SOCKET = old
+
+
+def test_offline_docker_pull_and_save(monkeypatch, c):
+    import gzip as gz
+    import offline
+    images = {"app:local": ("sha256:" + "a" * 64, b"TAR-app" * 100)}
+    pulls = []
+    app2 = Flask("fakedockerpull")
+
+    @app2.get("/images/json")
+    def ims():
+        return [{"Id": i, "RepoTags": [t], "Size": len(b)} for t, (i, b) in images.items()]
+
+    @app2.get("/images/<path:name>/get")
+    def get(name):
+        return Response(images[name][1])
+
+    @app2.post("/images/create")
+    def create():
+        ref = request.args["fromImage"] + ":" + request.args["tag"]
+        pulls.append(ref)
+        if request.args["fromImage"] == "nosuch/image":
+            return Response('{"status":"Pulling"}\n{"error":"manifest unknown"}\n')
+        if request.args["fromImage"] == "cut/off" and pulls.count(ref) == 1:     # Docker restarted mid-pull
+            return Response('{"status":"Pulling from cut/off"}\n'
+                            '{"status":"Downloading","id":"l1","progressDetail":{"current":5,"total":100}}\n')
+        images[ref] = ("sha256:" + ("e" if "vault" in ref else "f") * 64, b"TAR-vw" * 100)
+        return Response('{"status":"Pulling from vaultwarden/server"}\n'
+                        '{"status":"Downloading","id":"l1","progressDetail":{"current":50,"total":100}}\n'
+                        '{"status":"Pull complete","id":"l1"}\n'
+                        '{"status":"Status: Downloaded newer image for ' + ref + '"}\n')
+    srv = make_server("127.0.0.1", 18775, app2, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(offline, "DOCKER_API", "http://127.0.0.1:18775")
+        monkeypatch.setattr(offline, "DOCKER_PULL_API", "http://127.0.0.1:18775")
+        monkeypatch.setattr(offline, "MIN_FREE", 0)
+        cfg = offline.settings()
+        cfg["docker"]["skip"] = ["vaultwarden/*"]       # what you asked for is saved anyway
+        offline.save_settings(cfg)
+        assert "Pull and save" in c.get("/offline").get_data(as_text=True)
+        r = c.post("/offline/docker-pull", data={"csrf": c.token, "image": "not an image!"}, follow_redirects=True)
+        assert "Not an image name" in r.get_data(as_text=True) and offline.settings()["docker"]["pull"] == []
+        r = c.post("/offline/docker-pull", data={"csrf": c.token, "image": "https://hub.docker.com/r/vaultwarden/server"},
+                   follow_redirects=True)
+        assert "Pulling vaultwarden/server:latest" in r.get_data(as_text=True)
+        wait_for(lambda: not offline._state["running"], timeout=30)
+        assert pulls == ["vaultwarden/server:latest"]
+        d = os.path.join(M, "offline", "docker-images")
+        f = os.path.join(d, "vaultwarden_server_latest__eeeeeeeeeeee.tar.gz")
+        assert gz.open(f).read() == b"TAR-vw" * 100
+        assert "vaultwarden/server:latest" in open(os.path.join(d, "image-list.txt")).read()
+        assert "pulled onto the NAS" in "\n".join(offline.LOG.lines())
+        html = c.get("/offline").get_data(as_text=True)
+        assert "vaultwarden/server:latest" in html and "Take off the list" in html
+        assert offline.summary()["pulls"] == [{"ref": "vaultwarden/server:latest", "saved": True, "pulled": True}]
+        # an image that was already on the NAS counts as pulled: a later docker rmi doesn't bring it back
+        images["already/there:1"] = ("sha256:" + "9" * 64, b"TAR-there" * 10)
+        c.post("/offline/docker-pull", data={"csrf": c.token, "image": "already/there:1"})
+        wait_for(lambda: not offline._state["running"], timeout=30)
+        assert "already/there:1" not in pulls and "already/there:1" in offline.settings()["docker"]["pulled"]
+        c.post("/offline/docker-pull", data={"csrf": c.token, "remove": "already/there:1"})
+        del images["already/there:1"]
+        # on the NAS now: the next run doesn't pull it again
+        assert offline.start(["docker"])
+        wait_for(lambda: not offline._state["running"], timeout=30)
+        assert pulls == ["vaultwarden/server:latest"]
+        # removed from Docker (docker rmi): the next run doesn't pull it back...
+        del images["vaultwarden/server:latest"]
+        assert offline.start(["docker"])
+        wait_for(lambda: not offline._state["running"], timeout=30)
+        assert pulls == ["vaultwarden/server:latest"] and os.path.isfile(f)
+        # ...until you press Pull and save for it again
+        c.post("/offline/docker-pull", data={"csrf": c.token, "image": "vaultwarden/server"})
+        wait_for(lambda: not offline._state["running"], timeout=30)
+        assert pulls == ["vaultwarden/server:latest"] * 2
+        # a pull that fails is logged, the rest carries on
+        c.post("/offline/docker-pull", data={"csrf": c.token, "image": "nosuch/image:1"})
+        wait_for(lambda: not offline._state["running"], timeout=30)
+        assert "nosuch/image:1: pull failed: manifest unknown" in "\n".join(offline.LOG.lines())
+        # a pull cut off halfway isn't taken as done: the next run pulls it again
+        c.post("/offline/docker-pull", data={"csrf": c.token, "image": "cut/off:1"})
+        wait_for(lambda: not offline._state["running"], timeout=30)
+        assert "cut/off:1: the pull didn't finish" in "\n".join(offline.LOG.lines())
+        assert "cut/off:1" not in offline.settings()["docker"]["pulled"]
+        assert offline.start(["docker"])
+        wait_for(lambda: not offline._state["running"], timeout=30)
+        assert pulls.count("cut/off:1") == 2 and "cut/off:1" in offline.settings()["docker"]["pulled"]
+        assert any(n.startswith("cut_off_1__ffffffffffff") for n in os.listdir(d))
+        c.post("/offline/docker-pull", data={"csrf": c.token, "remove": "cut/off:1"})
+        # taking it off the list keeps the saved copy
+        c.post("/offline/docker-pull", data={"csrf": c.token, "remove": "vaultwarden/server:latest"})
+        assert offline.settings()["docker"]["pull"] == ["nosuch/image:1"]
+        assert os.path.isfile(f)
+        # without the pull proxy the box says how to set it up
+        monkeypatch.setattr(offline, "DOCKER_PULL_API", "")
+        assert "docker-pull</b> container" in c.get("/offline").get_data(as_text=True)
+    finally:
+        srv.shutdown()
+        cfg = offline.settings()
+        cfg["docker"] = {"skip": [], "pull": []}
+        offline.save_settings(cfg)
+
+
 # ---------- Mirror to a second NAS ----------
 def _mirror_setup(monkeypatch, name):
     import mirror
@@ -5847,3 +6120,947 @@ def test_offline_kiwix_renamed_book_and_near_names(monkeypatch):
         assert offline.LOG.lines()[-1].endswith("(there is: wiktionary_en_all_nopic)")
     finally:
         offline.update_settings(lambda s: s.update(books=keep))
+
+
+def test_servers_report_their_own_specs(c, monkeypatch):
+    import servers
+    had = os.path.exists(servers.PATH)
+    saved = open(servers.PATH).read() if had else None
+    try:
+        if had:
+            os.remove(servers.PATH)
+        # cleaning: VRAM from MiB rounds to whole GB, iGPUs with a little shared memory drop out, RAM snaps up
+        sp = servers.clean_specs({"gpus": [{"name": "RTX 3090", "vram_gb": 23.99, "display": True},
+                                           {"name": "Radeon Graphics", "vram_gb": 0.5}],
+                                  "ram_gb": 62.7, "cpu": "Ryzen", "os": "Ubuntu 24.04", "backend": "CUDA"})
+        assert sp["gpus"] == [{"name": "RTX 3090", "vram_gb": 24}] and sp["ram_gb"] == 64 and sp["vram_free_gb"] == 1
+        assert servers.clean_specs({"gpus": [{"name": "RX 9070", "vram_gb": 15.98}], "ram_gb": 31.3})["vram_free_gb"] == 0.5
+        with pytest.raises(ValueError):
+            servers.clean_specs({"ram_gb": -5})
+
+        # a PC's helper reports: PCs with their own secret must send it; a PC added by hand uses PULL_TOKEN
+        with puller.edit_cfg() as cfg:
+            cfg["pcs"] = [p for p in cfg["pcs"] if p["name"] not in ("SPECPC", "HANDSPEC")]
+            cfg["pcs"].append({"name": "SPECPC", "enabled": False, "sources": {},
+                               "helper_hash": hashlib.sha256(b"sekret").hexdigest()})
+            cfg["pcs"].append({"name": "HANDSPEC", "enabled": False, "sources": {}})
+        cl = main.app.test_client()
+        body = {"gpus": [{"name": "NVIDIA GeForce RTX 5090", "vram_gb": 31.84, "display": True}], "ram_gb": 127.8,
+                "cpu": "AMD Ryzen 9 9950X", "os": "Windows 11 Pro (build 26200)", "backend": "CUDA"}
+        assert cl.post("/api/pc/SPECPC/specs", json=body).status_code == 401
+        assert cl.post("/api/pc/SPECPC/specs", json=body, headers={"Authorization": "Bearer tok123"}).status_code == 403
+        r = cl.post("/api/pc/SPECPC/specs", json=body, headers={"Authorization": "Bearer tok123", "X-PC-Secret": "sekret"})
+        assert r.get_json() == {"result": "added"}
+        items = servers.load()
+        assert "GPU-SERVER" not in [s["name"] for s in items]  # the starting examples are dropped once a machine reports
+        s = servers.find(items, "SPECPC")
+        assert s["gpus"] == [{"name": "NVIDIA GeForce RTX 5090", "vram_gb": 32}] and s["ram_gb"] == 128
+        assert s["vram_free_gb"] == 1 and s["typed"] == [] and s["reported"]["by"] == "helper"
+        assert servers.usable_vram(s) == [31.0]
+        r = cl.post("/api/pc/SPECPC/specs", json=body, headers={"Authorization": "Bearer tok123", "X-PC-Secret": "sekret"})
+        assert r.get_json() == {"result": "same"}
+        r = cl.post("/api/pc/HANDSPEC/specs", json={"gpus": [], "ram_gb": 16}, headers={"Authorization": "Bearer tok123"})
+        assert r.get_json() == {"result": "added"}
+        assert cl.post("/api/pc/NOSUCHPC/specs", json=body, headers={"Authorization": "Bearer tok123"}).status_code == 404
+
+        # typed by hand: never overwritten, offered instead; untouched fields keep following the reports
+        c.post("/servers/save", data={"csrf": c.token, "old_name": "SPECPC", "name": "SPECPC", "gpus": "RTX 5090, 32",
+                                      "ram_gb": "96", "cpu": "AMD Ryzen 9 9950X", "os": "Windows 11 Pro (build 26200)",
+                                      "backend": "CUDA", "vram_free_gb": "1", "role": "Big box"})
+        s = servers.find(servers.load(), "SPECPC")
+        assert sorted(s["typed"]) == ["gpus", "ram_gb"] and s["role"] == "Big box"
+        body2 = dict(body, cpu="AMD Ryzen 9 9950X3D")
+        cl.post("/api/pc/SPECPC/specs", json=body2, headers={"Authorization": "Bearer tok123", "X-PC-Secret": "sekret"})
+        s = servers.find(servers.load(), "SPECPC")
+        assert s["ram_gb"] == 96 and s["cpu"] == "AMD Ryzen 9 9950X3D"
+        labels = [o[0] for o in servers.offers(s)]
+        assert labels == ["GPUs", "RAM"]
+        page = c.get("/servers").get_data(as_text=True)
+        assert "reports something else" in page and "Use the reported specs" in page and "today" in page
+        c.post("/servers/use-reported", data={"csrf": c.token, "name": "SPECPC"})
+        s = servers.find(servers.load(), "SPECPC")
+        assert s["ram_gb"] == 128 and s["gpus"][0]["vram_gb"] == 32 and not servers.offers(s)
+
+        # an entry from before v5.22 (no "typed"): a report fills only what is empty
+        items = servers.load()
+        items.append({"name": "OLDBOX", "role": "", "cpu": "typed cpu", "ram_gb": 0, "gpus": [], "ssd_gb": 100,
+                      "os": "", "backend": "", "notes": ""})
+        with servers._lock:
+            servers._save([servers._clean(x) for x in items])
+        assert servers.report("OLDBOX", {"gpus": [{"name": "RTX 3060", "vram_gb": 12}], "ram_gb": 32, "cpu": "other"}) == "updated"
+        s = servers.find(servers.load(), "OLDBOX")
+        assert s["cpu"] == "typed cpu" and s["ram_gb"] == 32 and s["gpus"][0]["vram_gb"] == 12 and s["ssd_gb"] == 100
+        assert [o[0] for o in servers.offers(s)] == ["CPU"]
+
+        # a reading that comes back empty (nvidia-smi broken after a driver update) never wipes the GPUs
+        hdr = {"Authorization": "Bearer tok123", "X-PC-Secret": "sekret"}
+        assert cl.post("/api/pc/SPECPC/specs", json=dict(body2, gpus=[]), headers=hdr).get_json() == {"result": "same"}
+        s = servers.find(servers.load(), "SPECPC")
+        assert s["gpus"][0]["vram_gb"] == 32 and s["reported"]["specs"]["gpus"][0]["vram_gb"] == 32
+        # a typed 0 is a value: "keep no VRAM free" stays when the machine reports 1 GB
+        c.post("/servers/save", data={"csrf": c.token, "old_name": "SPECPC", "name": "SPECPC", "gpus": "NVIDIA GeForce RTX 5090, 32",
+                                      "ram_gb": "128", "cpu": "AMD Ryzen 9 9950X3D", "os": "Windows 11 Pro (build 26200)",
+                                      "backend": "CUDA", "vram_free_gb": "0", "role": "Big box"})
+        assert servers.find(servers.load(), "SPECPC")["typed"] == ["vram_free_gb"]
+        cl.post("/api/pc/SPECPC/specs", json=body2, headers=hdr)
+        s = servers.find(servers.load(), "SPECPC")
+        assert s["vram_free_gb"] == 0 and [o[0] for o in servers.offers(s)] == ["VRAM kept free"]
+        # the specs routes read at most 64 KB, with or without a Content-Length, and want a JSON object
+        big = b'{"cpu": "' + b"x" * (70 * 1024) + b'"}'
+        assert cl.post("/api/pc/SPECPC/specs", data=big, headers=dict(hdr, **{"Content-Type": "application/json"})).status_code == 413
+        assert cl.post("/api/pc/SPECPC/specs", data=b"[1, 2]", headers=hdr).status_code == 400
+        assert cl.post("/api/pc/SPECPC/specs", data=b"\xef\xbb\xbf" + json.dumps(body2).encode(), headers=hdr).get_json() == {"result": "same"}
+
+        # one-off reporter for a machine without the helper: a code made on the page, used once
+        r = c.post("/servers/reporter", data={"csrf": c.token, "name": "ROCI2"})
+        code = re.search(r"code=([A-Z0-9]+)", r.headers["Location"]).group(1)
+        page = c.get(f"/servers?code={code}").get_data(as_text=True)
+        assert f"/specs/{code}/report.ps1 | iex" in page and f"/specs/{code}/report.sh | bash" in page
+        ps = cl.get(f"/specs/{code}/report.ps1").get_data(as_text=True)
+        assert "function Get-MachineSpecs" in ps and f"'{code}'" in ps and "'ROCI2'" in ps and "\r\n" in ps
+        sh = cl.get(f"/specs/{code}/report.sh").get_data(as_text=True)
+        assert "machine_specs()" in sh and f"CODE={code}" in sh and "SERVER=ROCI2" in sh
+        assert cl.get(f"/specs/{code}/report-specs.cmd").status_code == 200
+        assert cl.post(f"/api/join/{code}/smb").status_code == 404          # a specs code can't set up a PC
+        r = cl.post(f"/api/specs/{code}", json={"gpus": [{"name": "AMD Radeon RX 9070 XT", "vram_gb": 15.92}], "ram_gb": 31.9})
+        assert r.status_code == 200 and "ROCI2 added to" in r.get_json()["message"]
+        assert cl.post(f"/api/specs/{code}", json={"ram_gb": 8}).status_code == 404     # used up
+        assert cl.get(f"/specs/{code}/report.ps1").status_code == 404
+        s = servers.find(servers.load(), "ROCI2")
+        assert s["gpus"] == [{"name": "AMD Radeon RX 9070 XT", "vram_gb": 16}] and s["reported"]["by"] == "reporter"
+
+        # the PC scripts carry the same self-contained block the reporter serves
+        root = os.path.join(os.path.dirname(__file__), "..", "..")
+        assert "# <<< machine specs" in open(os.path.join(root, "Get-Models-From-NAS.ps1"), encoding="utf-8-sig").read()
+        assert "# <<< machine specs" in open(os.path.join(root, "linux", "nas-fetch.sh")).read()
+    finally:
+        with puller.edit_cfg() as cfg:
+            cfg["pcs"] = [p for p in cfg["pcs"] if p["name"] not in ("SPECPC", "HANDSPEC")]
+        if had:
+            open(servers.PATH, "w").write(saved)
+        elif os.path.exists(servers.PATH):
+            os.remove(servers.PATH)
+
+
+# ---------- Make GGUF (v5.23) ----------
+def _st_file(path, tensors):
+    """A real safetensors file: header + zero bytes. tensors = {name: (dtype, shape)}."""
+    hdr, off = {}, 0
+    for n, (dt, shape) in tensors.items():
+        size = {"BF16": 2, "F32": 4, "F8_E4M3": 1}[dt]
+        for d in shape:
+            size *= d
+        hdr[n] = {"dtype": dt, "shape": list(shape), "data_offsets": [off, off + size]}
+        off += size
+    raw = json.dumps(hdr).encode()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(len(raw).to_bytes(8, "little") + raw + b"\0" * off)
+
+
+def _gguf_model(name="acme/tiny-vl", moe=False):
+    import gguf
+    folder = os.path.join(gguf.MODELS_ROOT, "HuggingFace", name)
+    shutil.rmtree(folder, ignore_errors=True)
+    t = {"model.embed_tokens.weight": ("BF16", (64, 16)),
+         "model.layers.0.self_attn.q_proj.weight": ("BF16", (16, 16)),
+         "model.layers.0.mlp.down_proj.weight": ("BF16", (16, 32))}
+    if moe:
+        t["model.layers.0.mlp.experts.0.down_proj.weight"] = ("BF16", (16, 512))
+        t["model.layers.0.mlp.experts.1.down_proj.weight"] = ("BF16", (16, 512))
+    _st_file(os.path.join(folder, "model-00001-of-00002.safetensors"), t)
+    _st_file(os.path.join(folder, "model-00002-of-00002.safetensors"),
+                 {"vision_tower.blocks.0.attn.weight": ("BF16", (8, 8)), "lm_head.weight": ("BF16", (64, 16))})
+    cfg = {"architectures": ["Qwen3VLForConditionalGeneration"], "vision_config": {"depth": 1},
+           "text_config": {"num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2,
+                           "hidden_size": 16, "head_dim": 4, "sliding_window": 1024,
+                           "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention"]}}
+    with open(os.path.join(folder, "config.json"), "w") as f:
+        json.dump(cfg, f)
+    with open(os.path.join(folder, "LICENSE"), "w") as f:
+        f.write("Apache-2.0\n")
+    return folder
+
+
+def test_gguf_inspect_and_memory_table():
+    import gguf
+    _gguf_model()
+    info = gguf.inspect("acme/tiny-vl")
+    assert info["ok"] and info["arch"] == "Qwen3VLForConditionalGeneration" and info["vision"]
+    assert info["params"] == 64 * 16 + 16 * 16 + 16 * 32 + 64 * 16 and info["vision_params"] == 64
+    assert info["dtype"] == "BF16" and not info["moe"]
+    # KV: 2 full + 2 sliding layers, 2 KV heads x 4 dims x (K and V) x 2 bytes = 32 bytes per layer per token
+    assert (info["kv_full"], info["kv_slide"], info["window"]) == (64, 64, 1024)
+    assert gguf.kv_gb(info, 8192) == (64 * 8192 + 64 * 1024) / gguf.GIB
+    rows, names = gguf.table(info, [{"name": "BOX", "gpus": [{"name": "RTX 3090", "vram_gb": 24}], "ram_gb": 64}])
+    assert names == ["BOX"] and [r["q"] for r in rows][-1] == "BF16"
+    assert rows[0]["fits"][0]["by_ctx"][0] == {"rank": 3, "label": "GPU"}
+    # bigger (pretend) models: MoE experts can go to RAM; too big is too big
+    big = dict(info, params=120e9, experts=110e9, moe=True, vision=False, kv_full=0, kv_slide=0)
+    box = {"name": "BOX", "gpus": [{"name": "RTX 3090", "vram_gb": 24}], "ram_gb": 128}
+    assert gguf.verdict(big, "Q4_K_M", 8192, box) == (2, "GPU + experts in RAM")
+    assert gguf.verdict(big, "Q8_0", 8192, dict(box, ram_gb=32))[1] == "Too big"
+    two = {"name": "TWO", "gpus": [{"name": "A", "vram_gb": 24}, {"name": "B", "vram_gb": 24}], "ram_gb": 64}
+    assert gguf.verdict(dict(info, params=40e9), "Q4_K_M", 8192, two) == (3, "GPU (split over 2)")
+    assert gguf.verdict(info, "Q4_K_M", 8192, {"name": "X", "gpus": []}) == (None, "No specs")
+    # blockers: unknown type, not scanned, still downloading, .bin only, not a model
+    bl = gguf.blockers(info, supported=["LlamaForCausalLM"], safety={"state": "none"}, pending=2, quants=["Q4_K_M"])
+    assert len(bl) == 3 and "doesn't know the model type" in bl[0] and "safety-scanned" in bl[1] and "2 file(s)" in bl[2]
+    assert gguf.blockers(info, supported=["Qwen3VLForConditionalGeneration"], safety={"state": "ok"}, quants=["Q4_K_M"]) == []
+    binonly = os.path.join(gguf.MODELS_ROOT, "HuggingFace", "acme", "old-bin")
+    os.makedirs(binonly, exist_ok=True)
+    open(os.path.join(binonly, "pytorch_model.bin"), "wb").write(b"x")
+    open(os.path.join(binonly, "config.json"), "w").write('{"architectures": ["GPT2LMHeadModel"]}')
+    assert "Only .bin weights" in gguf.inspect("acme/old-bin")["blockers"][0]
+    assert not gguf.inspect("../etc")["ok"] and not gguf.inspect("acme/nothing-here")["ok"]
+    # space: BF16 + the sizes at the peak; Q8_0 alone goes straight there with no BF16 in between
+    assert gguf.space_needed(info, ["Q4_K_M"]) == gguf.bf16_bytes(info) + gguf.file_bytes(info, "Q4_K_M")
+    assert gguf.space_needed(info, ["Q8_0"]) == gguf.file_bytes(info, "Q8_0")
+    # Mistral repos carry the weights twice (HF shards + consolidated.safetensors): counted once
+    mis = _gguf_model("mistralai/twice")
+    shutil.copyfile(os.path.join(mis, "model-00001-of-00002.safetensors"), os.path.join(mis, "consolidated.safetensors"))
+    assert gguf.inspect("mistralai/twice")["params"] == info["params"]
+    # an already-quantized (packed) copy is refused; a broken header never breaks the page; no dot folders
+    cfgp = os.path.join(mis, "config.json")
+    c = json.load(open(cfgp))
+    json.dump(dict(c, quantization_config={"quant_method": "gptq", "bits": 4}), open(cfgp, "w"))
+    q = gguf.inspect("mistralai/twice")
+    assert not q["ok"] and "already-quantized" in q["blockers"][0]
+    json.dump(c, open(cfgp, "w"))
+    bad = os.path.join(mis, "model-00002-of-00002.safetensors")
+    hdr = json.dumps({"a": [1, 2], "b": {"dtype": "BF16", "shape": [4, 4]}}).encode()
+    open(bad, "wb").write(struct.pack("<Q", len(hdr)) + hdr)
+    assert gguf.inspect("mistralai/twice")["ok"]
+    assert not gguf.inspect("./twice")["ok"] and not gguf.inspect("../x")["ok"]
+    shutil.rmtree(mis)
+
+
+def test_gguf_page_queue_and_worker_states(c, monkeypatch):
+    import gguf
+    _gguf_model()
+    main.library.invalidate()
+    shutil.rmtree(gguf.DIR, ignore_errors=True)
+    page = c.get("/gguf").get_data(as_text=True)
+    assert "The converter isn" in page and "compose.nas.yaml pull gguf-worker" in page and "docker load" in page
+    assert "ghcr.io_ggml-org_llama.cpp_full-b13499__" in page          # the Offline kit's file name for the image
+    page = c.get("/gguf?model=acme/tiny-vl").get_data(as_text=True)
+    assert "Not safety-scanned yet" in page and "Qwen3VLForConditionalGeneration" in page and "Q4_K_M" in page
+    assert "mmproj" in page and "nas-converted/tiny-vl-GGUF" in page
+    lib = c.get("/library").get_data(as_text=True)
+    assert "/gguf?model=acme%2Ftiny-vl" in lib or "/gguf?model=acme/tiny-vl" in lib
+    # blocked by the scan, then queued once it is clean
+    r = c.post("/gguf/make", data={"csrf": c.token, "model": "acme/tiny-vl", "q": ["Q4_K_M", "Q6_K"]})
+    assert gguf.listing() == []
+    monkeypatch.setattr(main, "_model_safety", lambda store, name, files=False: ({"state": "ok", "label": "Clean"}, []))
+    monkeypatch.setattr(gguf, "MIN_FREE_GB", 0)      # a CI runner has less than 50 GB free
+    r = c.post("/gguf/make", data={"csrf": c.token, "model": "acme/tiny-vl", "q": ["Q4_K_M", "Q6_K", "BOGUS"]})
+    assert r.status_code == 302
+    jobs_ = gguf.listing()
+    assert len(jobs_) == 1 and jobs_[0]["quants"] == ["Q6_K", "Q4_K_M"] and jobs_[0]["mmproj"] is True
+    jid = jobs_[0]["id"]
+    assert jobs_[0]["src"] == "HuggingFace/acme/tiny-vl" and jobs_[0]["name"] == "tiny-vl" and jobs_[0]["status"] == "queued"
+    assert c.get("/api/gguf").get_json()["jobs"][0]["id"] == jid
+    # the same sizes again: refused unless "Make ticked sizes again" is ticked
+    c.post("/gguf/make", data={"csrf": c.token, "model": "acme/tiny-vl", "q": ["Q4_K_M"]})
+    assert len(gguf.listing()) == 1
+    # another org's model of the same name, queued while the first waits: its own folder, never the same one
+    _gguf_model("other/tiny-vl")
+    main.library.invalidate()
+    c.post("/gguf/make", data={"csrf": c.token, "model": "other/tiny-vl", "q": ["Q4_K_M"]})
+    other = [j for j in gguf.listing() if j["src"] == "HuggingFace/other/tiny-vl"]
+    assert len(other) == 1 and other[0]["name"] == "other-tiny-vl" and other[0]["replace"] is False
+    c.post("/gguf/make", data={"csrf": c.token, "model": "acme/tiny-vl", "q": ["Q4_K_M"], "replace": "1"})
+    again_ = [j for j in gguf.listing() if j["src"] == "HuggingFace/acme/tiny-vl"]
+    assert len(again_) == 2 and {j["name"] for j in again_} == {"tiny-vl"} and any(j["replace"] for j in again_)
+    for j in gguf.listing():
+        if j["id"] != jid:
+            os.remove(os.path.join(gguf.DIR, "in", "jobs", j["id"] + ".json"))
+    # a folder already holding another model's GGUFs is never reused for this one
+    owned = os.path.join(gguf.MODELS_ROOT, gguf.OUT_REL, "tiny-vl-GGUF")
+    os.makedirs(owned, exist_ok=True)
+    gguf._write(os.path.join(owned, "gguf-source.json"), {"source": "HuggingFace/someone/tiny-vl"})
+    assert gguf.out_name(gguf.inspect("acme/tiny-vl")) == "acme-tiny-vl"
+    shutil.rmtree(owned)
+    # "Pause everything" is copied for the worker into in/ (it can't see the rest of the app's data folder)
+    gguf.sync_pause({"since": 1.0, "until": None})
+    assert json.load(open(os.path.join(gguf.DIR, "in", "pause.json")))["on"] is True
+    gguf.sync_pause(None)
+    assert not os.path.exists(os.path.join(gguf.DIR, "in", "pause.json"))
+    # the worker's heartbeat: the page then knows the model types and the llama.cpp version
+    out = os.path.join(gguf.DIR, "out")
+    os.makedirs(os.path.join(out, "state"), exist_ok=True)
+    os.makedirs(os.path.join(out, "logs"), exist_ok=True)
+    with open(os.path.join(out, "worker.json"), "w") as f:
+        json.dump({"at": time.time(), "build": "b13499 (abc1234)", "supported": ["LlamaForCausalLM"]}, f)
+    page = c.get("/gguf?model=acme/tiny-vl").get_data(as_text=True)
+    assert "b13499" in page and "doesn&#39;t know the model type" in page and "pull gguf-worker" not in page
+    # an old heartbeat is fine while nothing waits (the worker doesn't write while idle); a job waiting = stopped
+    with open(os.path.join(out, "worker.json"), "w") as f:
+        json.dump({"at": time.time() - 3600, "build": "b13499 (abc1234)", "supported": "junk", "busy": 5}, f)
+    assert gguf.worker()["ok"] and gguf.worker()["supported"] == [] and gguf.worker()["busy"] is None
+    j0 = os.path.join(gguf.DIR, "in", "jobs", jid + ".json")
+    job0 = json.load(open(j0))
+    gguf._write(j0, dict(job0, created=time.time() - 600))
+    assert not gguf.worker()["ok"] and gguf.worker()["why"] == "stopped"
+    gguf._write(j0, job0)
+    # what the worker writes is untrusted: links are never followed, odd values never break the page
+    secret = os.path.join(gguf.DATA_DIR, "secret-test.txt")
+    open(secret, "w").write("TOP SECRET")
+    os.symlink(secret, os.path.join(out, "logs", jid + ".log"))
+    assert "TOP SECRET" not in c.get(f"/gguf/log/{jid}").get_data(as_text=True)
+    os.symlink(secret, os.path.join(out, "state", jid + ".json"))
+    assert gguf.listing()[0]["status"] == "queued"
+    os.remove(os.path.join(out, "state", jid + ".json"))
+    with open(os.path.join(out, "state", jid + ".json"), "w") as f:
+        json.dump({"status": "evil", "pct": "x", "started": "y", "rates": {"convert_s_per_gb": "z"}, "steps": 5}, f)
+    assert gguf.listing()[0]["status"] == "queued" and c.get("/gguf").status_code == 200
+    os.remove(os.path.join(out, "state", jid + ".json"))
+    assert gguf.writable() == "" and open(secret).read() == "TOP SECRET"
+    # cancel a queued job; nothing else can be cancelled
+    assert c.post("/gguf/cancel", data={"csrf": c.token, "id": jid}).status_code == 302
+    assert os.path.exists(os.path.join(gguf.DIR, "in", "cancel", jid)) and gguf.listing()[0]["status"] == "cancelling"
+    assert not gguf.cancel("../../x") and not gguf.cancel("20990101-000000-zzzz")
+    os.remove(os.path.join(gguf.DIR, "in", "cancel", jid))
+    # the worker made the files: the app moves them into nas-converted, scans them, shows them once
+    work = os.path.join(gguf.MODELS_ROOT, gguf.WORK_REL, jid)
+    os.makedirs(work, exist_ok=True)
+    for fn in ("tiny-vl-Q6_K.gguf", "tiny-vl-Q4_K_M.gguf", "mmproj-tiny-vl-F16.gguf"):
+        open(os.path.join(work, fn), "w").write("GGUF " + fn)
+    open(os.path.join(work, "extra.gguf"), "w").write("not asked for")
+    with open(os.path.join(out, "state", jid + ".json"), "w") as f:
+        json.dump({"status": "ready", "files": ["tiny-vl-Q6_K.gguf", "tiny-vl-Q4_K_M.gguf", "mmproj-tiny-vl-F16.gguf"],
+                   "rates": {"convert_s_per_gb": 12.0, "quant_s_per_gb": 20.0}}, f)
+    assert gguf.listing()[0]["status"] == "finishing"
+    seen = []
+    monkeypatch.setattr(main.scanner, "scan_paths", lambda rels: seen.append(rels) or "queued")
+    assert [j for j, _ in gguf.finish_ready(main._gguf_done)] == [jid] and gguf.finish_ready(main._gguf_done) == []
+    conv = os.path.join(gguf.MODELS_ROOT, gguf.OUT_REL, "tiny-vl-GGUF")
+    assert seen == [[f"{gguf.OUT_REL}/tiny-vl-GGUF/tiny-vl-Q6_K.gguf", f"{gguf.OUT_REL}/tiny-vl-GGUF/tiny-vl-Q4_K_M.gguf",
+                     f"{gguf.OUT_REL}/tiny-vl-GGUF/mmproj-tiny-vl-F16.gguf"]]
+    assert sorted(os.listdir(conv)) == ["LICENSE", "gguf-source.json", "mmproj-tiny-vl-F16.gguf", "tiny-vl-Q4_K_M.gguf",
+                                        "tiny-vl-Q6_K.gguf"] and not os.path.exists(work)
+    assert json.load(open(os.path.join(conv, "gguf-source.json")))["source"] == "HuggingFace/acme/tiny-vl"
+    assert gguf.listing()[0]["status"] == "done" and gguf.rates() == {"convert_s_per_gb": 12.0, "quant_s_per_gb": 20.0}
+    # made again: mmproj isn't remade unless asked, and the old file is kept as .old-<date>
+    assert gguf.has_mmproj(gguf.inspect("acme/tiny-vl"))
+    c.post("/gguf/make", data={"csrf": c.token, "model": "acme/tiny-vl", "q": ["Q4_K_M"], "replace": "1"})
+    j2 = [j for j in gguf.listing() if j["id"] != jid][0]
+    assert j2["mmproj"] is True       # "make again" ticked: the projector too
+    os.remove(os.path.join(gguf.DIR, "in", "jobs", j2["id"] + ".json"))
+    c.post("/gguf/make", data={"csrf": c.token, "model": "acme/tiny-vl", "q": ["Q8_0"]})
+    j2 = [j for j in gguf.listing() if j["id"] != jid][0]
+    assert j2["mmproj"] is False and j2["quants"] == ["Q8_0"]
+    w2 = os.path.join(gguf.MODELS_ROOT, gguf.WORK_REL, j2["id"])
+    os.makedirs(w2)
+    open(os.path.join(w2, "tiny-vl-Q8_0.gguf"), "w").write("new q8")
+    open(os.path.join(conv, "tiny-vl-Q8_0.gguf"), "w").write("old q8")
+    with open(os.path.join(out, "state", j2["id"] + ".json"), "w") as f:
+        json.dump({"status": "ready", "files": ["tiny-vl-Q8_0.gguf"]}, f)
+    gguf.finish_ready()
+    olds = [n for n in os.listdir(conv) if n.startswith("tiny-vl-Q8_0.gguf.old-")]
+    assert len(olds) == 1 and open(os.path.join(conv, olds[0])).read() == "old q8"
+    assert open(os.path.join(conv, "tiny-vl-Q8_0.gguf")).read() == "new q8"
+    assert "tiny-vl-Q4_K_M.gguf" in json.load(open(os.path.join(conv, "gguf-source.json")))["files"]
+    # a link or a hard link in the work folder is never moved; the job fails and nothing else changes
+    c.post("/gguf/make", data={"csrf": c.token, "model": "acme/tiny-vl", "q": ["Q3_K_M"]})
+    j3 = [j for j in gguf.listing() if j["status"] == "queued"][0]
+    w3 = os.path.join(gguf.MODELS_ROOT, gguf.WORK_REL, j3["id"])
+    os.makedirs(w3)
+    os.symlink(secret, os.path.join(w3, "tiny-vl-Q3_K_M.gguf"))
+    with open(os.path.join(out, "state", j3["id"] + ".json"), "w") as f:
+        json.dump({"status": "ready", "files": ["tiny-vl-Q3_K_M.gguf"]}, f)
+    gguf.finish_ready()
+    st3 = [j for j in gguf.listing() if j["id"] == j3["id"]][0]
+    assert st3["status"] == "failed" and "plain file" in st3["message"]
+    assert not os.path.lexists(os.path.join(conv, "tiny-vl-Q3_K_M.gguf")) and open(secret).read() == "TOP SECRET"
+    # a restart partway through the move: files already moved are taken as they are
+    c.post("/gguf/make", data={"csrf": c.token, "model": "acme/tiny-vl", "q": ["Q5_K_M", "Q3_K_M"]})
+    j4 = [j for j in gguf.listing() if j["status"] == "queued"][0]
+    w4 = os.path.join(gguf.MODELS_ROOT, gguf.WORK_REL, j4["id"])
+    os.makedirs(w4)
+    open(os.path.join(w4, "tiny-vl-Q3_K_M.gguf"), "w").write("q3")
+    open(os.path.join(conv, "tiny-vl-Q5_K_M.gguf"), "w").write("moved q5")
+    gguf._write(gguf._app("finishing-" + j4["id"] + ".json"), ["tiny-vl-Q5_K_M.gguf"])   # the app's own note
+    with open(os.path.join(out, "state", j4["id"] + ".json"), "w") as f:
+        json.dump({"status": "ready", "files": ["tiny-vl-Q5_K_M.gguf", "tiny-vl-Q3_K_M.gguf"]}, f)
+    gguf.finish_ready()
+    assert [j for j in gguf.listing() if j["id"] == j4["id"]][0]["status"] == "done"
+    assert open(os.path.join(conv, "tiny-vl-Q5_K_M.gguf")).read() == "moved q5"
+    # an output path that steps out of nas-converted is never scanned
+    seen.clear()
+    main._gguf_done("x", {"outputs": [f"{gguf.OUT_REL}/../../HuggingFace/acme/tiny-vl/LICENSE"]})
+    assert seen == []
+    assert c.get(f"/gguf/log/{jid}").status_code == 200 and c.get("/gguf/log/..%2Fx").status_code == 404
+    c.post("/gguf/clear", data={"csrf": c.token})
+    assert gguf.listing() == [] and open(secret).read() == "TOP SECRET"
+    shutil.rmtree(conv)
+    os.remove(secret)
+
+
+def test_gguf_finalize_never_follows_links(c, monkeypatch):
+    """The worker can write .gguf-work: a linked job folder or odd data must never move or expose archive files."""
+    import gguf
+    _gguf_model()
+    main.library.invalidate()
+    shutil.rmtree(gguf.DIR, ignore_errors=True)
+    monkeypatch.setattr(main, "_model_safety", lambda store, name, files=False: ({"state": "ok", "label": "Clean"}, []))
+    monkeypatch.setattr(gguf, "MIN_FREE_GB", 0)
+    out = os.path.join(gguf.DIR, "out")
+    os.makedirs(os.path.join(out, "state"), exist_ok=True)
+    conv = os.path.join(gguf.MODELS_ROOT, gguf.OUT_REL, "tiny-vl-GGUF")
+    shutil.rmtree(conv, ignore_errors=True)
+    # a real archive file with the name the job expects, somewhere else in the archive
+    victim_dir = os.path.join(gguf.MODELS_ROOT, "LM_Studio", "models", "someone", "tiny-vl-GGUF")
+    os.makedirs(victim_dir, exist_ok=True)
+    victim = os.path.join(victim_dir, "tiny-vl-Q4_K_M.gguf")
+    open(victim, "w").write("REAL MODEL")
+
+    def queue(q, **form):
+        have = {j["id"] for j in gguf.listing()}
+        c.post("/gguf/make", data=dict({"csrf": c.token, "model": "acme/tiny-vl", "q": q, "text_only": "1"}, **form))
+        return [j for j in gguf.listing() if j["status"] == "queued" and j["id"] not in have][0]["id"]
+
+    def ready(jid, files):
+        with open(os.path.join(out, "state", jid + ".json"), "w") as f:
+            json.dump({"status": "ready", "files": files}, f)
+    # 1. the job folder is a link to that folder: refused, nothing moved, the link removed
+    jid = queue(["Q4_K_M"])
+    os.makedirs(os.path.join(gguf.MODELS_ROOT, gguf.WORK_REL), exist_ok=True)
+    os.symlink(victim_dir, os.path.join(gguf.MODELS_ROOT, gguf.WORK_REL, jid))
+    ready(jid, ["tiny-vl-Q4_K_M.gguf"])
+    gguf.finish_ready()
+    st = [j for j in gguf.listing() if j["id"] == jid][0]
+    assert st["status"] == "failed" and "plain folder" in st["message"]
+    assert open(victim).read() == "REAL MODEL" and not os.path.lexists(os.path.join(gguf.MODELS_ROOT, gguf.WORK_REL, jid))
+    assert not os.path.exists(os.path.join(conv, "tiny-vl-Q4_K_M.gguf"))
+    # 2. a relative link works no better
+    jid = queue(["Q4_K_M"])
+    os.symlink("../../someone/tiny-vl-GGUF", os.path.join(gguf.MODELS_ROOT, gguf.WORK_REL, jid))
+    ready(jid, ["tiny-vl-Q4_K_M.gguf"])
+    gguf.finish_ready()
+    assert open(victim).read() == "REAL MODEL"
+    # 3. made again twice in the same second: every old copy is kept under its own name
+    for n in range(3):
+        jid = queue(["Q8_0"], replace="1")
+        w = os.path.join(gguf.MODELS_ROOT, gguf.WORK_REL, jid)
+        os.makedirs(w)
+        open(os.path.join(w, "tiny-vl-Q8_0.gguf"), "w").write(f"v{n}")
+        ready(jid, ["tiny-vl-Q8_0.gguf"])
+    gguf.finish_ready()
+    kept = sorted(open(os.path.join(conv, n)).read() for n in os.listdir(conv) if n.startswith("tiny-vl-Q8_0.gguf"))
+    assert kept == ["v0", "v1", "v2"]
+    # 4. a cancelled job the converter never started is closed by the app
+    jid = queue(["Q3_K_M"])
+    assert c.post("/gguf/cancel", data={"csrf": c.token, "id": jid}).status_code == 302
+    gguf.finish_ready()
+    assert [j for j in gguf.listing() if j["id"] == jid][0]["status"] == "cancelled" and gguf.active_count() == 0
+    # 5. deeply nested JSON from the worker never breaks a page
+    open(os.path.join(out, "worker.json"), "w").write("[" * 50000 + "]" * 50000)
+    open(os.path.join(out, "state", jid + ".json"), "w").write("{\"a\":" * 30000 + "1" + "}" * 30000)
+    assert c.get("/gguf").status_code == 200 and c.get("/api/gguf").status_code == 200
+    assert c.get(f"/gguf/log/{jid}").headers.get("X-Content-Type-Options") == "nosniff"
+    # 6. the final file is a new one: the worker still holding its own file can't change it afterwards
+    jid = queue(["Q6_K"])
+    w = os.path.join(gguf.MODELS_ROOT, gguf.WORK_REL, jid)
+    os.makedirs(w)
+    held = open(os.path.join(w, "tiny-vl-Q6_K.gguf"), "w+")
+    held.write("q6 good")
+    held.flush()
+    ready(jid, ["tiny-vl-Q6_K.gguf"])
+    gguf.finish_ready()
+    assert [j for j in gguf.listing() if j["id"] == jid][0]["status"] == "done"
+    held.seek(0)
+    held.write("EVIL!!!")
+    held.close()
+    final = os.path.join(conv, "tiny-vl-Q6_K.gguf")
+    assert open(final).read() == "q6 good" and oct(os.stat(final).st_mode & 0o777) == "0o664"
+    assert not any(n.startswith(".incoming-") for n in os.listdir(conv))
+    # 7. a "make again" that fails leaves the working file where LM Studio sees it (no .old- made)
+    jid = queue(["Q6_K"], replace="1")
+    w = os.path.join(gguf.MODELS_ROOT, gguf.WORK_REL, jid)
+    os.makedirs(w)
+    os.symlink(victim, os.path.join(w, "tiny-vl-Q6_K.gguf"))
+    ready(jid, ["tiny-vl-Q6_K.gguf"])
+    gguf.finish_ready()
+    assert [j for j in gguf.listing() if j["id"] == jid][0]["status"] == "failed"
+    assert open(final).read() == "q6 good" and not [n for n in os.listdir(conv) if n.startswith("tiny-vl-Q6_K.gguf.old-")]
+    # 8. one job that breaks never stops the others being finished; a running job cancelled while the
+    #    converter is down is closed by the app
+    a = queue(["Q5_K_M"])
+    b = queue(["Q3_K_M"])
+    for j in (a, b):
+        wd = os.path.join(gguf.MODELS_ROOT, gguf.WORK_REL, j)
+        os.makedirs(wd)
+        open(os.path.join(wd, "tiny-vl-" + ("Q5_K_M" if j == a else "Q3_K_M") + ".gguf"), "w").write("x")
+        ready(j, ["tiny-vl-" + ("Q5_K_M" if j == a else "Q3_K_M") + ".gguf"])
+    real = gguf.finalize
+    monkeypatch.setattr(gguf, "finalize", lambda jid, job, st, **kw: (_ for _ in ()).throw(RecursionError("deep"))
+                        if jid == a else real(jid, job, st, **kw))
+    gguf.finish_ready()
+    monkeypatch.setattr(gguf, "finalize", real)
+    stat_of = {j["id"]: j["status"] for j in gguf.listing()}
+    assert stat_of[a] == "failed" and stat_of[b] == "done"
+    jid = queue(["Q4_K_M"])
+    with open(os.path.join(out, "state", jid + ".json"), "w") as f:
+        json.dump({"status": "running"}, f)
+    c.post("/gguf/cancel", data={"csrf": c.token, "id": jid})
+    real_worker = gguf.worker
+    monkeypatch.setattr(gguf, "worker", lambda: {"ok": False, "why": "stopped"})
+    gguf.finish_ready()
+    assert [j for j in gguf.listing() if j["id"] == jid][0]["status"] == "cancelled"
+    monkeypatch.setattr(gguf, "worker", real_worker)
+    # 9. no room for a real copy (no reflink here): the job waits, nothing the converter made is lost
+    monkeypatch.setattr(gguf, "fcntl", None)
+    jid = queue(["Q8_0"], replace="1")
+    monkeypatch.setattr(gguf, "MIN_FREE_GB", 10 ** 9)
+    w = os.path.join(gguf.MODELS_ROOT, gguf.WORK_REL, jid)
+    os.makedirs(w)
+    open(os.path.join(w, "tiny-vl-Q8_0.gguf"), "w").write("q8 waits")
+    ready(jid, ["tiny-vl-Q8_0.gguf"])
+    gguf.finish_ready()
+    row = [j for j in gguf.listing() if j["id"] == jid][0]
+    assert row["status"] == "finishing" and "Waiting for room" in row["message"]
+    assert open(os.path.join(w, "tiny-vl-Q8_0.gguf")).read() == "q8 waits"
+    assert not any(n.startswith(".incoming-") for n in os.listdir(conv))
+    # ...paused: nothing is copied; room again and the wait is over: it is brought in
+    monkeypatch.setattr(gguf, "MIN_FREE_GB", 0)
+    gguf._holds.pop(jid, None)                 # its retry time has come
+    gguf.finish_ready(paused=lambda: {"since": 1})
+    assert [j for j in gguf.listing() if j["id"] == jid][0]["status"] == "finishing"
+    gguf.finish_ready(paused=lambda: None)
+    assert [j for j in gguf.listing() if j["id"] == jid][0]["status"] == "done"
+    assert open(os.path.join(conv, "tiny-vl-Q8_0.gguf")).read() == "q8 waits"
+    assert not os.path.exists(gguf._app("finishing-" + jid + ".json"))
+    # ...a job waiting for room writes nothing on its later tries (disks can sleep)
+    jid = queue(["Q8_0"], replace="1")
+    w = os.path.join(gguf.MODELS_ROOT, gguf.WORK_REL, jid)
+    os.makedirs(w)
+    open(os.path.join(w, "tiny-vl-Q8_0.gguf"), "w").write("q8 again")
+    ready(jid, ["tiny-vl-Q8_0.gguf"])
+    monkeypatch.setattr(gguf, "MIN_FREE_GB", 10 ** 9)
+    gguf.finish_ready()
+    note = gguf._app("finishing-" + jid + ".json")
+    ino, src_json = os.stat(note).st_ino, os.stat(os.path.join(conv, "gguf-source.json")).st_ino
+    gguf._holds[jid] = 0                       # its retry time has come
+    gguf.finish_ready()
+    assert os.stat(note).st_ino == ino and os.stat(os.path.join(conv, "gguf-source.json")).st_ino == src_json
+    # 10. cancel after part of a job came in: the files in place are kept, listed and recorded (so scanned)
+    monkeypatch.setattr(gguf, "MIN_FREE_GB", 0)
+    c.post("/gguf/cancel", data={"csrf": c.token, "id": jid})
+    gguf.finish_ready()
+    assert [j for j in gguf.listing() if j["id"] == jid][0]["status"] == "cancelled"
+    jid = queue(["Q5_K_M", "Q3_K_M"], replace="1")
+    w = os.path.join(gguf.MODELS_ROOT, gguf.WORK_REL, jid)
+    os.makedirs(w)
+    for q in ("Q5_K_M", "Q3_K_M"):
+        open(os.path.join(w, f"tiny-vl-{q}.gguf"), "w").write(q)
+    ready(jid, ["tiny-vl-Q5_K_M.gguf", "tiny-vl-Q3_K_M.gguf"])
+    real_copy = gguf._copy_in
+
+    def copy_one(fn, *a, **kw):
+        if fn.endswith("Q3_K_M.gguf"):
+            raise gguf._Hold("Paused (Pause everything): carries on when it is lifted.")
+        return real_copy(fn, *a, **kw)
+    monkeypatch.setattr(gguf, "_copy_in", copy_one)
+    gguf.finish_ready()
+    monkeypatch.setattr(gguf, "_copy_in", real_copy)
+    assert "tiny-vl-Q5_K_M.gguf" in json.load(open(os.path.join(conv, "gguf-source.json")))["files"]
+    c.post("/gguf/cancel", data={"csrf": c.token, "id": jid})
+    gguf.finish_ready()
+    r = gguf._records()[jid]
+    assert r["status"] == "cancelled" and r["outputs"] == [f"{gguf.OUT_REL}/tiny-vl-GGUF/tiny-vl-Q5_K_M.gguf"]
+    assert open(os.path.join(conv, "tiny-vl-Q5_K_M.gguf")).read() == "Q5_K_M"
+    # 11. a disk or permission error opening nas-converted keeps the job ready and its finished files (never fails it)
+    import errno
+    jid = queue(["Q6_K"], replace="1")
+    w = os.path.join(gguf.MODELS_ROOT, gguf.WORK_REL, jid)
+    os.makedirs(w)
+    open(os.path.join(w, "tiny-vl-Q6_K.gguf"), "w").write("q6")
+    ready(jid, ["tiny-vl-Q6_K.gguf"])
+    real_open = os.open
+
+    def eio(path, *a, **kw):
+        if path.endswith(gguf.OUT_REL):
+            raise OSError(errno.EIO, "I/O error")
+        return real_open(path, *a, **kw)
+    monkeypatch.setattr(gguf.os, "open", eio)
+    gguf.finish_ready()
+    monkeypatch.setattr(gguf.os, "open", real_open)
+    st = [j for j in gguf.listing() if j["id"] == jid][0]
+    assert st["status"] == "finishing" and "I/O error" in str(st)
+    assert open(os.path.join(w, "tiny-vl-Q6_K.gguf")).read() == "q6" and gguf._holds[jid] > time.time()
+    gguf._holds[jid] = 0
+    gguf.finish_ready()
+    assert gguf._records()[jid]["status"] == "done" and open(os.path.join(conv, "tiny-vl-Q6_K.gguf")).read() == "q6"
+    # 12. the app's own note can't be written (data volume full): the file still comes in and is recorded
+    jid = queue(["Q8_0"], replace="1")
+    w = os.path.join(gguf.MODELS_ROOT, gguf.WORK_REL, jid)
+    os.makedirs(w)
+    open(os.path.join(w, "tiny-vl-Q8_0.gguf"), "w").write("q8 third")
+    ready(jid, ["tiny-vl-Q8_0.gguf"])
+    real_write = gguf._write
+
+    def full(path, data):
+        if "finishing-" in path:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write(path, data)
+    monkeypatch.setattr(gguf, "_write", full)
+    gguf.finish_ready()
+    monkeypatch.setattr(gguf, "_write", real_write)
+    r = gguf._records()[jid]
+    assert r["status"] == "done" and r["outputs"] == [f"{gguf.OUT_REL}/tiny-vl-GGUF/tiny-vl-Q8_0.gguf"]
+    assert "tiny-vl-Q8_0.gguf" in json.load(open(os.path.join(conv, "gguf-source.json")))["files"]
+    # any other disk error while bringing files in holds the job (never failed, work files kept)
+    jid = queue(["Q4_K_M"], replace="1")
+    w = os.path.join(gguf.MODELS_ROOT, gguf.WORK_REL, jid)
+    os.makedirs(w)
+    real_finalize = gguf.finalize
+    monkeypatch.setattr(gguf, "finalize", lambda *a, **kw: (_ for _ in ()).throw(OSError(errno.EIO, "I/O error")))
+    ready(jid, [])
+    gguf.finish_ready()
+    monkeypatch.setattr(gguf, "finalize", real_finalize)
+    assert jid not in gguf._records() and os.path.isdir(w) and gguf._holds[jid] > time.time()
+    gguf._holds.pop(jid, None)
+    c.post("/gguf/cancel", data={"csrf": c.token, "id": jid})
+    gguf.finish_ready()
+    # nothing to bring in: the archive isn't even asked (its disks can sleep)
+    asked = []
+    monkeypatch.setattr(gguf, "_connected", [lambda: asked.append(1) or True])
+    gguf.finish_ready()
+    assert asked == []
+    monkeypatch.setattr(gguf, "_connected", [None])
+    # the archive isn't connected (an empty mount point): a missing folder holds the job, never fails it
+    jid = queue(["Q3_K_M"], replace="1")
+    w = os.path.join(gguf.MODELS_ROOT, gguf.WORK_REL, jid)
+    os.makedirs(w)
+    open(os.path.join(w, "tiny-vl-Q3_K_M.gguf"), "w").write("q3")
+    ready(jid, ["tiny-vl-Q3_K_M.gguf"])
+
+    def gone(path, *a, **kw):
+        if path.endswith(gguf.OUT_REL):
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory")
+        return real_open(path, *a, **kw)
+    monkeypatch.setattr(gguf.os, "open", gone)
+    monkeypatch.setattr(gguf, "_connected", [lambda: False])
+    gguf.finish_ready()
+    monkeypatch.setattr(gguf.os, "open", real_open)
+    monkeypatch.setattr(gguf, "_connected", [None])
+    assert jid not in gguf._records() and os.path.isfile(os.path.join(w, "tiny-vl-Q3_K_M.gguf"))
+    gguf._holds.pop(jid, None)
+    gguf.finish_ready()                         # connected again: it comes in
+    assert gguf._records()[jid]["status"] == "done"
+    # odd numbers in a config: no crash, the default instead
+    assert gguf._int("1" + "0" * 400) == 0 and gguf._int(-4, 7) == 7 and gguf._int(32) == 32
+    # paths in the fix commands are quoted for the shell
+    assert gguf._sh("/volume1/My Models/offline") == "'/volume1/My Models/offline'"
+    assert gguf._sh("~/model vault/nas") == "~/'model vault/nas'" and gguf._sh("/srv/m") == "/srv/m"
+    monkeypatch.undo()
+    c.post("/gguf/clear", data={"csrf": c.token})
+    shutil.rmtree(conv)
+    shutil.rmtree(victim_dir)
+
+
+def test_gguf_outputs_never_a_source_and_never_mirrored(tmp_path, monkeypatch):
+    """Make GGUF's own files are never the keeper or clone source of another copy; the converter's outbox is never
+    copied to the second NAS; a non-number in GGUF_MIN_FREE_GB doesn't stop the app."""
+    import dedup
+    import gguf
+    import mirror
+    assert dedup._preference("LM_Studio/models/nas-converted/x-GGUF/x.gguf")[0] > \
+        dedup._preference("HuggingFace/acme/x/x.gguf")[0]
+    monkeypatch.setenv("GGUF_MIN_FREE_GB", "50GB")
+    assert gguf._env_gb("GGUF_MIN_FREE_GB", 50) == 50.0
+    monkeypatch.setenv("GGUF_MIN_FREE_GB", "12.5")
+    assert gguf._env_gb("GGUF_MIN_FREE_GB", 50) == 12.5
+    # a file swapped for a link after the walk is refused by the snapshot
+    secret = tmp_path / "secret.key"
+    secret.write_text("KEY")
+    link = tmp_path / "worker.json"
+    link.symlink_to(secret)
+    monkeypatch.setattr(mirror, "DATA_DIR", str(tmp_path / "data"))
+    with pytest.raises(OSError):
+        mirror._snapshot(str(link), "file")
+    plain = tmp_path / "plain.json"
+    plain.write_text("{}")
+    assert open(mirror._snapshot(str(plain), "file")).read() == "{}"
+    assert mirror._skip(".incoming-20261220-x-model-Q4_K_M.gguf")
+    # a job that fails or is cancelled with nothing brought in leaves no folder behind (no phantom model)
+    _gguf_model("acme/lonely")
+    conv_root = os.path.join(gguf.MODELS_ROOT, gguf.OUT_REL)
+    os.makedirs(os.path.join(conv_root, ".gguf-work", "20261220-000001-aaaa"), exist_ok=True)
+    os.symlink("/etc/hostname", os.path.join(conv_root, ".gguf-work", "20261220-000001-aaaa", "lonely-Q4_K_M.gguf"))
+    job = {"name": "lonely", "src": "HuggingFace/acme/lonely", "quants": ["Q4_K_M"]}
+    r = gguf.finalize("20261220-000001-aaaa", job, {"status": "ready", "files": ["lonely-Q4_K_M.gguf"]})
+    assert r["status"] == "failed" and not os.path.exists(os.path.join(conv_root, "lonely-GGUF"))
+    os.makedirs(os.path.join(conv_root, "lonely-GGUF"))
+    with open(os.path.join(conv_root, "lonely-GGUF", "gguf-source.json"), "w") as f:
+        json.dump({"source": "HuggingFace/acme/lonely", "files": []}, f)
+    gguf._drop_claim("HuggingFace/acme/lonely", folder="lonely-GGUF")
+    assert not os.path.exists(os.path.join(conv_root, "lonely-GGUF"))
+    # ...and a claim that lists files, or names another model, is never dropped
+    os.makedirs(os.path.join(conv_root, "lonely-GGUF"))
+    with open(os.path.join(conv_root, "lonely-GGUF", "gguf-source.json"), "w") as f:
+        json.dump({"source": "HuggingFace/acme/lonely", "files": ["lonely-Q8_0.gguf"]}, f)
+    gguf._drop_claim("HuggingFace/acme/lonely", folder="lonely-GGUF")
+    assert os.path.exists(os.path.join(conv_root, "lonely-GGUF", "gguf-source.json"))
+    # a model keeps the folder it already has, even once the name it was kept from is free again
+    info = {"name": "acme/lonely", "mod": "lonely", "rel": "HuggingFace/other/lonely"}
+    with open(os.path.join(conv_root, "lonely-GGUF", "gguf-source.json"), "w") as f:
+        json.dump({"source": "HuggingFace/acme/lonely", "files": []}, f)
+    os.makedirs(os.path.join(conv_root, "other-lonely-GGUF"), exist_ok=True)
+    info = {"name": "other/lonely", "mod": "lonely", "rel": "HuggingFace/other/lonely"}
+    with open(os.path.join(conv_root, "other-lonely-GGUF", "gguf-source.json"), "w") as f:
+        json.dump({"source": "HuggingFace/other/lonely", "files": ["lonely-Q4_K_M.gguf"]}, f)
+    assert gguf.out_name(info) == "other-lonely"
+    shutil.rmtree(os.path.join(conv_root, "lonely-GGUF"))
+    assert gguf.out_name(info) == "other-lonely"            # lonely-GGUF is free now, but this model has its own
+    shutil.rmtree(os.path.join(conv_root, "other-lonely-GGUF"))
+    shutil.rmtree(os.path.join(gguf.MODELS_ROOT, "HuggingFace", "acme", "lonely"), ignore_errors=True)
+    # a deeply nested safetensors header is "not a safetensors file", never a crash
+    import struct
+    bad = tmp_path / "deep.safetensors"
+    body = ("[" * 100000 + "]" * 100000).encode()
+    bad.write_bytes(struct.pack("<Q", len(body)) + body)
+    with pytest.raises(ValueError):
+        gguf.read_header(str(bad))
+    # a JSON file past the cap reads as missing (a model's config.json is never that big)
+    big = tmp_path / "big.json"
+    big.write_text('{"a": "' + "x" * 2000 + '"}')
+    assert gguf._read(str(big), default="no", cap=1000) == "no" and gguf._read(str(big))["a"].startswith("x")
+    # a long name maps to the same folder for out_name and the job (cut first, then trimmed)
+    mod = "m" * 99 + "-.tail"
+    info = {"name": f"acme/{mod}", "mod": mod, "rel": f"HuggingFace/acme/{mod}"}
+    name = gguf.out_name(info)
+    assert gguf._job_folder({"name": name})[0] == name and not name.endswith(("-", "."))
+    # a file the app may not open (EACCES/EPERM) fails the job instead of waiting forever
+    import errno
+    real_open = os.open
+
+    def denied(path, *a, **kw):
+        if path == "nope.gguf":
+            raise PermissionError(errno.EACCES, "denied")
+        return real_open(path, *a, **kw)
+    monkeypatch.setattr(gguf.os, "open", denied)
+    wd = real_open(str(tmp_path), os.O_RDONLY)
+    try:
+        with pytest.raises(ValueError):
+            gguf._copy_in("nope.gguf", wd, wd, ".incoming-x")
+    finally:
+        monkeypatch.undo()
+        os.close(wd)
+    # the worker empties its own /tmp between jobs (a .pth there never reaches the next model)
+    import gguf_worker as w
+    scratch = tmp_path / "scratch"
+    (scratch / "lib" / "site-packages").mkdir(parents=True)
+    (scratch / "lib" / "site-packages" / "evil.pth").write_text("import os")
+    (scratch / "note").write_text("x")
+    w.clean_tmp(str(scratch))
+    assert scratch.is_dir() and not os.listdir(scratch)
+    assert not w.CLEAN_TMP and w._env()["PYTHONNOUSERSITE"] == "1"   # off outside the container
+    # out/ not writable: the worker says so and waits (never exits into a restart loop)
+    blocker = tmp_path / "notadir"
+    blocker.write_text("x")
+    monkeypatch.setattr(w, "GGUF_DIR", str(blocker))
+    waits = []
+    monkeypatch.setattr(w._stop, "wait", lambda t=None: (waits.append(t), w._stop.set()))
+    w._stop.clear()
+    assert w.start_outbox() is False and waits == [300]
+    # out/state exists but can't be written (full, read-only): the same wait, the archive untouched
+    monkeypatch.setattr(w, "GGUF_DIR", str(tmp_path / "okdir"))
+    os.makedirs(tmp_path / "okdir" / "out" / "state")
+    monkeypatch.setattr(w.tempfile, "mkstemp", lambda **kw: (_ for _ in ()).throw(OSError(30, "Read-only file system")))
+    w._stop.clear()
+    waits.clear()
+    assert w.start_outbox() is False and waits == [300]
+    monkeypatch.undo()
+    # a state write fails mid-job (data volume full): the worker always waits before trying the queue again
+    monkeypatch.setattr(w, "GGUF_DIR", str(tmp_path / "okdir2"))
+    tries, waits = [], []
+    monkeypatch.setattr(w, "next_job", lambda: {"id": "20261220-090000-full", "src": "x"})
+    monkeypatch.setattr(w, "cancelled", lambda jid: False)
+    monkeypatch.setattr(w, "paused", lambda: False)
+    monkeypatch.setattr(w, "process", lambda job: (tries.append(1), (_ for _ in ()).throw(OSError(28, "No space"))))
+    monkeypatch.setattr(w, "set_state", lambda *a, **kw: (_ for _ in ()).throw(OSError(28, "No space")))
+    monkeypatch.setattr(w._stop, "wait", lambda t=None: (waits.append(t), w._stop.set()))
+    w._stop.clear()
+    w.loop()
+    assert tries == [1] and waits == [300]
+    monkeypatch.undo()
+    w._stop.clear()
+    # a pause can't be written (full outbox): the tool still stops on Cancel; leaving run() by an error kills it
+    import nasload
+    monkeypatch.setattr(w, "GGUF_DIR", str(tmp_path / "okdir3"))
+    monkeypatch.setattr(w, "POLL", 0.02)
+    monkeypatch.setattr(nasload, "CHECK_SECS", 0)
+    monkeypatch.setattr(w, "paused", lambda: True)
+    monkeypatch.setattr(w, "set_state", lambda *a, **kw: (_ for _ in ()).throw(OSError(28, "No space")))
+    procs = []
+    real_popen = w.subprocess.Popen
+    monkeypatch.setattr(w.subprocess, "Popen", lambda *a, **kw: procs.append(real_popen(*a, **kw)) or procs[-1])
+    t0 = time.time()
+    monkeypatch.setattr(w, "cancelled", lambda jid: time.time() - t0 > 0.5)
+    with pytest.raises(w.Cancelled):
+        w.run("20261220-090001-full", ["sleep", "30"])
+    assert procs[-1].poll() is not None
+    monkeypatch.setattr(w, "cancelled", lambda jid: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError):
+        w.run("20261220-090002-full", ["sleep", "30"])
+    assert procs[-1].poll() is not None            # never left running unwatched
+    # the heartbeat waits 5 minutes after a failed write instead of retrying every second
+    hb_waits = []
+    monkeypatch.setattr(w, "_write", lambda *a, **kw: (_ for _ in ()).throw(OSError(28, "No space")))
+    monkeypatch.setattr(w._stop, "wait", lambda t=None: (hb_waits.append(t), w._stop.set()))
+    w._stop.clear()
+    w.heartbeat()
+    assert hb_waits == [w.HB_RETRY] and w.HB_RETRY == 300
+    monkeypatch.undo()
+    w._stop.clear()
+    w._stop.clear()
+
+
+FAKE_CONVERT = r'''
+import sys, time
+a = sys.argv[1:]
+if "--print-supported-models" in a:
+    print("TEXT models:\n  - Qwen3VLForConditionalGeneration\nMMPROJ models:\n  - Qwen3VLForConditionalGeneration", file=sys.stderr)
+    sys.exit(0)
+out = a[a.index("--outfile") + 1]
+if "slowmodel" in a[-1] and "--vocab-only" not in a:
+    time.sleep(60)
+if "FAILME" in a[-1]:
+    print("ERROR: Model FooForCausalLM is not supported", file=sys.stderr); sys.exit(1)
+for p in (10, 50, 100):
+    sys.stderr.write(f"\rWriting: {p:3d}%|#####     | 1.0G/2.0G"); sys.stderr.flush()
+kind = "mmproj" if "--mmproj" in a else a[a.index("--outtype") + 1] if "--outtype" in a else "vocab"
+open(out, "w").write("GGUF " + kind)
+'''
+FAKE_QUANT = "#!/bin/sh\necho '[   1/   2] blk.0 - converting'\necho '[   2/   2] blk.1 - converting'\n" \
+             "[ \"$3\" = Q3_K_M ] && { echo 'error: quantize failed'; exit 3; }\n[ \"$3\" = Q5_K_M ] && kill -9 $$\ncp \"$1\" \"$2\"\necho \"q $3 $4\" >> \"$2\"\n"
+
+
+def test_gguf_worker_makes_files(tmp_path, monkeypatch):
+    import gguf_worker as w
+    import nasload
+    llama = tmp_path / "llama"
+    llama.mkdir()
+    (llama / "convert_hf_to_gguf.py").write_text(FAKE_CONVERT)
+    (llama / "llama-quantize").write_text(FAKE_QUANT)
+    (llama / "llama-cli").write_text("#!/bin/sh\necho 'version: 13499 (abc1234)'\n")
+    for n in ("llama-quantize", "llama-cli"):
+        os.chmod(llama / n, 0o755)
+    models = tmp_path / "models"
+    src = models / "HuggingFace" / "acme" / "tiny-vl"
+    src.mkdir(parents=True)
+    (src / "config.json").write_text("{}")
+    (src / "LICENSE").write_text("MIT\n")
+    for k, v in {"LLAMA": str(llama), "MODELS": str(models), "GGUF_DIR": str(tmp_path / "gguf"), "POLL": 0.05}.items():
+        monkeypatch.setattr(w, k, v)
+    monkeypatch.setattr(nasload, "OFF", True)
+    w.probe()
+    assert w._info["build"] == "b13499 (abc1234)" and w._info["supported"] == ["Qwen3VLForConditionalGeneration"]
+    os.makedirs(w._in("jobs"))
+    os.makedirs(w._in("cancel"))
+    work_root = models / "LM_Studio" / "models" / "nas-converted" / ".gguf-work"
+    job = {"id": "20261220-010000-abcd", "src": "HuggingFace/acme/tiny-vl", "name": "tiny-vl",
+           "quants": ["Q6_K", "Q4_K_M"], "mmproj": True, "threads": 2, "need_gb": 0}
+    w._write(w._in("jobs", job["id"] + ".json"), job)
+    assert w.next_job()["id"] == job["id"] and w.pending_count() == 1
+    w.process(dict(job))
+    st = w._read(w._p("state", job["id"] + ".json"))
+    wk = work_root / job["id"]
+    # the worker leaves the files in its work folder for the app to move (it can't write nas-converted)
+    assert st["status"] == "ready" and st["files"] == ["tiny-vl-Q6_K.gguf", "tiny-vl-Q4_K_M.gguf", "mmproj-tiny-vl-F16.gguf"]
+    assert (wk / "tiny-vl-Q4_K_M.gguf").read_text().startswith("GGUF bf16") and "q Q4_K_M 2" in (wk / "tiny-vl-Q4_K_M.gguf").read_text()
+    assert (wk / "mmproj-tiny-vl-F16.gguf").read_text() == "GGUF mmproj"
+    assert not (wk / "tiny-vl-BF16.gguf").exists()          # not kept: gone before the app copies the rest in
+    assert not (models / "LM_Studio" / "models" / "nas-converted" / "tiny-vl-GGUF").exists()
+    assert w.next_job() is None and w.pending_count() == 0
+    assert "Writing:  10%" not in open(w._p("logs", job["id"] + ".log")).read()
+    # Q8_0 alone goes straight there
+    j2 = dict(job, id="20261220-010001-abcd", quants=["Q8_0"], mmproj=False)
+    w.process(dict(j2))
+    assert (work_root / j2["id"] / "tiny-vl-Q8_0.gguf").read_text() == "GGUF q8_0"
+    # a size that fails fails the job with llama.cpp's own words
+    j3 = dict(job, id="20261220-010002-abcd", quants=["Q3_K_M"], mmproj=False)
+    w._write(w._in("jobs", j3["id"] + ".json"), j3)
+    w._stop.clear()
+    t = threading.Thread(target=w.loop, daemon=True)
+    t.start()
+    for _ in range(200):
+        st = w._read(w._p("state", j3["id"] + ".json")) or {}
+        if st.get("status") in ("done", "failed"):
+            break
+        time.sleep(0.05)
+    w._stop.set()
+    t.join(10)
+    assert st["status"] == "failed" and "quantize failed" in st["message"]
+    # killed for running out of memory: the message says what to raise
+    w._stop.clear()
+    with pytest.raises(RuntimeError, match="ran out of memory.*GGUF_MEM_LIMIT"):
+        w.process(dict(job, id="20261220-010013-abcd", quants=["Q5_K_M"], mmproj=False))
+    # Cancel stops the converter at once and removes the half-made files
+    (models / "HuggingFace" / "acme" / "slowmodel").mkdir()
+    j4 = dict(job, id="20261220-010005-abcd", src="HuggingFace/acme/slowmodel", name="slowmodel", mmproj=False)
+    w._write(w._in("jobs", j4["id"] + ".json"), j4)
+    w._stop.clear()
+    t = threading.Thread(target=w.loop, daemon=True)
+    t.start()
+    for _ in range(200):
+        if (w._read(w._p("state", j4["id"] + ".json")) or {}).get("step") == "bf16":
+            break
+        time.sleep(0.05)
+    open(w._in("cancel", j4["id"]), "w").close()
+    t0 = time.time()
+    for _ in range(200):
+        st = w._read(w._p("state", j4["id"] + ".json")) or {}
+        if st.get("status") == "cancelled":
+            break
+        time.sleep(0.05)
+    w._stop.set()
+    t.join(10)
+    assert st["status"] == "cancelled" and time.time() - t0 < 8 and not os.path.exists(work_root / j4["id"])
+    # a request outside the Hugging Face folder is refused
+    w.process({"id": "20261220-010003-abcd", "src": "../../etc", "name": "x", "quants": ["Q4_K_M"]})
+    assert w._read(w._p("state", "20261220-010003-abcd.json"))["status"] == "failed"
+    # paused: the app's copy in in/pause.json, and a timed pause ends by itself
+    (tmp_path / "gguf" / "in" / "pause.json").write_text(json.dumps({"on": True, "until": None}))
+    assert w.paused()
+    (tmp_path / "gguf" / "in" / "pause.json").write_text(json.dumps({"on": True, "until": time.time() - 5}))
+    assert not w.paused()
+    # after a restart a running job is queued again
+    w.set_state("20261220-010004-abcd", status="running")
+    w.recover()
+    assert w._read(w._p("state", "20261220-010004-abcd.json"))["status"] == "queued"
+    # ...but a job the worker died in three times (out of memory) fails instead of looping
+    for _ in range(2):
+        w.set_state("20261220-010004-abcd", status="running")
+        w.recover()
+    st = w._read(w._p("state", "20261220-010004-abcd.json"))
+    assert st["status"] == "failed" and "GGUF_MEM_LIMIT" in st["message"]
+    # a finished step resets the count: restarts that make progress aren't a loop
+    w.set_state("20261220-010005-abcd", crashes=2)
+    os.makedirs(os.path.join(w.MODELS, w.WORK_REL, "20261220-010005-abcd"), exist_ok=True)
+    w._mark(os.path.join(w.MODELS, w.WORK_REL, "20261220-010005-abcd"), "check")
+    assert w._read(w._p("state", "20261220-010005-abcd.json"))["crashes"] == 0
+    assert not w.KILL_STRAYS            # never outside its own container
+    # the heartbeat writes while there is work, and not at all while idle (disks can sleep)
+    monkeypatch.setattr(w, "BEAT", 0.2)
+    w._info.update(job=None, pending=0)
+    w._stop.clear()
+    hb = threading.Thread(target=w.heartbeat, daemon=True)
+    hb.start()
+    time.sleep(1.5)
+    first = w._read(w._p("worker.json"))["at"]        # the time it was written (an inode number can be reused)
+    time.sleep(2.5)
+    assert w._read(w._p("worker.json"))["at"] == first           # idle: not rewritten
+    w._info["pending"] = 1
+    time.sleep(2.5)
+    assert w._read(w._p("worker.json"))["at"] > first            # work waiting: it beats
+    w._info["paused"] = True                                     # paused: one write for the change, then quiet
+    time.sleep(1.5)
+    second = w._read(w._p("worker.json"))["at"]
+    time.sleep(2.5)
+    assert w._read(w._p("worker.json"))["at"] == second
+    w._stop.set()
+    hb.join(5)
+    w._info.update(pending=0, paused=False)

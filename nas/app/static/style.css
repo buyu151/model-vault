@@ -272,3 +272,4 @@ footer.promo{margin:auto 36px 24px;padding-top:16px;border-top:1px solid var(--l
 .tsearch .searchbox .sr{flex-wrap:nowrap}
 .tsearch .searchbox .sr .mono{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .tsearch .searchbox .sr .meta{flex:0 0 auto}
+button:disabled,button:disabled:hover{opacity:.45;cursor:not-allowed}

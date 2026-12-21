@@ -175,6 +175,64 @@ if ($Install) {
     return
 }
 
+# >>> machine specs (the NAS app also serves this block as "Report this machine's specs": keep it self-contained)
+function Get-MachineSpecs {
+    # GPUs with their real VRAM, RAM, CPU and OS, for the NAS app's Servers page. No admin rights needed.
+    $gpus = @()
+    $smi = $null
+    $cmd = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue
+    if ($cmd) { $smi = $cmd.Source } elseif (Test-Path "$env:SystemRoot\System32\nvidia-smi.exe") { $smi = "$env:SystemRoot\System32\nvidia-smi.exe" }
+    if ($smi) {
+        try {
+            foreach ($line in @(& $smi --query-gpu=name,memory.total,display_active --format=csv,noheader,nounits 2>$null)) {
+                $p = @(([string]$line) -split ',\s*')
+                if ($p.Count -ge 2 -and $p[1] -match '^\d') {
+                    $gpus += @{ name = $p[0].Trim(); vram_gb = [math]::Round([double]$p[1] / 1024, 2)
+                                display = ($p.Count -ge 3 -and $p[2].Trim() -eq 'Enabled') }
+                }
+            }
+        } catch {}
+    }
+    $smiListed = @($gpus).Count -gt 0
+    # AMD and Intel (and NVIDIA when nvidia-smi is missing or fails): the driver's registry entry holds the real VRAM size
+    # (Win32_VideoController's AdapterRAM stops at 4 GB). Only adapters that are present now count.
+    $present = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
+    $names = @($present | ForEach-Object { [string]$_.Name })
+    $shown = @($present | Where-Object { $_.CurrentHorizontalResolution } | ForEach-Object { [string]$_.Name })
+    $class = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+    $seen = @{}
+    foreach ($k in @(Get-ChildItem -LiteralPath $class -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' })) {
+        $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+        if (-not $p -or -not $p.DriverDesc) { continue }
+        $name = [string]$p.DriverDesc
+        if ($names -notcontains $name) { continue }
+        if ($smiListed -and $name -match 'NVIDIA') { continue }   # nvidia-smi already gave this card (only if it worked)
+        $n = @($names | Where-Object { $_ -eq $name }).Count       # two identical cards: two entries, no more
+        if ($seen[$name] -ge $n) { continue }
+        $bytes = $p.'HardwareInformation.qwMemorySize'
+        if (-not $bytes) {
+            $m = $p.'HardwareInformation.MemorySize'
+            if ($m -is [byte[]] -and $m.Length -ge 4) { $bytes = [BitConverter]::ToUInt32($m, 0) } elseif ($m) { $bytes = [uint64]$m }
+        }
+        if (-not $bytes) { continue }
+        $seen[$name] = 1 + [int]$seen[$name]
+        $gpus += @{ name = $name; vram_gb = [math]::Round([double]$bytes / 1GB, 2); display = ($shown -contains $name) }
+    }
+    $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+    $cpu = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+    $backend = ''
+    if (@($gpus | Where-Object { $_.name -match 'NVIDIA|GeForce|RTX|Quadro|Tesla' }).Count) { $backend = 'CUDA' } elseif ($gpus.Count) { $backend = 'Vulkan' }
+    return @{
+        gpus    = @($gpus)
+        ram_gb  = $(if ($cs) { [math]::Round([double]$cs.TotalPhysicalMemory / 1GB, 2) } else { 0 })
+        cpu     = $(if ($cpu) { ([string]$cpu.Name).Trim() } else { '' })
+        os      = $(if ($os) { (([string]$os.Caption) -replace '^Microsoft\s+', '') + " (build $($os.BuildNumber))" } else { '' })
+        backend = $backend
+    }
+}
+# <<< machine specs
+
 # ---------- the helper ----------
 if (-not (Test-Path -LiteralPath $ConfPath)) { throw "Not set up yet: run  .\Get-Models-From-NAS.ps1 -Install" }
 $conf = Get-Content -LiteralPath $ConfPath -Raw | ConvertFrom-Json
@@ -318,8 +376,25 @@ function Invoke-Check {
     }
 }
 
+function Send-MachineSpecs {
+    # this PC's GPUs, RAM, CPU and OS for the NAS app's Servers page (at start, then once a day)
+    $h = @{} + $auth
+    if ($conf.pc_secret) { $h['X-PC-Secret'] = [string]$conf.pc_secret }
+    try {
+        $body = [Text.Encoding]::UTF8.GetBytes((Get-MachineSpecs | ConvertTo-Json -Depth 4 -Compress))
+        $r = Invoke-RestMethod -Method Post -Uri "$nas/api/pc/$([Uri]::EscapeDataString($pc))/specs" -Headers $h `
+            -ContentType 'application/json' -Body $body -TimeoutSec 30 -UseBasicParsing
+        if ($r.result -ne 'same') { Write-Log "Sent this PC's specs to the NAS ($($r.result))" }
+        return $true
+    } catch { return $false }     # NAS off, or an older NAS app without the specs page: try again in an hour
+}
+
 if ($Once) { Invoke-Check; return }
+$nextSpecs = [datetime]::MinValue
 while ($true) {
     Invoke-Check
+    if ((Get-Date) -ge $nextSpecs) {
+        $nextSpecs = $(if (Send-MachineSpecs) { (Get-Date).AddDays(1) } else { (Get-Date).AddHours(1) })
+    }
     Start-Sleep -Seconds $EverySeconds
 }

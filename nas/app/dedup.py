@@ -209,7 +209,8 @@ def share(keeper, dup, sha):
 def find_copy(sha, size, exclude=None):
     """Path of a file on the NAS with this size and SHA-256, or None. Only same-size files are read."""
     for p, st in _big_files(max_age=5):
-        if st.st_size != size or (exclude and os.path.abspath(p) == os.path.abspath(exclude)):
+        if st.st_size != size or (exclude and os.path.abspath(p) == os.path.abspath(exclude)) \
+                or _rel(p).startswith(CONVERTED):
             continue
         try:
             if sha256_of(p, st) == sha:
@@ -262,6 +263,8 @@ def after_copy(dest, log=None):
             return False
         sha = sha256_of(dest, st)
         for p in same_size:
+            if _rel(p).startswith(CONVERTED):
+                continue                # a converter's file is never the source of another copy
             if sha256_of(p) == sha:
                 if share(p, dest, sha) and log:
                     log(f"{_rel(dest)} is the same file as {_rel(p)}: stored once (shared)")
@@ -272,7 +275,12 @@ def after_copy(dest, log=None):
 
 
 # ---------- whole-NAS check (Library page) ----------
+CONVERTED = "LM_Studio/models/nas-converted/"     # made by the Make GGUF converter: never a source for other copies
+
+
 def _preference(rel):
+    if rel.startswith(CONVERTED):
+        return 99, rel                  # never the keeper: the others are shared from an original, not from these
     order = ("LM_Studio/", "ComfyUI/", "HuggingFace/", "Ollama/")
     return next((i for i, o in enumerate(order) if rel.startswith(o)), len(order)), rel
 
