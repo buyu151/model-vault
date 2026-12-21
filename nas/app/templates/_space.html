@@ -1,0 +1,190 @@
+{# Space views (v5.26): where the archive's space goes, on Home and at the top of each section's page.
+   Only adds to the page: nothing that was there before is moved or removed. View A = disk bar + boxes,
+   B = ring chart + table, C = disk map (+ sizes in the menu, see base.html). #}
+{% set STEPS = [100, 76, 58, 44, 34, 26, 20] %}
+{% macro tint(c, i) %}color-mix(in srgb, {{ c }} {{ STEPS[i if i < 7 else 6] }}%, #0E1618){% endmacro %}
+{% macro pct(n, of) %}{% if of %}{% set v = 100 * n / of %}{{ '%.0f%%'|format(v) if v >= 1 else ('<1%' if v > 0 else '0%') }}{% else %}–{% endif %}{% endmacro %}
+{% macro w(n, of) %}{{ '%.3f'|format(100 * n / of if of else 0) }}{% endmacro %}
+{% macro hl(p) %}{{ ' hl' if p.older }}{% endmacro %}
+
+{% macro stamp(sm, running) %}<span class="muted spstamp">{% if running %}<span class="spwork">Working the sizes out…</span><script>(function(){if(window._spPoll)return;window._spPoll=setInterval(async()=>{try{const d=await (await fetch({{ url_for('api_space')|tojson }})).json();if(!d.running){clearInterval(window._spPoll);if(d.at==={{ (sm.at or none)|tojson }}){document.querySelectorAll('.spstamp .spwork').forEach(e=>{e.textContent="The sizes couldn't be worked out this time."});return}document.querySelectorAll('.spstamp .spwork').forEach(e=>{e.innerHTML='';const a=document.createElement('a');a.href=location.href;a.textContent='New sizes are ready: show them';e.appendChild(a)})}}catch(e){}},4000)})();</script>{% elif sm.at %}Sizes from {{ sm.at|int|timestamp }}{% else %}Sizes not worked out yet{% endif %}
+  <form method="post" action="{{ url_for('space_refresh') }}" style="display:inline"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="next" value="{{ request.path ~ ('?' ~ request.query_string.decode('utf-8', 'replace') if request.query_string else '') }}"><button class="small" {{ 'disabled' if running }} title="Work every section's size out again now. Reads the archive's folders, so the disks wake up.">Refresh</button></form></span>{% endmacro %}
+
+{% macro picker(view) %}<form method="post" action="{{ url_for('space_view') }}" class="sppick"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="next" value="{{ request.path ~ ('?' ~ request.query_string.decode('utf-8', 'replace') if request.query_string else '') }}">
+  <label class="muted">Space view <select name="view" onchange="this.form.submit()" aria-label="Space view">{% for k, n in space_views.items() %}<option value="{{ k }}" {{ 'selected' if k == view }}>{{ n }}</option>{% endfor %}</select></label>
+  <noscript><button class="small">Show</button></noscript></form>{% endmacro %}
+
+{% macro diskbar(sm, only=none, slim=false) %}
+<div class="diskbar{{ ' slim' if slim }}" role="img" aria-label="How the disk is used">
+  {% for s in sm.sections if s.size and (only is none or only == s.key) %}<i style="width:{{ w(s.size, sm.total) }}%;background:{{ s.colour }}" title="{{ s.name }}: {{ s.size|size }}"></i>{% endfor %}
+  {% if only is none %}{% if sm.other %}<i style="width:{{ w(sm.other, sm.total) }}%;background:{{ sm.other_colour }}" title="Other files: {{ sm.other|size }}"></i>{% endif %}
+  {% else %}{% set rest = [sm.used - sm.by[only].size, 0]|max %}<i class="rest" style="width:{{ w(rest, sm.total) }}%" title="Everything else: {{ rest|size }}"></i>{% endif %}
+  <i class="freeseg" title="Free: {{ sm.free|size }}">{% if sm.queued and (only is none or only == 'downloads') %}<s style="width:{{ w(sm.queued, sm.free) }}%"></s>{% endif %}</i>
+</div>{% endmacro %}
+
+{% macro legend(sm) %}<div class="splegend">
+  {% for s in sm.sections %}<span><i class="sw" style="background:{{ s.colour }}"></i>{{ s.name }} <b>{{ s.size|size if s.known else '…' }}</b><span class="muted">{{ pct(s.size, sm.total) }}</span></span>{% endfor %}
+  <span title="Space used on this volume by files this app doesn't keep (other shares, other apps)"><i class="sw" style="background:{{ sm.other_colour }}"></i>Other files on this volume <b>{{ sm.other|size }}</b></span>
+  <span><i class="sw free"></i>Free <b>{{ sm.free|size }}</b></span>
+  {% if sm.queued_all %}<span><i class="sw q"></i>Queued downloads still need <b>{{ sm.queued_all|size }}</b></span>{% endif %}
+</div>{% endmacro %}
+
+{% macro partlines(s) %}
+<div class="mbar">{% for p in s.parts if p.size %}<i style="width:{{ w(p.size, s.size) }}%;background:{{ tint(s.colour, loop.index0) }}" title="{{ p.label }}: {{ p.size|size }}"></i>{% endfor %}</div>
+{% for p in s.parts %}<div class="pl{{ hl(p) }}"><i class="sw" style="background:{{ tint(s.colour, loop.index0) }}"></i><span class="n">{{ p.label }}</span><span class="muted">{{ p.note }}</span><span class="v">{{ p.size|size if p.size else '–' }}</span></div>{% endfor %}
+{% endmacro %}
+
+{% macro mirrorbar(m) %}{% if m.total %}
+<div class="diskbar slim" role="img" aria-label="Space on the second NAS">
+  {% set ns = namespace(n=0) %}{% for i in m["items"] if i.size %}{% set ns.n = ns.n + i.size %}<i style="width:{{ w(i.size, m.total) }}%;background:{{ tint('#7fa39b', loop.index0) }}" title="{{ i.label }}: {{ i.size|size }}"></i>{% endfor %}
+  {% set rest = m.total - m.free - ns.n %}{% if rest > 0 %}<i class="rest" style="width:{{ w(rest, m.total) }}%" title="Other files there: {{ rest|size }}"></i>{% endif %}<i class="freeseg" title="Free there: {{ m.free|size }}"></i>
+</div>{% endif %}{% endmacro %}
+
+{% macro mirrorlines(m) %}{% if m.failed_files %}<p class="muted spnote">{{ m.failed_files }} file{{ 's' if m.failed_files != 1 }} failed to copy in the last run and {{ 'are' if m.failed_files != 1 else 'is' }} counted as copied here; the Mirror log names {{ 'them' if m.failed_files != 1 else 'it' }}.</p>{% endif %}{% if m.failed %}<p class="muted spnote">The last run couldn't reach {{ m.target }} ({{ m.failed }}), so this is from the run before it.</p>{% endif %}{% if m.asof_start %}<p class="muted" style="font-size:12px;margin:2px 0 4px">As at the start of {{ 'that run' if m.failed else 'the last run' }}, which didn't finish.</p>{% endif %}{% for i in m["items"] %}<div class="pl"><i class="sw" style="background:{{ tint('#7fa39b', loop.index0) }}"></i><span class="n">{{ i.label }}</span>{% if i.todo %}<span class="muted">{{ i.todo|size }} still to copy</span>{% endif %}<span class="v">{{ i.size|size }}</span></div>{% else %}<p class="muted">Not mirrored yet.</p>{% endfor %}{% endmacro %}
+
+{# ---------------- Home ---------------- #}
+{% macro home(sm, view, running, dmap) %}
+{% if view == 'a' %}
+<div class="card spacecard0">
+  <div class="row cardhead" style="justify-content:space-between"><h2>Where your space goes</h2>{{ stamp(sm, running) }}</div>
+  {% if sm.total %}
+  <div class="headline"><span class="big">{{ sm.used|size }} <small>used of {{ sm.total|size }}</small></span>
+    <span class="big good">{{ sm.free|size }} <small>free</small></span>
+    {% if sm.queued_all %}<span class="muted">{{ [sm.free - sm.queued_all, 0]|max|size }} free once the queue has finished</span>{% endif %}</div>
+  {{ diskbar(sm) }}{{ legend(sm) }}
+  {% elif archive and not archive.ok %}<p class="muted">{{ archive.reason or "The archive isn't connected." }}</p>
+  {% else %}<p class="muted">Reading the archive's free space…</p>{% endif %}
+</div>
+<div class="sgrid">
+  {% for s in sm.sections %}
+  <a class="sbox" href="{{ url_for(s.ep) }}" style="--c:{{ s.colour }}">
+    <span class="lbl">{{ s.name }}<em>{{ pct(s.size, sm.total) }} of the disk</em></span>
+    {% if s.known %}<b>{{ s.size|size }}</b><p>{{ s.count }}</p>{{ partlines(s) }}
+      {% if s.queued %}<div class="pl"><i class="sw q"></i><span class="n">Queued, not on the disk yet</span><span class="v">{{ s.queued|size }}</span></div>{% endif %}
+      {% if s.older %}<div class="hint">{{ s.older_what or 'Older versions' }} take {{ s.older|size }}. {{ s.older_hint }}</div>{% endif %}
+    {% else %}<b>…</b><p>{{ 'Counting…' if running or s.key == 'library' else 'Not worked out yet' }}</p>{% endif %}
+  </a>{% endfor %}
+  {% set m = sm.mirror %}
+  <a class="sbox" href="{{ url_for('mirror_page') }}" style="--c:{{ sm.mirror_colour }}">
+    <span class="lbl">Mirror{% if m %}<em>on {{ m.target }}</em>{% endif %}</span>
+    {% if m %}<b>{{ m.size|size }}</b><p>second copy{% if m.total %} · {{ m.free|size }} free of {{ m.total|size }} there{% endif %}{% if m.at %} · last run {{ m.at|int|timestamp }}{% endif %}</p>
+      {{ mirrorbar(m) }}{{ mirrorlines(m) }}
+    {% else %}<b>–</b><p>Not set up. Keep a second copy of what matters on another NAS.</p>{% endif %}
+  </a>
+</div>
+{% elif view == 'b' %}
+<div class="card">
+  <div class="row cardhead" style="justify-content:space-between"><h2>Where your space goes</h2>{{ stamp(sm, running) }}</div>
+  <div class="dwrap">
+    {{ ring(sm.sections|selectattr('size')|map(attribute='size')|list, sm.sections|selectattr('size')|list, sm.other, sm.total, sm.free|size, 'free of ' ~ (sm.total|size)) }}
+    {{ table(sm) }}
+  </div>
+</div>
+{% if sm.mirror %}{% set m = sm.mirror %}<div class="card"><div class="row cardhead" style="justify-content:space-between"><h2 class="spwrap">Second copy on {{ m.target }}</h2><span class="muted">{% if m.total %}{{ m.free|size }} free of {{ m.total|size }} there{% endif %}{% if m.at %} · last run {{ m.at|int|timestamp }}{% endif %}</span></div>
+  {{ mirrorbar(m) }}{{ mirrorlines(m) }}</div>{% endif %}
+{% elif view == 'c' %}
+<div class="card">
+  <div class="row cardhead" style="justify-content:space-between"><h2>Map of the disk</h2>{{ stamp(sm, running) }}</div>
+  {% if sm.total %}<p class="muted" style="margin:0 0 10px">{{ sm.used|size }} used · {{ sm.free|size }} free of {{ sm.total|size }} · a block's area is its size</p>
+  <div class="tmap" role="img" aria-label="Map of the disk: each block's area is its size">
+    {% for b in dmap %}{% set tiny = b.h < 7 or b.w < 6 %}
+    {% if b.kind == 'free' %}<div class="free{{ ' tiny' if tiny }}" style="{{ box(b) }}" title="Free: {{ b.size|size }}"><b>Free {{ b.size|size }}</b>{% if sm.queued_all %}<span class="l2">{{ sm.queued_all|size }} needed by the queue</span>{% endif %}</div>
+    {% elif b.kind == 'other' %}<div class="dark{{ ' tiny' if tiny }}" style="{{ box(b) }};background:{{ sm.other_colour }}" title="Other files: {{ b.size|size }}"><b>Other files</b><span class="l2">{{ b.size|size }} · not from this app</span></div>
+    {% elif b.kind == 'part' %}<div class="{{ 'tiny' if tiny }}" style="{{ box(b) }};background:{{ b.sec.colour }}" title="{{ b.sec.name }}, {{ b.part.label }}: {{ b.size|size }}"><b>{{ b.sec.name }}</b><span class="l2">{{ b.size|size }} · {{ b.part.label }}</span></div>
+    {% else %}<div class="{{ 'tiny' if tiny }}" style="{{ box(b) }};background:{{ b.sec.colour }}" title="{{ b.sec.name }}: {{ b.size|size }}"><b>{{ b.sec.name }}</b><span class="l2">{{ b.size|size }}</span></div>{% endif %}
+    {% endfor %}
+  </div>{% endif %}
+  <div class="tlist">
+    {% for s in sm.sections %}<div><div class="pl"><i class="sw" style="background:{{ s.colour }}"></i><span class="n"><a href="{{ url_for(s.ep) }}"><b>{{ s.name }}</b></a></span><span class="v"><b>{{ s.size|size if s.known else '…' }}</b></span></div>
+      {% for p in s.parts if s.parts|length > 1 %}<div class="pl{{ hl(p) }} sub"><span class="n">{{ p.label }}</span><span class="v muted">{{ p.size|size if p.size else '–' }}</span></div>{% endfor %}
+      {% if s.queued %}<div class="pl sub"><span class="n">Queued, not on the disk yet</span><span class="v muted">{{ s.queued|size }}</span></div>{% endif %}</div>{% endfor %}
+    <div><div class="pl"><i class="sw" style="background:{{ sm.other_colour }}"></i><span class="n"><b>Other files</b></span><span class="v"><b>{{ sm.other|size }}</b></span></div><div class="pl sub"><span class="n muted">On this volume, not from this app</span></div>
+      {% if sm.mirror %}<div class="pl" style="margin-top:8px;min-width:0;max-width:100%"><i class="sw" style="background:{{ sm.mirror_colour }}"></i><span class="n"><a href="{{ url_for('mirror_page') }}"><b>Mirror on {{ sm.mirror.target }}</b></a></span><span class="v"><b>{{ sm.mirror.size|size }}</b></span></div>{% if sm.mirror.total %}<div class="pl sub"><span class="n muted">{{ sm.mirror.free|size }} free there</span></div>{% endif %}{% endif %}</div>
+  </div>
+</div>
+{% endif %}
+{% if sm.over or sm.shared_copies %}<p class="muted spnote">{% if sm.over %}The sections add up to more than the disk uses: {% endif %}copies that share their space (Find duplicates) are counted at full size{% if sm.over %}, so "Other files" shows 0{% endif %}.</p>{% endif %}
+{% if sm.errors %}<p class="err">Couldn't work out: {{ sm.errors|join('; ') }}</p>{% endif %}
+{% endmacro %}
+
+{% macro box(b) %}left:{{ '%.3f'|format(b.x) }}%;top:{{ '%.3f'|format(b.y) }}%;width:{{ '%.3f'|format(b.w) }}%;height:{{ '%.3f'|format(b.h) }}%{% endmacro %}
+
+{% macro ring(sizes, secs, other, total, big, small, cls='') %}
+<div class="donut {{ cls }}"><svg viewBox="0 0 42 42" aria-hidden="true">
+  <circle cx="21" cy="21" r="15.9" fill="none" stroke="#0E1618" stroke-width="5.5"/>
+  {% set ns = namespace(off=0) %}
+  {% for s in secs %}{% set p = 100 * s.size / total if total else 0 %}{% set d = [p - 0.6, 0.4]|max %}
+  <circle cx="21" cy="21" r="15.9" fill="none" stroke="{{ s.colour }}" stroke-width="5.5" pathLength="100" stroke-dasharray="{{ '%.3f'|format(d) }} {{ '%.3f'|format(100 - d) }}" stroke-dashoffset="{{ '%.3f'|format(-ns.off) }}"><title>{{ s.name }}: {{ s.size|size }}</title></circle>
+  {% set ns.off = ns.off + p %}{% endfor %}
+  {% if other and total %}{% set p = 100 * other / total %}<circle cx="21" cy="21" r="15.9" fill="none" stroke="{{ secs[0].other_colour if secs and secs[0].other_colour else '#5d6e6a' }}" stroke-width="5.5" pathLength="100" stroke-dasharray="{{ '%.3f'|format([p - 0.6, 0.4]|max) }} {{ '%.3f'|format(100 - [p - 0.6, 0.4]|max) }}" stroke-dashoffset="{{ '%.3f'|format(-ns.off) }}"><title>Other files: {{ other|size }}</title></circle>{% endif %}
+</svg><div class="ctr"><b>{{ big }}</b><span>{{ small }}</span></div></div>{% endmacro %}
+
+{% macro table(sm) %}
+<table class="stable">
+  <thead><tr><th>What</th><th class="num">Size</th><th class="num">Of the disk</th><th class="bcell">Share of the disk</th></tr></thead>
+  <tbody>
+  {% for s in sm.sections %}
+  <tr class="sec"><td><span class="nm"><i class="sw" style="background:{{ s.colour }}"></i><a href="{{ url_for(s.ep) }}">{{ s.name }}</a></span></td><td class="num">{{ s.size|size if s.known else '…' }}</td><td class="num">{{ pct(s.size, sm.total) }}</td>
+    <td class="bcell"><div class="hb"><i style="width:{{ w(s.size, sm.total) }}%;background:{{ s.colour }}"></i></div></td></tr>
+  {% for p in s.parts if s.parts|length > 1 %}
+  <tr class="sub{{ hl(p) }}"><td>{{ p.label }}</td><td class="num">{{ p.size|size if p.size else '–' }}</td><td class="num">{{ pct(p.size, s.size) }} of it</td>
+    <td class="bcell"><div class="hb sub"><i style="width:{{ w(p.size, sm.total) }}%;background:{{ tint(s.colour, 1) }}"></i></div></td></tr>
+  {% endfor %}
+  {% if s.queued %}<tr class="sub"><td>Queued, not on the disk yet</td><td class="num">{{ s.queued|size }}</td><td class="num"></td><td class="bcell"></td></tr>{% endif %}
+  {% endfor %}
+  <tr class="sec"><td><span class="nm"><i class="sw" style="background:{{ sm.other_colour }}"></i>Other files on this volume</span></td><td class="num">{{ sm.other|size }}</td><td class="num">{{ pct(sm.other, sm.total) }}</td><td class="bcell"><div class="hb"><i style="width:{{ w(sm.other, sm.total) }}%;background:{{ sm.other_colour }}"></i></div></td></tr>
+  <tr class="sec"><td><span class="nm"><i class="sw free"></i>Free</span></td><td class="num">{{ sm.free|size }}</td><td class="num">{{ pct(sm.free, sm.total) }}</td><td class="bcell muted">{% if sm.queued_all %}{{ sm.queued_all|size }} of it is needed by the queue{% endif %}</td></tr>
+  </tbody>
+</table>{% endmacro %}
+
+{# ---------------- a section's page ---------------- #}
+{% macro page(sm, key, view, running, pmap) %}
+{% if key == 'mirror' %}{% set m = sm.mirror %}
+<div class="card spacecard" style="--c:{{ sm.mirror_colour }}">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">Space</h2>{{ stamp(sm, running) }}</div>
+  {% if m %}<div class="headline"><span class="big spwrap">{{ m.size|size }} <small>chosen for the mirror on {{ m.target }}</small></span>
+    {% if m.total %}<span class="muted">{{ m.free|size }} free of {{ m.total|size }} there{% if m.todo %} · {{ m.todo|size }} still to copy{% endif %}</span>{% endif %}</div>
+  {{ mirrorbar(m) }}{{ mirrorlines(m) }}
+  {% else %}<p class="muted">Not set up yet: once a second NAS is set below, this shows what the copy takes there and how much room is left.</p>{% endif %}
+</div>
+{% else %}{% set s = sm.by[key] %}
+<div class="card spacecard" style="--c:{{ s.colour }}">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">Space</h2>{{ stamp(sm, running) }}</div>
+  {% if not s.known %}<p class="muted">{{ 'Working the sizes out…' if running else 'Not worked out yet: press Refresh.' }}</p>
+  {% elif view == 'b' %}
+  <div class="b3">
+    <div class="tile">{{ ring([s.size], [s], 0, sm.total, pct(s.size, sm.total), 'of the disk', 'sm') }}<div><span class="lbl">{{ s.name }} uses</span><b>{{ s.size|size }}</b><p>{{ s.count }}</p></div></div>
+    {% if s.older %}<div class="tile"><div><span class="lbl">{{ s.older_what or 'Older versions' }}</span><b class="warn">{{ s.older|size }}</b><p>{{ pct(s.older, s.size) }} of {{ s.name }}. {{ s.older_hint }}</p></div></div>
+    {% elif s.queued %}<div class="tile"><div><span class="lbl">Queue still needs</span><b class="acc">{{ s.queued|size }}</b><p>{{ s.size|size }} already part-downloaded</p></div></div>
+    {% else %}{% set big = s.parts|sort(attribute='size', reverse=true)|first %}<div class="tile"><div><span class="lbl">Biggest part</span><b>{{ big.size|size if big else '–' }}</b><p>{{ big.label if big else '' }}</p></div></div>{% endif %}
+    <div class="tile"><div><span class="lbl">Free on the {{ 'computer' if standalone else 'NAS' }}</span>{% if sm.total %}<b class="good">{{ sm.free|size }}</b><p>of {{ sm.total|size }}{% if s.queued %} · {{ [sm.free - s.queued, 0]|max|size }} after the queue{% endif %}</p>{% else %}<b>…</b><p>{{ archive.reason if archive and not archive.ok and archive.reason else ("The archive isn't connected." if archive and not archive.ok else "Reading the free space…") }}</p>{% endif %}</div></div>
+  </div>
+  <table class="stable"><tbody>{% for p in s.parts %}
+    <tr class="sec{{ hl(p) }}"><td><span class="nm"><i class="sw" style="background:{{ tint(s.colour, loop.index0) }}"></i>{{ p.label }}</span></td><td class="muted">{{ p.note }}</td><td class="num">{{ p.size|size if p.size else '–' }}</td><td class="num">{{ pct(p.size, s.size) }}</td>
+      <td class="bcell"><div class="hb"><i style="width:{{ w(p.size, s.size) }}%;background:{{ tint(s.colour, loop.index0) }}"></i></div></td></tr>{% endfor %}
+  </tbody></table>
+  {% elif view == 'c' %}
+  <div class="row" style="justify-content:space-between;margin-top:8px"><span><b style="font-size:18px">{{ s.size|size }}</b>{% if sm.total %} <span class="muted">· {{ pct(s.size, sm.total) }} of the disk · {{ sm.free|size }} free</span>{% endif %}</span></div>
+  <div class="bar" style="height:8px;margin:10px 0 12px;min-width:0"><i style="width:{{ [100 * s.size / sm.total if sm.total else 0, 1]|max }}%;background:{{ s.colour }}"></i></div>
+  {% if pmap %}<div class="tmap sm" role="img" aria-label="What {{ s.name }} holds: each block's area is its size">
+    {% for b in pmap %}<div class="{{ 'tiny' if b.h < 12 or b.w < 6 }}" style="{{ box(b) }};background:{{ tint(s.colour, b.i) }}" title="{{ b.part.label }}: {{ b.part.size|size }}"><b>{{ b.part.label }}</b><span class="l2">{{ b.part.size|size }}</span></div>{% endfor %}
+  </div>{% endif %}
+  <div class="tlist">{% for p in s.parts %}<div class="pl{{ hl(p) }}"><i class="sw" style="background:{{ tint(s.colour, loop.index0) }}"></i><span class="n">{{ p.label }}</span><span class="muted">{{ p.note }}</span><span class="v">{{ p.size|size if p.size else '–' }}</span></div>{% endfor %}</div>
+  {% else %}
+  {% if sm.total %}
+  <div class="headline"><span class="big">{{ s.size|size }} <small>used by {{ s.name }}</small></span>
+    <span class="muted">{{ pct(s.size, sm.total) }} of the disk · {{ sm.free|size }} free of {{ sm.total|size }}{% if s.queued %} · the queue needs {{ s.queued|size }} more{% endif %}</span></div>
+  {{ diskbar(sm, only=key, slim=true) }}
+  <div class="splegend"><span><i class="sw" style="background:{{ s.colour }}"></i>{{ s.name }}</span><span><i class="sw" style="background:#33474a"></i>Everything else {{ [sm.used - s.size, 0]|max|size }}</span><span><i class="sw free"></i>Free {{ sm.free|size }}</span>{% if s.queued %}<span><i class="sw q"></i>Queued {{ s.queued|size }}</span>{% endif %}</div>
+  {% else %}<div class="headline"><span class="big">{{ s.size|size }} <small>used by {{ s.name }}</small></span></div>{% endif %}
+  <div class="parts">{% for p in s.parts %}
+    <div class="chip{{ hl(p) }}"><span class="t" title="{{ p.label }}"><i class="sw" style="background:{{ tint(s.colour, loop.index0) }}"></i>{{ p.label }}</span>
+      <b>{{ p.size|size if p.size else '–' }}</b><span class="muted">{{ p.note }}{% if p.size and s.size %} · {{ pct(p.size, s.size) }} of {{ s.name }}{% endif %}</span>
+      <div class="bar"><i style="width:{{ w(p.size, s.size) }}%;background:{{ tint(s.colour, loop.index0) }}"></i></div></div>{% endfor %}
+  </div>
+  {% endif %}
+  {% if s.older and view != 'b' %}<div class="hint">{{ s.older_what or 'Older versions' }} take {{ s.older|size }} ({{ pct(s.older, s.size) }} of {{ s.name }}). {{ s.older_hint }}</div>{% endif %}
+  {% if key == 'library' and s.shared_copies %}<p class="muted spnote">Copies that Find duplicates made share their space are counted here at full size, like a file list shows them.</p>{% endif %}
+</div>
+{% endif %}
+{% endmacro %}

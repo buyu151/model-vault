@@ -7705,3 +7705,254 @@ def test_changed_upstream_review_round6(monkeypatch, tmp_path):
         assert jobs._kept_copy(rows["r6f"])
     finally:
         os.remove(dest)
+
+
+# ---------- v5.26 space views ----------
+import space  # noqa: E402
+
+
+def test_space_views_add_and_off_restores(c, monkeypatch):
+    """Each view adds its space card to Home and the section pages; Off shows the pages as before; the
+    choice is kept in data/ui.json; nothing existing is removed from Home."""
+    monkeypatch.setattr(space, "refresh", lambda *a, **k: False)       # no side thread in this test
+    monkeypatch.setattr(space, "_state", {"data": {"at": time.time(), "errors": [], "mirror": None, "sections": {
+        "repos": {"size": 30 * 2**30, "count": "2 repos", "older": 20 * 2**30, "parts": [
+            {"label": "Code (Git copies)", "size": 2**30, "note": "2 repos"},
+            {"label": "Releases: newest of each repo", "size": 9 * 2**30, "note": "2 releases"},
+            {"label": "Releases: older versions", "size": 20 * 2**30, "note": "5 releases", "older": True}]},
+        "installers": {"size": 3 * 2**30, "count": "1 app", "older": 2**30, "parts": [
+            {"label": "Newest versions", "size": 2 * 2**30, "note": "1 file"},
+            {"label": "Older versions", "size": 2**30, "note": "1 file", "older": True}]},
+        "offline": {"size": 2**30, "count": "1 of 7 parts kept", "parts": [{"label": "Docker images", "size": 2**30, "note": ""}]}}},
+        "running": False, "loaded": True})
+    for v in ("a", "b", "c"):
+        r = c.post("/space/view", data={"csrf": c.token, "view": v, "next": "/repos"})
+        assert r.status_code == 302 and r.headers["Location"].endswith("/repos")
+        assert space.view() == v
+        home = c.get("/").get_data(as_text=True)
+        assert ("Map of the disk" if v == "c" else "Where your space goes") in home
+        for keep in ("Still to download", "Downloading next", "Recently finished", "By app", "Second copy"):
+            assert keep in home                  # everything Home had stays
+        page = c.get("/repos").get_data(as_text=True)
+        assert "Releases: older versions" in page and "GitHub repositories" in page
+        assert c.get("/installers").status_code == 200 and c.get("/offline").status_code == 200
+        assert c.get("/downloads").status_code == 200 and c.get("/library").status_code == 200
+        assert c.get("/mirror").status_code == 200
+        assert ('class="nsz"' in home) == (v == "c")           # view C: sizes in the menu
+    c.post("/space/view", data={"csrf": c.token, "view": "off", "next": "/"})
+    off = c.get("/").get_data(as_text=True)
+    assert "Where your space goes" not in off and "Map of the disk" not in off and 'name="view"' in off
+    assert "Releases: older versions" not in c.get("/repos").get_data(as_text=True)
+    assert c.post("/space/view", data={"csrf": c.token, "view": "zzz"}).status_code == 400
+    for bad in ("//evil.example/", "/\t/evil.com", "/x\r\n", "/\\evil.com", "http://evil.com/", "/\x00/evil.com"):
+        r = c.post("/space/view", data={"csrf": c.token, "view": "a", "next": bad})
+        assert r.status_code == 302 and r.headers["Location"] in ("/", "http://localhost/"), (bad, r.headers["Location"])
+    from urllib.parse import urlsplit
+    for ok in ("/pcs/Living Room/send", "/ /evil.com"):        # a plain space stays on this app (a PC's name)
+        loc = c.post("/space/view", data={"csrf": c.token, "view": "a", "next": ok}).headers["Location"]
+        assert urlsplit(loc).netloc in ("", "localhost") and urlsplit(loc).path.replace("%20", " ") == ok, loc
+    c.post("/space/view", data={"csrf": c.token, "view": "a", "next": "/"})
+
+
+def test_space_numbers(monkeypatch, tmp_path):
+    lib = {"lms": [{"name": "a/b", "size": 10}, {"name": "nas-converted/x-GGUF", "size": 4}], "ollama": [{"name": "m", "size": 6}],
+           "comfy": [], "hf": [], "colibri": []}
+    s = space._library(lib)
+    assert s["size"] == 20 and [p["label"] for p in s["parts"]] == ["LM Studio", "Made here (Make GGUF)", "Ollama"]
+    assert space._library(None) is None
+    sm = space.summary({"total": 1000, "free": 400}, {"sections": {"repos": {"size": 100, "parts": []}}}, {"library": s})
+    assert sm["used"] == 600 and sm["other"] == 600 - 120 and sm["by"]["library"]["size"] == 20
+    assert sm["by"]["installers"]["known"] is False
+    # other files never negative (hard links counted twice), queue projection capped at free space
+    sm = space.summary({"total": 100, "free": 10}, {"sections": {"repos": {"size": 500, "parts": []},
+                                                                 "downloads": {"size": 0, "parts": [], "queued": 50}}})
+    assert sm["other"] == 0 and sm["queued"] == 10 and sm["queued_all"] == 50
+    # treemap: every block inside the box, areas proportional
+    tm = space.treemap([("a", 60), ("b", 30), ("c", 10), ("z", 0)])
+    assert len(tm) == 3
+    for (k, sz), x, y, w, h in tm:
+        assert -1e-6 <= x and x + w <= 100 + 1e-6 and -1e-6 <= y and y + h <= 100 + 1e-6
+        assert abs(w * h - sz * 100) < 1e-6
+    # view setting: unknown values fall back to the default; a broken ui.json too
+    monkeypatch.setattr(space, "DATA_DIR", str(tmp_path))
+    assert space.view() == space.DEFAULT_VIEW
+    space.set_view("b")
+    assert space.view() == "b"
+    (tmp_path / "ui.json").write_text("[1,2")
+    assert space.view() == space.DEFAULT_VIEW
+    with pytest.raises(ValueError):
+        space.set_view("x")
+
+
+def test_space_refresh_reads_once_and_keeps_numbers(monkeypatch):
+    """Worked out on a side thread only when old (or forced), saved for after a restart."""
+    calls = []
+    monkeypatch.setattr(space, "compute", lambda lib, ok=None: calls.append(1) or {"at": time.time(), "sections": {"repos": None}, "errors": []})
+    monkeypatch.setattr(space, "_state", {"data": None, "running": False, "loaded": True})
+    assert space.refresh(lambda: None) is True
+    wait_for(lambda: not space._state["running"])
+    assert space.refresh(lambda: None) is False and len(calls) == 1          # fresh: not again
+    assert space.refresh(lambda: None, force=True) is True
+    wait_for(lambda: not space._state["running"])
+    assert len(calls) == 2
+    assert main.runstate.load("space").get("at")
+
+
+def test_space_real_sections_and_mirror(monkeypatch):
+    """compute() on the test archive runs every real section (no mocks) and a section error never hides the
+    others; a run that loses the archive halfway saves nothing; the Mirror card moves a finished run's numbers on."""
+    d = space.compute(library.cached(), lambda: True)
+    assert d is not None and set(d["sections"]) == {"library", "repos", "installers", "downloads", "offline"}
+    assert d["sections"]["repos"] is not None and d["sections"]["installers"] is not None and d["sections"]["offline"] is not None
+    assert [p["label"] for p in d["sections"]["repos"]["parts"]] == ["Code (Git copies)", "Releases Trim keeps", "Releases Trim would delete"]
+    calls = []
+    assert space.compute(None, lambda: calls.append(1) or len(calls) < 3) is None        # archive gone halfway: nothing
+    import mirror
+    monkeypatch.setattr(mirror, "settings", lambda *a, **k: {"target": "second"})
+    rec = {"finished": True, "copied_bytes": 30, "left_out_bytes": 0, "free": 100, "total": 500, "at": 1,
+           "items": [{"label": "Repos", "bytes": 50, "todo_bytes": 30}]}
+    monkeypatch.setattr(space.runstate, "load", lambda name: rec if name == "mirror" else {})
+    m = space._mirror()
+    assert m["free"] == 70 and m["todo"] == 0 and m["size"] == 50 and not m["asof_start"]
+    rec["finished"] = False
+    m = space._mirror()
+    assert m["free"] == 100 and m["todo"] == 30 and m["size"] == 20 and m["asof_start"]
+
+
+def test_space_review_round2(c, monkeypatch, tmp_path):
+    """Shared Ollama blobs count once; Repos split older releases from filtered-out files in Trim's order;
+    the Mirror card keeps the last reachable run; a stuck run doesn't block Refresh for ever; a busy NAS
+    doesn't start a refresh; the page never reloads by itself."""
+    # Ollama: two tags sharing blob "a" take a + b + c, not both listed sizes
+    for name, n in (("a", 90), ("b", 10), ("c", 20)):
+        os.makedirs(tmp_path / "Ollama/models/blobs", exist_ok=True)
+        (tmp_path / "Ollama/models/blobs" / name).write_bytes(b"x" * n)
+    monkeypatch.setattr(space, "MODELS_ROOT", str(tmp_path))
+    bl = lambda *n: ["Ollama/models/blobs/" + x for x in n]     # noqa: E731
+    lib = {"ollama": [{"name": "m:1", "size": 100, "blobs": bl("a", "b")}, {"name": "m:2", "size": 110, "blobs": bl("a", "c")}]}
+    sizes = space._ollama_blobs(lib)
+    assert sizes == {bl("a")[0]: 90, bl("b")[0]: 10, bl("c")[0]: 20}
+    o = space._library(lib, sizes)["parts"][0]
+    assert o["size"] == 120 and "shared parts counted once" in o["note"]
+    assert space._library(lib)["parts"][0]["size"] == 210         # before the first sizes: listed sizes
+    # Repos: one release beyond the newest N, and two files the filter leaves out of a kept release
+    import repos
+    rdir = tmp_path / "rel"
+    rdir.mkdir()
+    (rdir / "releases.json").write_text(json.dumps({k: {"files": ["f"]} for k in ("v1", "v2", "v3")}))
+    monkeypatch.setattr(repos, "load", lambda: {"release_files": 2})
+    monkeypatch.setattr(repos, "listing", lambda: {"repos": [{"slug": "a/b", "present": True, "size": 5, "release_size": 1000, "release_filter": "win", "releases": True},
+                                                         {"slug": "c/d", "present": True, "size": 0, "release_size": 50, "releases": False}]})
+    monkeypatch.setattr(repos, "releases_dir", lambda slug: str(rdir))
+    monkeypatch.setattr(repos, "_trim_plan", lambda slug, keep, flt="": (
+        [("v1", [("x", 300)])] if keep else [("v1", [("x", 300)]), ("v3", [("y", 50), ("z", 20)])]))
+    r = space._repos()
+    got = {p["label"]: (p["size"], p["note"]) for p in r["parts"]}
+    assert got == {"Code (Git copies)": (5, "2 repos"), "Releases Trim keeps": (680, "5 releases"),
+                   "Releases Trim would delete": (300, "1 release"), "Files the release filters leave out": (70, "2 files")}
+    assert r["older"] == 370 and r["size"] == 1055       # c/d has Releases off: Trim never touches it, all kept
+    with pytest.raises(space._Stopped):
+        space._repos(lambda: False)
+    # Mirror: an unreachable run keeps showing the last reachable one, saying why
+    import mirror
+    monkeypatch.setattr(mirror, "settings", lambda *a, **k: {"target": "second"})
+    store = {"mirror": {"finished": True, "at": 5, "free": 100, "total": 500, "copied_bytes": 0, "items": [{"label": "Repos", "bytes": 50}]}}
+    monkeypatch.setattr(space.runstate, "load", lambda name: dict(store.get(name, {})))
+    monkeypatch.setattr(space.runstate, "save", lambda name, d: store.__setitem__(name, d))
+    monkeypatch.setitem(space._state, "mirror_good", None)
+    assert space._mirror()["size"] == 50 and store["space-mirror"]["at"] == 5
+    store["mirror"] = {"finished": False, "at": 9, "items": [], "error": "Can't reach the second NAS"}
+    monkeypatch.setitem(space._state, "mirror_good", None)       # as after a restart: read from the saved copy
+    m = space._mirror()
+    assert m["size"] == 50 and m["failed"] == "Can't reach the second NAS" and m["at"] == 5
+    # a run still "running" hours later is taken as stuck
+    monkeypatch.setattr(space, "compute", lambda lib, ok=None: None)
+    monkeypatch.setitem(space._state, "running", True)
+    monkeypatch.setitem(space._state, "started", time.time() - 60)
+    assert not space.refresh(lambda: None, force=True)
+    monkeypatch.setitem(space._state, "started", time.time() - space.STUCK_AFTER - 1)
+    assert space.refresh(lambda: None, force=True)
+    wait_for(lambda: not space._state["running"], 10)
+    # a busy NAS: the page shows the last numbers and starts nothing
+    calls = []
+    monkeypatch.setattr(space, "refresh", lambda *a, **k: calls.append(1))
+    import nasload
+    monkeypatch.setattr(nasload, "busy_psi", lambda *a, **k: "disks 60%")
+    space.set_view("a")
+    assert c.get("/").status_code == 200 and not calls
+    monkeypatch.setattr(nasload, "busy_psi", lambda *a, **k: None)
+    c.get("/")
+    assert calls
+    tpl = open(os.path.join(os.path.dirname(space.__file__), "templates", "_space.html"), encoding="utf-8").read()
+    assert "location.reload" not in tpl and "New sizes are ready" in tpl
+
+
+def test_space_review_round3(monkeypatch):
+    """Numbers missing shared Ollama blob sizes are worked out again early (not before EARLY_AFTER); the
+    filter line counts files as Trim's preview does (no .sha256)."""
+    lib = {"ollama": [{"name": "m:1", "size": 10, "blobs": ["Ollama/models/blobs/a"]}]}
+    monkeypatch.setattr(space, "compute", lambda lib, ok=None: None)
+    monkeypatch.setitem(space._state, "running", False)
+    monkeypatch.setitem(space._state, "loaded", True)
+    monkeypatch.setitem(space._state, "data", {"at": time.time() - 60, "sections": {"x": 1}, "ollama_blobs": {}})
+    assert not space.refresh(lambda: lib)                       # too soon
+    space._state["data"]["at"] = time.time() - space.EARLY_AFTER - 1
+    assert space.refresh(lambda: lib)                           # blobs missing: early refresh
+    wait_for(lambda: not space._state["running"], 10)
+    space._state["data"]["ollama_blobs"] = {"Ollama/models/blobs/a": 10}
+    assert not space.refresh(lambda: lib)                       # all known: waits for MAX_AGE
+    import repos
+    monkeypatch.setattr(repos, "load", lambda: {"release_files": 0})
+    monkeypatch.setattr(repos, "listing", lambda: {"repos": [{"slug": "a/b", "release_size": 100, "release_filter": "win", "releases": True}]})
+    monkeypatch.setattr(repos, "releases_dir", lambda slug: "/nonexistent")
+    monkeypatch.setattr(repos, "_trim_plan", lambda slug, keep, flt="": [("v1", [("/x/a.zip", 40), ("/x/a.zip.sha256", 1)])] if flt else [])
+    f = [p for p in space._repos()["parts"] if p["label"].startswith("Files the")][0]
+    assert f["size"] == 41 and f["note"] == "1 file"
+
+
+def test_space_review_round4(monkeypatch, tmp_path):
+    """A blob that can't be read counts at the model's listed size and never makes every page refresh early;
+    downloaded bytes of a job with unknown size are counted."""
+    monkeypatch.setattr(space, "MODELS_ROOT", str(tmp_path))
+    lib = {"ollama": [{"name": "m:1", "size": 10, "blobs": ["Ollama/models/blobs/gone"]}]}
+    sizes = space._ollama_blobs(lib)
+    assert sizes == {"Ollama/models/blobs/gone": None}
+    assert space._library(lib, sizes)["parts"][0]["size"] == 10
+    assert not space._blobs_missing({"ollama_blobs": sizes}, lambda: lib)
+    import jobs
+    with jobs._db() as con:
+        con.execute("INSERT INTO jobs (batch, repo, revision, path, dest, target, size, done, status, created, updated) "
+                    "VALUES ('r4sz', 'a/b', 'main', 'f', '/tmp/r4sz-f', 'hf', 0, 123, 'running', 0, 0)")
+    try:
+        assert space._downloads()["size"] >= 123
+    finally:
+        with jobs._db() as con:
+            con.execute("DELETE FROM jobs WHERE batch='r4sz'")
+    assert all(x + w <= 100.0001 and y + h <= 100.0001 for _, x, y, w, h in space.treemap([("a", 1e12), ("b", 1), ("c", 1e-3)]))
+
+
+def test_space_review_round5(monkeypatch):
+    """A repo Trim can't read is named in the errors (counted as kept); a damaged space.json is ignored;
+    files that failed to copy to the second NAS are named on the Mirror card."""
+    import repos
+    monkeypatch.setattr(repos, "load", lambda: {"release_files": 1})
+    monkeypatch.setattr(repos, "listing", lambda: {"repos": [{"slug": "a/b", "release_size": 10, "releases": True}]})
+    monkeypatch.setattr(repos, "releases_dir", lambda slug: "/nonexistent")
+    monkeypatch.setattr(repos, "_trim_plan", lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("gone")))
+    r = space._repos()
+    assert r["older"] == 0 and r["errors"] and "a/b" in r["errors"][0]
+    monkeypatch.setitem(space._state, "loaded", False)
+    monkeypatch.setitem(space._state, "data", None)
+    monkeypatch.setattr(space.runstate, "load", lambda name: {"sections": {"x": 1}, "at": "soon"} if name == "space" else {})
+    assert space.get()[0] is None
+    for bad in ({"sections": [1], "at": 1}, {"sections": {"x": {"size": "big"}}, "at": 1},
+                {"sections": {"x": {"size": 1, "parts": [{"size": None}]}}, "at": 1}):
+        assert not space._sane(bad)
+    assert space._sane({"sections": {"x": {"size": 1, "parts": [{"size": 1}]}, "y": None}, "at": 1})
+    import mirror
+    monkeypatch.setattr(mirror, "settings", lambda *a, **k: {"target": "second"})
+    rec = {"finished": True, "at": 1, "free": 10, "total": 20, "items": [{"label": "Repos", "bytes": 5}], "failed": ["x: denied"]}
+    monkeypatch.setattr(space.runstate, "load", lambda name: rec if name == "mirror" else {})
+    monkeypatch.setattr(space.runstate, "save", lambda *a: None)
+    monkeypatch.setitem(space._state, "mirror_good", None)
+    assert space._mirror()["failed_files"] == 1

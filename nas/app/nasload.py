@@ -55,6 +55,22 @@ def _iowait():
     return 100.0 * (now[1] - prev[1]) / (now[0] - prev[0])
 
 
+def busy_psi():
+    """Like busy(), from the kernel's pressure info only, or None without it. Reads nothing that busy()'s
+    fallback keeps between calls, so calling it often never shortens the scanner's own sampling."""
+    if OFF:
+        return None
+    io = _psi("io")
+    if io is None:
+        return None
+    if io >= IO_FULL:
+        return f"disks {io:.0f}%"
+    mem = _psi("memory")
+    if mem is not None and mem >= MEM_FULL:
+        return f"memory {mem:.0f}%"
+    return None
+
+
 def busy(calm=False):
     """Why the NAS counts as busy right now ('disks 41%', 'memory 15%'), or None. calm=True uses the lower
     'carry on' thresholds, so a level hovering at the limit doesn't start and stop the work every few seconds."""

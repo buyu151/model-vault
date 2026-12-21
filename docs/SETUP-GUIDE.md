@@ -831,6 +831,19 @@ The files go to `LM_Studio/models/nas-converted/<model>-GGUF/`, with the model's
 
 The converting is done by the **gguf-worker** container, which `docker compose up` installs and starts with the app (no network, archive read-only except its own work folder `nas-converted/.gguf-work`, at most 1024 processes, lowest priority, frozen during **Pause everything**; the app itself checks the finished files and copies them into place as new files). If a big model fails with "ran out of memory", raise `GGUF_MEM_LIMIT` in `.env`. If it isn't running, the page shows the commands to start it, with and without internet (from the copy the Offline kit saved). Details: `nas/DEPLOY-NAS.md`, "Make GGUF". Not available when the app runs on a PC or laptop (Part 10).
 
+### 9.15 Space views: what each part takes
+
+Home's **Where your space goes** and the **Space** card at the top of **Library**, **Repos**, **Installers**, **Offline kit**, **Downloads** and **Mirror** show how much each part of the archive takes, next to the free space, with a breakdown: per app in the Library (and what Make GGUF made; Ollama models that share parts count them once), code vs the releases **Trim release files** keeps vs the older ones it would delete vs the files a repo's filter leaves out on Repos, newest vs older versions on Installers, each part of the Offline kit, part-downloaded files vs what the queue still needs, and what the Mirror copies to the second NAS (with the free space there from its last run). Older versions are highlighted, with a pointer to the button that frees them (**Trim release files** on Repos, **Keep newest** on Installers). "Other files on this volume" is space used by files this app doesn't keep. Copies that **Find duplicates** made share their space are counted at full size, so the sections can add up to more than the disk uses (Home says so).
+
+Pick how they look under **Space view** at the bottom of Home:
+
+- **A** (default): a coloured bar of the whole disk plus a box per section.
+- **B**: a ring chart and a table.
+- **C**: a map of the disk where each block's area is its size, and each section's size in the menu.
+- **Off**: the pages without the space views, as before (only the **Space view** choice stays at the bottom of Home, so you can turn them back on).
+
+`SPACE_VIEW=a` (or `b`, `c`, `off`) in `.env` sets the default for a new install; the choice made on Home is kept in `data/ui.json`. The Library and Downloads numbers are always current (no disk reads). Repos, Installers and the Offline kit are worked out on a side thread when a page with a space view is opened and the last numbers are more than 30 minutes old (`SPACE_MAX_AGE_MINUTES`), or when you press **Refresh** (the automatic one waits while the NAS is busy, on Linux with pressure info), so an idle NAS keeps its disks asleep. Each card says when its numbers are from, and offers to show new ones when they're ready.
+
 ## Part 10: Run on a PC or laptop (no NAS)
 
 The app doesn't need a NAS or Docker. It can run on any Windows 10/11, macOS or Linux computer and keep the archive (models, Hugging Face downloads, installers, repos) on that computer's own disk or on a USB / external drive. Everything in Part 9 works the same way. The only difference is that "the NAS" is now the archive folder you pick.
