@@ -22,6 +22,10 @@ class HubError(Exception):
     pass
 
 
+class Mismatch(HubError):
+    """The downloaded file isn't the size or checksum it was queued with (often: it changed on Hugging Face)."""
+
+
 class Cancelled(Exception):
     pass
 
@@ -78,6 +82,10 @@ def list_files(repo, revision="main"):
         r.raise_for_status()
         raw.extend(r.json())
         url = r.links.get("next", {}).get("url")
+    return _files(raw), raw
+
+
+def _files(raw):
     files = []
     for e in raw:
         if e.get("type") != "file":
@@ -91,7 +99,30 @@ def list_files(repo, revision="main"):
             "git_oid": None if lfs else (e.get("oid") if re.fullmatch(r"[0-9a-f]{40}", e.get("oid") or "") else None),
         })
     files.sort(key=lambda f: f["path"].lower())
-    return files, raw
+    return files
+
+
+def file_info(repo, revision, path):
+    """The file as it is on Hugging Face now: {path, size, sha256, git_oid}, or None when it is gone.
+    Lists only the file's own folder. Raises HubError (or a requests error) when Hugging Face can't be asked."""
+    folder = path.rsplit("/", 1)[0] if "/" in path else ""
+    url = f"{ENDPOINT}/api/models/{repo}/tree/{quote(revision, safe='')}" + (f"/{quote(folder)}" if folder else "")
+    raw = []
+    first = True
+    while url:
+        r = requests.get(url, headers=_headers(), timeout=30)
+        if r.status_code == 404 and first:
+            return None          # the folder (or the repo / revision) is gone
+        first = False
+        if r.status_code == 401:
+            raise HubError("Hugging Face refused access (401)")
+        r.raise_for_status()
+        raw.extend(r.json())
+        url = r.links.get("next", {}).get("url")
+    for f in _files(raw):
+        if f["path"] == path:
+            return f
+    return None
 
 
 def security_status(repo):
@@ -196,10 +227,10 @@ def _download(repo, revision, path, dest, size, sha256, progress, should_stop, r
     got = os.path.getsize(part)
     if size and got != size:
         os.remove(part)
-        raise HubError(f"Size mismatch for {path}: expected {size}, got {got}. Partial file removed; queue it again.")
+        raise Mismatch(f"Size mismatch for {path}: expected {size}, got {got}. Partial file removed.")
     if (sha256 or git_oid) and not _matches(part, got, sha256, git_oid, should_stop):
         os.remove(part)
-        raise HubError(f"Checksum mismatch for {path}. Partial file removed; queue it again.")
+        raise Mismatch(f"Checksum mismatch for {path}. Partial file removed.")
     os.replace(part, dest)
     return "downloaded"
 

@@ -628,13 +628,21 @@ def downloads_parallel():
 @login_required
 def downloads_pause():
     if request.form.get("action") == "resume":
-        n = jobs.resume_all()
-        flash("Downloads resumed" + (f", including {n} file(s) you had stopped." if n else "."))
+        n, skipped = jobs.resume_all()
+        flash("Downloads resumed" + (f", including {n} file(s) you had stopped." if n else ".")
+              + (f" {skipped} stopped file(s) left stopped: a newer entry for the same file exists or it is queued, a "
+                 "copy reached the archive after it was queued, or the archive drive isn't connected." if skipped else ""))
     else:
         n = jobs.pause_all()
         flash("All downloads paused" + (f": {n} stopped mid-file and will carry on from there" if n else "")
               + ". Nothing new starts until you press Resume all, even after a restart.")
     return redirect(url_for("downloads"))
+
+
+def _downloads_tab():
+    """Back to the Downloads tab the action was pressed on (Queue, Failed or Finished)."""
+    tab = request.form.get("tab")
+    return redirect(url_for("downloads") + ("#" + tab if tab in ("failed", "finished") else ""))
 
 
 @app.post("/jobs/<int:job_id>/cancel")
@@ -649,19 +657,51 @@ def job_cancel(job_id):
 def job_discard(job_id):
     state, freed = jobs.discard(job_id)
     if state == "removed":
-        flash("Download cancelled and removed from the queue" + (f"; deleted {fmt_size(freed)} of partial download." if freed else "."))
+        flash("Download cancelled and removed from the queue" + (
+            "; its partial download was kept for another entry of the same file." if freed is None else
+            f"; deleted {fmt_size(freed)} of partial download." if freed else "."))
     elif state == "stopping":
-        flash("Cancelling: the download stops and its partial file is deleted in a few seconds.")
+        flash("Cancelling: the download stops and its partial file is deleted in a few seconds (unless another entry "
+              "of the same file still needs it).")
     elif state == "finished":
         flash("That file has finished downloading, so it was kept. Delete it from the NAS by hand if you don't want it.")
-    return redirect(url_for("downloads"))
+    return _downloads_tab()
 
 
 @app.post("/jobs/<int:job_id>/retry")
 @login_required
 def job_retry(job_id):
-    jobs.retry(job_id)
-    return redirect(url_for("downloads"))
+    why = jobs.retry(job_id)
+    if why == "newer":
+        flash("Not retried: a newer entry for the same file exists or it is already queued again.")
+    elif why == "there":
+        flash("Not retried: a copy of this file reached the archive after it was queued, so it was kept. To replace "
+              "it, queue the file again from the model's file list.")
+    elif why == "offline":
+        flash("Not retried: the archive drive isn't connected, so the archived copy can't be checked. Try again "
+              "once it is back.")
+    elif why == "gone":
+        flash("Not retried: that entry is no longer failed or stopped.")
+    return _downloads_tab()
+
+
+@app.post("/jobs/retry-failed")
+@login_required
+def jobs_retry_failed():
+    repo = (request.form.get("repo") or "").strip()
+    res = jobs.retry_failed(repo or None)
+    if res is None:
+        flash("Nothing retried: the archive drive isn't connected, so the archived copies can't be checked. "
+              "Try again once it is back.")
+        return _downloads_tab()
+    n, skipped = res
+    msg = f"{n} failed file(s) back in the queue." if n else ("" if skipped else "Nothing failed to retry.")
+    if skipped:
+        msg += (f" {skipped} failed file(s) left as they are: a newer entry for the same file exists or it is queued, "
+                "or a copy reached the archive after it was queued (queue the file again from the model's file list to "
+                "replace it).")
+    flash(msg.strip())
+    return _downloads_tab()
 
 
 @app.post("/jobs/clear")

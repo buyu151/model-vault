@@ -35,16 +35,18 @@
   </div>
   <p id="qsum" class="muted" style="margin:8px 0 0"></p>
   <div id="qtabs" class="tabs qtabs" style="margin:10px 0 0">
-    <a href="#queue" data-view="queue" class="on" title="Downloading, queued, failed and stopped files">Queue <span class="muted" id="nqueue"></span></a>
+    <a href="#queue" data-view="queue" class="on" title="Downloading, queued and stopped files">Queue <span class="muted" id="nqueue"></span></a>
+    <a href="#failed" data-view="failed" title="Files that failed: Retry fetches them again, Cancel removes them">Failed <span class="muted" id="nfailed"></span></a>
     <a href="#finished" data-view="finished" title="Files that finished downloading, newest first">Finished <span class="muted" id="nfinished"></span></a>
   </div>
   <div id="qmodels" class="tabs" style="margin:10px 0 0" hidden></div>
   <p id="fsum" class="muted" style="margin:8px 0 0" hidden></p>
+  <form method="post" action="{{ url_for('jobs_retry_failed') }}" id="retryform" style="margin:8px 0 0" hidden><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="repo" value=""><input type="hidden" name="tab" value="failed"><button class="small" id="retrybtn" title="Put every failed file shown here back in the queue">Retry all</button></form>
   <div class="scrollbox" style="margin-top:10px" id="queuebox"><table class="sortable" id="jobtable"><thead><tr><th>File</th><th>Model</th><th class="num">Size</th><th>Progress</th><th>Status</th><th></th></tr></thead>
   <tbody id="jobs"><tr><td colspan="6" class="muted">Loading...</td></tr></tbody></table></div>
   <div class="scrollbox" style="margin-top:10px" id="finishedbox" hidden><table class="sortable" id="donetable"><thead><tr><th>File</th><th>Model</th><th class="num">Size</th><th>Result</th><th class="num">Finished</th></tr></thead>
   <tbody id="donejobs"><tr><td colspan="5" class="muted">Loading...</td></tr></tbody></table></div>
-  <p class="muted" style="margin:10px 0 0">Downloads continue with the browser closed. If the NAS switches off, they resume from where they stopped when it starts again. <b>Stop</b> pauses and keeps the partial file so Retry resumes; <b>Cancel</b> deletes it and removes the file from the queue. <b>Pause all</b> stops every download at once (for example to free the NAS for a big copy) and keeps their partial files; <b>Resume all</b> carries on, including files you stopped one by one. Finished files move to the <b>Finished</b> tab; pick a model there to see what it downloaded and whether it is complete, and <b>Clear finished</b> clears just that model.</p>
+  <p class="muted" style="margin:10px 0 0">Downloads continue with the browser closed. If the NAS switches off, they resume from where they stopped when it starts again. <b>Stop</b> pauses and keeps the partial file so Retry resumes; <b>Cancel</b> deletes it and removes the file from the queue. <b>Pause all</b> stops every download at once (for example to free the NAS for a big copy) and keeps their partial files; <b>Resume all</b> carries on, including files you stopped one by one. Files that fail move to the <b>Failed</b> tab, with <b>Retry</b> (one file, or <b>Retry all</b>) and <b>Cancel</b>; a file that changed on Hugging Face since it was queued is fetched at its new version. Finished files move to the <b>Finished</b> tab; pick a model there to see what it downloaded and whether it is complete, and <b>Clear finished</b> clears just that model.</p>
   <details style="margin-top:10px"><summary>Download log <span class="muted">(kept across restarts and updates)</span></summary>
   <pre id="dlog" class="mono" style="max-height:300px;overflow:auto;background:var(--deep);padding:10px;border-radius:6px;margin:8px 0 0;white-space:pre-wrap;overflow-wrap:anywhere">{{ dlog|join('\n') or 'Nothing yet.' }}</pre></details>
 </div>
@@ -56,17 +58,18 @@
 const csrf = {{ csrf|tojson }};
 function fmt(n){const u=['B','KB','MB','GB','TB'];let i=0;n=+n||0;while(n>=1024&&i<4){n/=1024;i++}return (i<2?n.toFixed(0):n.toFixed(1))+' '+u[i]}
 function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
-function act(id,what,label,ask){return `<form method="post" action="/jobs/${id}/${what}" style="display:inline"${ask?` onsubmit="return confirm(this.dataset.ask)" data-ask="${esc(ask)}"`:''}><input type="hidden" name="csrf" value="${csrf}"><button class="small${what==='discard'?' danger':''}">${label}</button></form>`}
+function act(id,what,label,ask){return `<form method="post" action="/jobs/${id}/${what}" style="display:inline"${ask?` onsubmit="return confirm(this.dataset.ask)" data-ask="${esc(ask)}"`:''}><input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="tab" value="${view}"><button class="small${what==='discard'?' danger':''}">${label}</button></form>`}
 function rate(b){return b>0?fmt(b)+'/s':''}
 function dur(s){if(!isFinite(s)||s<=0)return '';s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60);
   return h?`${h} h ${m} min`:m?`${m} min`:`${s} s`}
-let parSet=false, view=location.hash==='#finished'?'finished':'queue', pick={queue:'',finished:''}, last=null;
+const VIEWS=['queue','failed','finished'];
+let parSet=false, view=VIEWS.includes(location.hash.slice(1))?location.hash.slice(1):'queue', pick={queue:'',failed:'',finished:''}, last=null;
 const FIN=['done','skipped','linked'];
 const LABEL={skipped:'already there',linked:'already on the NAS (shared, no extra space)',done:'done',queued:'queued',running:'downloading',failed:'failed',cancelled:'stopped'};
 function when(t){if(!t)return '';const d=new Date(t*1000),now=new Date();
   const hm=d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
   return d.toDateString()===now.toDateString()?hm:d.toLocaleDateString([], {day:'numeric',month:'short'})+' '+hm}
-function setView(v){view=v==='finished'?'finished':'queue';history.replaceState(null,'','#'+view);if(last)render(last)}
+function setView(v){view=VIEWS.includes(v)?v:'queue';history.replaceState(null,'','#'+view);if(last)render(last)}
 document.addEventListener('click',e=>{
   const t=e.target.closest('#qtabs a');if(t){e.preventDefault();setView(t.dataset.view);return}
   const a=e.target.closest('#qmodels a');if(!a)return;e.preventDefault();pick[view]=a.dataset.repo;if(last)render(last)});
@@ -74,15 +77,20 @@ window.addEventListener('hashchange',()=>setView(location.hash.slice(1)));
 function chip(repo,on,title,info){return `<a href="#" data-repo="${esc(repo)}" class="${on?'on':''}" title="${esc(title)}"><span class="mono">${esc(repo)}</span> <span class="muted">${info}</span></a>`}
 function render(d){
   const fin=d.finished||[], ms=d.models||[];
-  const qjobs=d.jobs.filter(j=>!FIN.includes(j.status)), fjobs=d.jobs.filter(j=>FIN.includes(j.status));
+  // Queue: downloading, queued and stopped; Failed: failed (Retry / Cancel); Finished: done
+  const qjobs=d.jobs.filter(j=>!FIN.includes(j.status)&&j.status!=='failed'), fjobs=d.jobs.filter(j=>FIN.includes(j.status));
+  const xjobs=d.jobs.filter(j=>j.status==='failed');
   const nfin=fin.reduce((n,m)=>n+m.files,0);
   document.getElementById('nqueue').textContent=qjobs.length?'· '+qjobs.length:'';
+  const nf=document.getElementById('nfailed');nf.textContent=xjobs.length?'· '+xjobs.length:'';nf.classList.toggle('err',xjobs.length>0);
   document.getElementById('nfinished').textContent=nfin?'· '+nfin:'';
   document.querySelectorAll('#qtabs a').forEach(a=>a.classList.toggle('on',a.dataset.view===view));
-  document.getElementById('queuebox').hidden=view!=='queue';
+  document.getElementById('queuebox').hidden=view==='finished';
+  const rf=document.getElementById('retryform');rf.hidden=view!=='failed'||!xjobs.length;
   document.getElementById('finishedbox').hidden=view!=='finished';
   const qm=document.getElementById('qmodels'), fs=document.getElementById('fsum');
   const cf=document.getElementById('clearform'), cb=document.getElementById('clearbtn');
+  cf.hidden=view==='failed';      // Clear finished doesn't touch failed files
   cf.tab.value=view;
   if(view==='finished'){
     // one button per model that has finished files, most recent first; "complete" = nothing of it left in the queue
@@ -90,16 +98,16 @@ function render(d){
     const sel=pick.finished;
     qm.hidden=!fin.length;
     qm.innerHTML=`<a href="#" data-repo="" class="${sel?'':'on'}">All</a>`+fin.map(m=>chip(m.repo,sel===m.repo,
-      m.pending?`${m.pending} file(s) of this model still in the Queue tab`:'Nothing of this model is left in the queue',
-      `${m.files} file${m.files==1?'':'s'} · ${fmt(m.size)} · ${m.pending?m.pending+' still queued':'<span class="st done">complete</span>'}`)).join('');
+      m.pending?`${m.pending} file(s) of this model still in the Queue or Failed tab`:'Nothing of this model is left in the queue',
+      `${m.files} file${m.files==1?'':'s'} · ${fmt(m.size)} · ${m.pending?m.pending+' still to do':'<span class="st done">complete</span>'}${m.changed?` · <span class="err">${m.changed} changed upstream</span>`:''}`)).join('');
     const m=fin.find(x=>x.repo===sel);
-    fs.hidden=!m; if(m)fs.innerHTML=`<span class="mono">${esc(m.repo)}</span>: ${m.files} file${m.files==1?'':'s'} (${fmt(m.size)}) finished, last at ${when(m.last)}. ${m.pending?`${m.pending} file(s) still in the Queue tab.`:'Complete: nothing left in the queue.'}`;
+    fs.hidden=!m; if(m)fs.innerHTML=`<span class="mono">${esc(m.repo)}</span>: ${m.files} file${m.files==1?'':'s'} (${fmt(m.size)}) finished, last at ${when(m.last)}. ${m.pending?`${m.pending} file(s) still in the Queue or Failed tab.`:'Complete: nothing left in the queue.'}${m.changed?` ${m.changed} file(s) changed on Hugging Face after they were queued and were fetched at the newer version, so files fetched earlier may be the older version: list the model again to check.`:''}`;
     cf.repo.value=sel; cb.textContent=sel?'Clear finished (this model)':'Clear finished';
     cb.title=sel?`Remove ${sel}'s finished files from this list. The files on the NAS are kept`:'Remove finished and stopped files from the list. Files on the NAS are kept';
     const rows=sel?fjobs.filter(j=>j.repo===sel):fjobs, tb=document.getElementById('donejobs');
     const shown=fjobs.length<nfin&&!sel?`<tr><td colspan="5" class="muted">Showing the newest ${fjobs.length} of ${nfin} finished files. Pick a model above, or Clear finished, to see the rest.</td></tr>`:'';
     tb.innerHTML=rows.length?rows.map(j=>{const label=LABEL[j.status]||j.status;
-      return `<tr><td class="mono">${esc(j.path)}</td><td class="mono">${esc(j.repo)}</td><td class="num" data-sort="${+j.size||0}">${fmt(j.size)}</td>
+      return `<tr><td class="mono">${esc(j.path)}${j.changed?'<div class="err">Changed on Hugging Face after it was queued: the current version is in the archive.</div>':''}</td><td class="mono">${esc(j.repo)}</td><td class="num" data-sort="${+j.size||0}">${fmt(j.size)}</td>
         <td data-sort="${esc(label)}"><span class="st ${j.status}">${label}</span></td><td class="num" data-sort="${+j.updated||0}">${when(j.updated)}</td></tr>`}).join('')+shown
       :'<tr><td colspan="5" class="muted">Nothing finished yet.</td></tr>';
     if(window.SortTable)SortTable.apply(document.getElementById('donetable'));
@@ -107,14 +115,29 @@ function render(d){
   }
   fs.hidden=true; cf.repo.value=''; cb.textContent='Clear finished';
   cb.title='Remove finished and stopped files from the list. Files on the NAS are kept';
-  // one button per queued model, in download order; clicking one shows only that model's files
-  if(pick.queue&&!ms.some(m=>m.repo===pick.queue)&&!qjobs.some(j=>j.repo===pick.queue))pick.queue='';
-  const sel=pick.queue;
-  qm.hidden=ms.length<2&&!sel;
-  qm.innerHTML=`<a href="#" data-repo="" class="${sel?'':'on'}">All</a>`+ms.map((m,i)=>chip(m.repo,sel===m.repo,
-    i?'Downloads after the models to its left':'Downloading now',`${m.files} file${m.files==1?'':'s'} · ${fmt(m.left)}`)).join('');
-  const rows=sel?qjobs.filter(j=>j.repo===sel):qjobs, tb=document.getElementById('jobs');
-  if(!rows.length){tb.innerHTML=`<tr><td colspan="6" class="muted">Nothing queued.${nfin?' Finished files are in the Finished tab.':''}</td></tr>`;return}
+  const tb=document.getElementById('jobs');
+  let rows;
+  if(view==='failed'){
+    // one button per model with failed files
+    const fm=[];xjobs.forEach(j=>{let m=fm.find(x=>x.repo===j.repo);if(!m)fm.push(m={repo:j.repo,files:0,size:0});m.files++;m.size+=+j.size||0});
+    if(pick.failed&&!fm.some(m=>m.repo===pick.failed))pick.failed='';
+    const sel=pick.failed;
+    qm.hidden=fm.length<2&&!sel;
+    qm.innerHTML=`<a href="#" data-repo="" class="${sel?'':'on'}">All</a>`+fm.map(m=>chip(m.repo,sel===m.repo,'Failed files of this model',
+      `${m.files} file${m.files==1?'':'s'} · ${fmt(m.size)}`)).join('');
+    rf.repo.value=sel; document.getElementById('retrybtn').textContent=sel?'Retry all (this model)':'Retry all';
+    rows=sel?xjobs.filter(j=>j.repo===sel):xjobs;
+    if(!rows.length){tb.innerHTML='<tr><td colspan="6" class="muted">Nothing failed.</td></tr>';return}
+  }else{
+    // one button per queued model, in download order; clicking one shows only that model's files
+    if(pick.queue&&!ms.some(m=>m.repo===pick.queue)&&!qjobs.some(j=>j.repo===pick.queue))pick.queue='';
+    const sel=pick.queue;
+    qm.hidden=ms.length<2&&!sel;
+    qm.innerHTML=`<a href="#" data-repo="" class="${sel?'':'on'}">All</a>`+ms.map((m,i)=>chip(m.repo,sel===m.repo,
+      i?'Downloads after the models to its left':'Downloading now',`${m.files} file${m.files==1?'':'s'} · ${fmt(m.left)}`)).join('');
+    rows=sel?qjobs.filter(j=>j.repo===sel):qjobs;
+    if(!rows.length){tb.innerHTML=`<tr><td colspan="6" class="muted">Nothing queued.${xjobs.length?' Failed files are in the Failed tab.':''}${nfin?' Finished files are in the Finished tab.':''}</td></tr>`;return}
+  }
   tb.innerHTML=rows.map(j=>{
     const pct=j.size?Math.min(100,100*j.done/j.size):0;
     let a='';
