@@ -3,6 +3,7 @@ One job = one file. Jobs left 'running' when the NAS powered off go back to 'que
 on the next start and resume from their .part file."""
 import json
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -63,6 +64,11 @@ def init():
             con.execute("ALTER TABLE jobs ADD COLUMN git_oid TEXT")
         if "fresh" not in cols:     # 1 = always download from Hugging Face, never reuse a copy already on the NAS
             con.execute("ALTER TABLE jobs ADD COLUMN fresh INTEGER NOT NULL DEFAULT 0")
+        if "changed" not in cols:   # 1 = changed on Hugging Face after it was queued; the current version was fetched
+            con.execute("ALTER TABLE jobs ADD COLUMN changed INTEGER NOT NULL DEFAULT 0")
+        if "replaces" not in cols:  # 1 = a copy was already in the archive when it was queued: queued to replace it;
+            # 0 = nothing was there; NULL = queued before this was recorded (unknown: only the copy's age counts)
+            con.execute("ALTER TABLE jobs ADD COLUMN replaces INTEGER")
         con.execute("UPDATE jobs SET status='queued', updated=? WHERE status='running'", (time.time(),))
 
 
@@ -82,15 +88,16 @@ def add(batch, repo, revision, items, target):
         LOG.add(f"{repo}: not queued, disposed of as malware: " + ", ".join(it["path"] for it in disposed[:5])
                 + (f" and {len(disposed) - 5} more" if len(disposed) > 5 else ""))
         items = [it for it in items if it not in disposed]
+    there = {it["dest"]: os.path.exists(it["dest"]) for it in items}     # looked up outside the queue lock
     with _lock, _db() as con:
         for it in items:
             busy = con.execute("SELECT 1 FROM jobs WHERE dest=? AND status IN ('queued','running')", (it["dest"],)).fetchone()
             if busy:
                 continue
             con.execute("""INSERT INTO jobs (batch, repo, revision, path, dest, target, size, sha256, git_oid, fresh,
-                           created, updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           replaces, created, updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (batch, repo, revision, it["path"], it["dest"], target, it["size"], it["sha256"],
-                         it.get("git_oid"), 1 if it.get("fresh") else 0, now, now))
+                         it.get("git_oid"), 1 if it.get("fresh") else 0, 1 if there[it["dest"]] else 0, now, now))
             added += 1
     if added:
         LOG.add(f"{repo}: {added} file(s) added to the queue ({target})")
@@ -116,15 +123,18 @@ FINISHED = ("done", "skipped", "linked")
 
 
 def finished_by_model():
-    """Finished files per model, most recently finished first: [{repo, files, size, last, pending}].
-    pending = files of that model still queued, downloading, failed or stopped (0 = the model is complete)."""
+    """Finished files per model, most recently finished first: [{repo, files, size, last, pending, changed}].
+    pending = files of that model still queued, downloading, failed or stopped (0 = the model is complete).
+    changed = files that changed on Hugging Face after they were queued (fetched at the newer version, so the model
+    may mix two versions)."""
     with _db() as con:
-        rows = con.execute("""SELECT repo, COUNT(*) AS files, COALESCE(SUM(size), 0) AS size, MAX(updated) AS last
+        rows = con.execute("""SELECT repo, COUNT(*) AS files, COALESCE(SUM(size), 0) AS size, MAX(updated) AS last,
+            COALESCE(SUM(changed), 0) AS changed
             FROM jobs WHERE status IN ('done','skipped','linked') GROUP BY repo ORDER BY last DESC""").fetchall()
         pend = dict(con.execute("""SELECT repo, COUNT(*) FROM jobs WHERE status IN ('queued','running','failed','cancelled')
             GROUP BY repo""").fetchall())
     return [{"repo": r["repo"], "files": r["files"], "size": int(r["size"] or 0), "last": r["last"] or 0,
-             "pending": pend.get(r["repo"], 0)} for r in rows]
+             "pending": pend.get(r["repo"], 0), "changed": int(r["changed"] or 0)} for r in rows]
 
 
 def active():
@@ -164,12 +174,90 @@ def cancel(job_id):
         _cancel.add(job_id)
 
 
+def _superseded(con, job_id, dest):
+    """True when another row for the same file is queued or downloading, or a newer row for it exists."""
+    return con.execute("""SELECT 1 FROM jobs WHERE dest=? AND id<>? AND (status IN ('queued','running') OR id>?)
+        LIMIT 1""", (dest, job_id, job_id)).fetchone() is not None
+
+
+def _copy_since(job, st):
+    """True when the archived copy (os.stat result st) may have reached the archive after the job was queued: nothing
+    was there when it was queued, or the copy was written or changed since (mtime or ctime: a copy pulled from a PC,
+    mirrored or deduplicated keeps an older mtime, but its ctime is new)."""
+    if job["replaces"] == 0:
+        return True
+    return max(st.st_mtime, st.st_ctime) > job["created"]
+
+
+def _kept_copy(row):
+    """True when a copy of a failed or stopped file reached the archive after the file was queued (finished by an
+    entry since cleared, copied from a PC...): retrying it could put this entry's version over that copy, so it is
+    left alone. A file queued on purpose to replace a copy that was already there (ticked again, a starter-pack file
+    of another size) is retried as before, unless that copy changed after it was queued. "Download again" (fresh)
+    rows replace a damaged copy on purpose. Reads the archive: never call it while holding the queue lock."""
+    if row["status"] not in ("failed", "cancelled") or row["fresh"]:
+        return False
+    try:
+        st = os.stat(row["dest"])
+    except OSError:
+        return False
+    return _copy_since(row, st)
+
+
 def retry(job_id):
+    """Put a failed or stopped file back in the queue. Returns None when that was done, else why not: "gone" (no such
+    entry or it isn't failed/stopped), "offline" (the archive drive isn't connected, so it can't be checked), "newer"
+    (a newer entry for the same file exists or it is queued again: an old entry must not put an older version over it)
+    or "there" (a copy reached the archive after it was queued)."""
+    with _db() as con:
+        r = con.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+    if r is None or r["status"] not in ("failed", "cancelled"):
+        return "gone"
+    if not storage.connected():
+        return "offline"
+    kept = _kept_copy(r)        # outside the lock: the archive drive may have to spin up
     with _lock, _db() as con:
+        r = con.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if r is None or r["status"] not in ("failed", "cancelled"):
+            return "gone"
+        if _superseded(con, job_id, r["dest"]):
+            return "newer"
+        if kept:
+            return "there"
         con.execute("UPDATE jobs SET status='queued', error=NULL, updated=? WHERE id=? AND status IN ('failed','cancelled')",
                     (time.time(), job_id))
     _cancel.discard(job_id)
     _wake.set()
+    return None
+
+
+def retry_failed(repo=None):
+    """Retry every failed file (with repo: only that model's). Stopped files are left alone, and so is a failed file
+    whose destination is already queued or downloading again, or has a newer entry (an old row must not put an older
+    version over it), or whose copy reached the archive after it was queued. Returns (retried, skipped), or None when
+    the archive drive isn't connected (nothing is retried: the copies can't be checked)."""
+    if not storage.connected():
+        return None
+    q = "SELECT * FROM jobs WHERE status='failed'"
+    args = []
+    if repo:
+        q += " AND repo=?"
+        args.append(repo)
+    with _db() as con:
+        rows = con.execute(q, args).fetchall()
+    kept = {r["id"]: _kept_copy(r) for r in rows}      # outside the lock: the archive drive may have to spin up
+    with _lock, _db() as con:
+        retried = skipped = 0
+        # newest first: of several failed rows for one file only the newest is retried (an older one may be pinned
+        # to an older commit); a row is also left alone when any later row exists for its file, or one is queued
+        for r in con.execute(q + " ORDER BY id DESC", args).fetchall():
+            if r["id"] not in kept or kept[r["id"]] or _superseded(con, r["id"], r["dest"]):
+                skipped += 1        # (not in kept: it failed just now; the next Retry all takes it)
+                continue
+            con.execute("UPDATE jobs SET status='queued', error=NULL, updated=? WHERE id=?", (time.time(), r["id"]))
+            retried += 1
+    _wake.set()
+    return retried, skipped
 
 
 def discard(job_id):
@@ -193,17 +281,23 @@ def discard(job_id):
         con.execute("DELETE FROM jobs WHERE id=?", (job_id,))
         dest = r["dest"]
     _cancel.discard(job_id)
-    return "removed", _remove_part(dest)
+    return "removed", _remove_part(dest, job_id)
 
 
-def _remove_part(dest):
-    """Delete dest + '.part' unless another queued or running job still needs it."""
+def _remove_part(dest, job_id):
+    """Delete dest + '.part' (returns its size) unless another entry may still resume from it: one queued or
+    downloading, or a newer stopped or failed one (then None: the partial file was kept for it). An older stopped
+    or failed entry doesn't keep it: Retry can't take that one while a newer entry exists, and it starts again from
+    the beginning once that is gone. Called after the cancelled job's own row is gone."""
     with dest_lock(dest):
         with _db() as con:
-            busy = con.execute("SELECT 1 FROM jobs WHERE dest=? AND status IN ('queued','running')", (dest,)).fetchone()
+            busy = con.execute("""SELECT 1 FROM jobs WHERE dest=? AND (status IN ('queued','running')
+                OR (status IN ('cancelled','failed') AND id>?))""", (dest, job_id)).fetchone()
         part = dest + ".part"
-        if busy or not os.path.isfile(part):
+        if not os.path.isfile(part):
             return 0
+        if busy:
+            return None
         size = os.path.getsize(part)
         os.remove(part)
         return size
@@ -212,7 +306,7 @@ def _remove_part(dest):
 def _purge(job):
     with _db() as con:
         con.execute("DELETE FROM jobs WHERE id=?", (job["id"],))
-    _remove_part(job["dest"])
+    _remove_part(job["dest"], job["id"])
     _discard.discard(job["id"])
     _cancel.discard(job["id"])
 
@@ -303,16 +397,28 @@ def hold():
 
 
 def resume_all():
-    """Start downloading again, including files stopped one by one with Stop. Returns how many were stopped."""
+    """Start downloading again, including files stopped one by one with Stop. A stopped file stays stopped when a
+    newer entry for it exists or it is queued again, or a copy reached the archive after it was queued (and while the
+    archive drive isn't connected, as that can't be checked). Returns (started again, left stopped)."""
+    with _db() as con:
+        rows = con.execute("SELECT * FROM jobs WHERE status='cancelled'").fetchall()
+    online = storage.connected() if rows else True
+    kept = {r["id"]: (not online) or _kept_copy(r) for r in rows}    # outside the lock: the drive may spin up
     with _lock, _db() as con:
         _save_settings(paused=False)
-        n = con.execute("UPDATE jobs SET status='queued', error=NULL, updated=? WHERE status='cancelled'",
-                        (time.time(),)).rowcount
+        n = skipped = 0
+        for r in con.execute("SELECT * FROM jobs WHERE status='cancelled' ORDER BY id DESC").fetchall():
+            if r["id"] not in kept or kept[r["id"]] or _superseded(con, r["id"], r["dest"]):
+                skipped += 1
+                continue
+            con.execute("UPDATE jobs SET status='queued', error=NULL, updated=? WHERE id=?", (time.time(), r["id"]))
+            n += 1
         _cancel.difference_update(_pausing)     # a file Pause all hadn't stopped yet just keeps going
         _pausing.clear()
-    LOG.add("Resume all")
+    LOG.add("Resume all" + (" (stopped files stay stopped while the archive drive isn't connected)"
+                            if not online else ""))
     _wake.set()
-    return n
+    return n, skipped
 
 
 def _progress(jid, done):
@@ -361,10 +467,21 @@ def _worker():
         try:
             storage.require(max_age=0)      # checked again right before writing: never into an empty mount folder
             _check_space(job)
-            result = hub.download(job["repo"], job["revision"], job["path"], job["dest"], job["size"], job["sha256"],
-                                  progress=lambda d: _progress(jid, d),
-                                  should_stop=lambda: jid in _cancel, git_oid=job.get("git_oid"),
-                                  fresh=bool(job.get("fresh")))
+            try:
+                result = _fetch_job(job)
+            except hub.Mismatch:
+                _set(jid, done=0)       # the partial file was removed: a Retry later needs the whole file's room
+                job["done"] = 0
+                # a branch such as "main" moves on: the file may have changed on Hugging Face since it was queued.
+                # Look it up again; if it did change, take its current size and checksum and fetch it once more.
+                if not _refresh(job):
+                    raise
+                if jid in _cancel:
+                    raise hub.Cancelled()
+                storage.require(max_age=0)
+                if not job.get("current"):      # already the current version: nothing to download
+                    _check_space(job)
+                result = _fetch_job(job)
             try:        # the file was just checked against Hugging Face: keep that checksum as its reference
                 # "linked" reused a copy already on the NAS by its cached checksum without reading it: keep the
                 # reference, but leave it unchecked so the next checksum run reads it.
@@ -391,6 +508,8 @@ def _worker():
                 _set(jid, status="queued", error=None)
                 LOG.add(f"#{jid} {job['repo']} {job['path']}: back in the queue, {storage.reason()}")
             elif isinstance(e, hub.HubError):
+                if isinstance(e, hub.Mismatch):     # the partial file was removed: a Retry needs the whole file's room
+                    _set(jid, done=0)
                 _set(jid, status="failed", error=str(e))
                 LOG.add(f"#{jid} {job['repo']} {job['path']}: FAILED: {e}")
             else:
@@ -410,6 +529,65 @@ def _worker():
                     _purge(job)
             except Exception:
                 traceback.print_exc()
+
+
+def _fetch_job(job):
+    jid = job["id"]
+    return hub.download(job["repo"], job["revision"], job["path"], job["dest"], job["size"], job["sha256"],
+                        progress=lambda d: _progress(jid, d),
+                        should_stop=lambda: jid in _cancel, git_oid=job.get("git_oid"),
+                        fresh=bool(job.get("fresh")))
+
+
+def _refresh(job):
+    """After a size or checksum mismatch: True when the file changed on Hugging Face since it was queued; the job
+    (and its row) then carry the file's current size and checksum. False when it didn't change, when the job is
+    pinned to a commit (that can't change) or when Hugging Face can't be asked: the job fails as before.
+    Raises HubError when the file is no longer on Hugging Face."""
+    if re.fullmatch(r"[0-9a-f]{40}", job["revision"] or ""):
+        return False
+    try:
+        info = hub.file_info(job["repo"], job["revision"], job["path"])
+    except Exception as e:      # offline, rate-limited, refused: keep the original error
+        LOG.add(f"#{job['id']} {job['repo']} {job['path']}: couldn't ask Hugging Face whether it changed: {e}")
+        return False
+    if info is None:
+        raise hub.HubError(f"{job['path']} (or its branch or repo) is no longer on Hugging Face ({job['revision']}): "
+                           "it was removed, renamed or made private after it was queued. List the model again to see its files now.")
+    # a job queued before git_oid was kept has none: compare what it has
+    old = (job["size"], job["sha256"], job.get("git_oid") or info["git_oid"])
+    if (info["size"], info["sha256"], info["git_oid"]) == old:
+        return False
+    if job.get("fresh"):
+        # "Download again" restores the archived file: a newer upstream version must never take its place
+        raise hub.HubError(f"{job['path']} changed on Hugging Face since the archived copy was made, so it can't be "
+                           "restored from there; keep the .damaged copy, or list the model again to get the new version.")
+    import quarantine
+    if quarantine.is_disposed(info["sha256"]):     # same rule as jobs.add: never downloaded again
+        raise hub.HubError(f"{job['path']} changed on Hugging Face to a version that was disposed of as malware on the "
+                           "Safety tab, so it was not downloaded.")
+    dest = job["dest"]
+    try:
+        st = os.stat(dest)
+    except FileNotFoundError:
+        st = None
+    current = st is not None and hub._matches(dest, info["size"], info["sha256"], info["git_oid"],
+                                              lambda: job["id"] in _cancel)
+    if st is not None and not current and _copy_since(job, st):
+        # a different copy reached the archive after it was queued (finished by another job, copied from a PC...):
+        # never put the newer upstream version over it unasked. A copy that was there when the file was queued, and
+        # hasn't changed since, is the one the user chose to replace: it is replaced by the current version.
+        raise hub.HubError(f"{job['path']} changed on Hugging Face since it was queued, and another copy is already in "
+                           "the archive, so it was kept. To replace that copy with the current version, queue the file "
+                           "again from the model's file list.")
+    LOG.add(f"#{job['id']} {job['repo']} {job['path']}: changed on Hugging Face since it was queued "
+            f"({job['size']:,} -> {info['size']:,} bytes); "
+            + ("the current version is already in the archive." if current else "fetching the current version.")
+            + " Other files of this model fetched earlier may be the older version: list the model again to check.")
+    # marked at once (kept if the refetch is interrupted and finishes later): Finished says the model may mix versions
+    _set(job["id"], size=info["size"], sha256=info["sha256"], git_oid=info["git_oid"], done=0, changed=1)
+    job.update(size=info["size"], sha256=info["sha256"], git_oid=info["git_oid"], done=0, changed=1, current=current)
+    return True
 
 
 def downloading():

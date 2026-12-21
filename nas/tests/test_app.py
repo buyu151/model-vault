@@ -45,6 +45,7 @@ EXTRA = {   # repos for the completeness check
     "acme/shards": {"model.safetensors.index.json": b'{"weight_map": {"a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors"}}',
                     "model-00001-of-00002.safetensors": b"s1" * 30, "model-00002-of-00002.safetensors": b"s2" * 30,
                     "config.json": b"{}", "tokenizer.json": b'{"t": 1}'},
+    "acme/moving": {"SHA256SUMS": b"a  x.gguf\nb  y.gguf\nc  z.gguf\n", "sub/results.json": b'{"score": 2, "more": true}'},
     "Comfy-Org/z_image_turbo": {"split_files/text_encoders/qwen_3_4b.safetensors": b"te4" * 30,
                                 "split_files/vae/ae.safetensors": b"vae" * 30},
 }
@@ -53,6 +54,17 @@ COMFY = {"split_files/diffusion_models/z.safetensors": b"dm" * 50, "split_files/
 SLOW = os.urandom(4 * 1024 * 1024)   # served in small pieces with pauses, so a test can cancel it mid-way
 fake = Flask("fakehf")
 served_ranges = []
+
+
+@fake.get("/api/models/<org>/<name>/tree/<rev>/<path:folder>")
+def tree_folder(org, name, rev, folder):
+    """One folder, not recursive (as Hugging Face lists it), for the repos in EXTRA."""
+    if f"{org}/{name}" not in EXTRA:
+        abort(404)
+    out = [e for e in tree(org, name, rev) if e["path"].rsplit("/", 1)[0] == folder and "/" in e["path"]]
+    if not out:
+        abort(404)
+    return out
 
 
 @fake.get("/api/models/<org>/<name>/tree/<rev>")
@@ -7350,3 +7362,346 @@ def test_recommend_review_round7_fixes(c, monkeypatch):
     assert "data-rec-arch" in q8 and "data-rec-for" not in q8 and 'data-rec-on="lms"' in q8
     q4 = re.search(r'<tr data-p="z-q4_k_m.gguf"[^>]*>', page).group(0)
     assert "data-rec-on" not in q4
+
+
+def test_download_changed_upstream_takes_current_version(monkeypatch):
+    """A file queued from "main" that changed on Hugging Face before it was fetched (size mismatch) is looked up
+    again and fetched at its current size and checksum; the log says it changed upstream."""
+    repo = "acme/moving"
+    blob = lambda b: hashlib.sha1(b"blob %d\0" % len(b) + b).hexdigest()
+    old_sums, old_res = b"a  x.gguf\n", b'{"score": 1}'
+    items = [{"path": "SHA256SUMS", "dest": os.path.join(M, "HuggingFace", "acme", "moving", "SHA256SUMS"),
+              "size": len(old_sums), "sha256": None, "git_oid": blob(old_sums)},
+             {"path": "sub/results.json", "dest": os.path.join(M, "HuggingFace", "acme", "moving", "sub", "results.json"),
+              "size": len(old_res), "sha256": None, "git_oid": blob(old_res)}]
+    assert jobs.add("moving", repo, "main", items, "hf") == 2
+    done = [j for j in wait_jobs() if j["repo"] == repo]
+    assert {j["status"] for j in done} == {"done"}, done
+    for it in items:
+        assert open(it["dest"], "rb").read() == EXTRA[repo][it["path"]]
+    sums = [j for j in done if j["path"] == "SHA256SUMS"][0]
+    assert sums["size"] == len(EXTRA[repo]["SHA256SUMS"])
+    assert any("SHA256SUMS: changed on Hugging Face since it was queued" in l for l in jobs.LOG.lines(50))
+    assert sums["changed"] == 1
+    assert [m for m in jobs.finished_by_model() if m["repo"] == repo][0]["changed"] == 2
+    # gone from Hugging Face: fails saying so
+    monkeypatch.setattr(hub, "file_info", lambda *a: None)
+    os.remove(items[0]["dest"])
+    jobs.add("moving2", repo, "main", [dict(items[0])], "hf")
+    j = [j for j in wait_jobs() if j["batch"] == "moving2"][0]
+    assert j["status"] == "failed" and "no longer on Hugging Face" in j["error"]
+    # pinned to a commit: that can't change, so it isn't looked up again
+    asked = []
+    monkeypatch.setattr(hub, "file_info", lambda *a: asked.append(a))
+    jobs.add("moving3", repo, "0" * 40, [dict(items[0])], "hf")
+    wait_jobs()
+    assert not asked and not os.path.exists(items[0]["dest"])
+    assert any("Size mismatch for SHA256SUMS" in l and "Partial file removed." in l for l in jobs.LOG.lines(20))
+    for j in jobs.listing():
+        if j["repo"] == repo and j["status"] == "failed":
+            jobs.discard(j["id"])
+    monkeypatch.undo()
+    assert hub.file_info(repo, "main", "sub/results.json")["size"] == len(EXTRA[repo]["sub/results.json"])
+    assert hub.file_info(repo, "main", "sub/nothere.json") is None and hub.file_info(repo, "main", "gone/x") is None
+
+
+def test_failed_tab_retry_all(c, monkeypatch):
+    monkeypatch.setattr(jobs, "paused", lambda: True)       # nothing starts while the states are checked
+    page = c.get("/downloads").data.decode()
+    assert 'data-view="failed"' in page and 'id="nfailed"' in page and 'action="/jobs/retry-failed"' in page
+    with jobs._db() as con:
+        now = time.time()
+        for repo, path in (("acme/fa", "a.json"), ("acme/fa", "b.json"), ("acme/fb", "c.json")):
+            con.execute("""INSERT INTO jobs (batch, repo, revision, path, dest, target, size, sha256, status, error, created, updated)
+                VALUES ('ft', ?, '0000000000000000000000000000000000000000', ?, ?, 'hf', 1, NULL, 'failed', 'x', ?, ?)""",
+                        (repo, path, os.path.join(M, "HuggingFace", "nowhere-ft", path), now, now))
+    try:
+        # Retry all for one model: only its failed files, back to the Failed tab
+        r = c.post("/jobs/retry-failed", data={"csrf": c.token, "repo": "acme/fa", "tab": "failed"})
+        assert r.headers["Location"].endswith("#failed")
+        with jobs._db() as con:
+            st = dict(con.execute("SELECT path, status FROM jobs WHERE batch='ft'").fetchall())
+        assert st["c.json"] == "failed" and st["a.json"] != "failed" and st["b.json"] != "failed"
+        r = c.post("/jobs/retry-failed", data={"csrf": c.token})
+        assert not r.headers["Location"].endswith("#failed")
+        with jobs._db() as con:
+            assert {r[0] for r in con.execute("SELECT status FROM jobs WHERE batch='ft'")} == {"queued"}
+    finally:
+        with jobs._db() as con:
+            con.execute("DELETE FROM jobs WHERE batch='ft'")
+
+
+
+def test_changed_upstream_review_round1(monkeypatch):
+    repo = "acme/moving"
+    blob = lambda b: hashlib.sha1(b"blob %d\0" % len(b) + b).hexdigest()
+    old = b"a  x.gguf\n"
+    dest = os.path.join(M, "HuggingFace", "acme", "moving-r1", "SHA256SUMS")
+    item = {"path": "SHA256SUMS", "dest": dest, "size": len(old), "sha256": None, "git_oid": blob(old)}
+    try:
+        # "Download again" (fresh) never takes a newer upstream version in place of the archived file
+        jobs.add("r1fresh", repo, "main", [dict(item, fresh=True)], "fix")
+        j = [j for j in wait_jobs() if j["batch"] == "r1fresh"][0]
+        assert j["status"] == "failed" and "changed on Hugging Face since the archived copy" in j["error"]
+        assert not os.path.exists(dest)
+        # the free-space check after a refresh counts the whole new size (nothing of it is downloaded yet)
+        seen = []
+        real = jobs._check_space
+        monkeypatch.setattr(jobs, "_check_space", lambda job: (seen.append((job["size"], job["done"])), real(job))[1])
+        jobs.add("r1space", repo, "main", [dict(item)], "hf")
+        j = [j for j in wait_jobs() if j["batch"] == "r1space"][0]
+        new = len(EXTRA[repo]["SHA256SUMS"])
+        assert j["status"] == "done" and seen[-1] == (new, 0), seen
+        os.remove(dest)
+        # a job with no git_oid (queued before it was kept) and the same size isn't counted as changed
+        monkeypatch.setattr(hub, "file_info", lambda *a: {"path": "SHA256SUMS", "size": len(old), "sha256": None, "git_oid": "f" * 40})
+        assert jobs._refresh({"id": 0, "repo": repo, "revision": "main", "path": "SHA256SUMS", "size": len(old),
+                              "sha256": None, "git_oid": None}) is False
+        # Hugging Face can't be asked (network error, 429): the original error stands
+        def down(*a):
+            raise hub.requests.ConnectionError("offline")
+        monkeypatch.setattr(hub, "file_info", down)
+        jobs.add("r1down", repo, "main", [dict(item)], "hf")
+        j = [j for j in wait_jobs() if j["batch"] == "r1down"][0]
+        assert j["status"] == "failed" and j["error"].startswith("Size mismatch") and not j["changed"]
+        assert any("couldn't ask Hugging Face whether it changed" in l for l in jobs.LOG.lines(20))
+        # Retry all leaves a failed row alone when its file is queued again or was finished by a later job
+        with jobs._db() as con:
+            con.execute("UPDATE jobs SET status='failed' WHERE batch='r1space'")
+            con.execute("UPDATE jobs SET status='done' WHERE batch='r1down'")     # a later job finished it
+        monkeypatch.setattr(jobs, "paused", lambda: True)
+        n, skipped = jobs.retry_failed(repo)
+        with jobs._db() as con:
+            st = dict(con.execute("SELECT batch, status FROM jobs WHERE batch LIKE 'r1%'").fetchall())
+        # both older failed rows of that file were finished by the later job: neither goes back in the queue
+        assert st["r1space"] == "failed" and st["r1fresh"] == "failed" and (n, skipped) == (0, 2)
+    finally:
+        with jobs._db() as con:
+            con.execute("DELETE FROM jobs WHERE batch LIKE 'r1%'")
+
+
+def test_changed_upstream_review_round2(monkeypatch):
+    repo = "acme/moving"
+    blob = lambda b: hashlib.sha1(b"blob %d\0" % len(b) + b).hexdigest()
+    v0, v1 = b"a  x.gguf\n", b"archived copy, another version\n"
+    dest = os.path.join(M, "HuggingFace", "acme", "moving-r2", "SHA256SUMS")
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    item = {"path": "SHA256SUMS", "dest": dest, "size": len(v0), "sha256": None, "git_oid": blob(v0)}
+    try:
+        # a different copy reached the archive after the file was queued (its mtime is later): Retry of a stale row
+        # never puts the newer upstream version over it
+        open(dest, "wb").write(v1)
+        later = time.time() + 60
+        os.utime(dest, (later, later))
+        jobs.add("r2keep", repo, "main", [dict(item)], "hf")
+        j = [j for j in wait_jobs() if j["batch"] == "r2keep"][0]
+        assert j["status"] == "failed" and "another copy is already in the archive, so it was kept" in j["error"]
+        assert jobs.retry(j["id"]) == "there"       # Retry leaves it alone too
+        j = [j for j in wait_jobs() if j["batch"] == "r2keep"][0]
+        assert j["status"] == "failed" and open(dest, "rb").read() == v1 and not j["changed"]
+        # a copy that was there when the file was queued (on purpose, to replace it) is replaced by the current version
+        earlier = time.time() - 3600
+        os.utime(dest, (earlier, earlier))
+        time.sleep(0.05)
+        jobs.add("r2repl", repo, "main", [dict(item)], "hf")
+        j = [j for j in wait_jobs() if j["batch"] == "r2repl"][0]
+        assert j["status"] == "done" and j["changed"] and open(dest, "rb").read() == EXTRA[repo]["SHA256SUMS"]
+        # the archived copy already is the current version: the job ends "already there", marked changed upstream
+        open(dest, "wb").write(EXTRA[repo]["SHA256SUMS"])
+        jobs.add("r2match", repo, "main", [dict(item)], "hf")
+        j = [j for j in wait_jobs() if j["batch"] == "r2match"][0]
+        assert j["status"] == "skipped" and j["changed"]
+        os.remove(dest)
+        # Retry all: of two failed rows for one file only the newest goes back in the queue
+        monkeypatch.setattr(jobs, "paused", lambda: True)
+        with jobs._db() as con:
+            now = time.time()
+            for rev in ("0" * 40, "main"):
+                con.execute("""INSERT INTO jobs (batch, repo, revision, path, dest, target, size, sha256, status, error,
+                    created, updated) VALUES ('r2two', ?, ?, 'SHA256SUMS', ?, 'hf', 1, NULL, 'failed', 'x', ?, ?)""",
+                            (repo, rev, dest, now, now))
+        assert jobs.retry_failed(repo) == (1, 2)       # the newest row goes back; the older ones are left alone
+        with jobs._db() as con:
+            st = dict(con.execute("SELECT revision, status FROM jobs WHERE batch='r2two'").fetchall())
+        assert st == {"0" * 40: "failed", "main": "queued"}
+    finally:
+        with jobs._db() as con:
+            con.execute("DELETE FROM jobs WHERE batch LIKE 'r2%'")
+
+
+
+def test_changed_upstream_review_round3(monkeypatch):
+    import quarantine
+    repo = "acme/moving"
+    blob = lambda b: hashlib.sha1(b"blob %d\0" % len(b) + b).hexdigest()
+    v0 = b"a  x.gguf\n"
+    dest = os.path.join(M, "HuggingFace", "acme", "moving-r3", "SHA256SUMS")
+    item = {"path": "SHA256SUMS", "dest": dest, "size": len(v0), "sha256": None, "git_oid": blob(v0)}
+    try:
+        # the new upstream version was disposed of as malware: never downloaded
+        monkeypatch.setattr(hub, "file_info", lambda *a: {"path": "SHA256SUMS", "size": 7, "sha256": "ab" * 32, "git_oid": None})
+        monkeypatch.setattr(quarantine, "is_disposed", lambda sha: sha == "ab" * 32)
+        jobs.add("r3mal", repo, "main", [dict(item)], "hf")
+        j = [j for j in wait_jobs() if j["batch"] == "r3mal"][0]
+        assert j["status"] == "failed" and "disposed of as malware" in j["error"] and not os.path.exists(dest)
+        monkeypatch.undo()
+        # the refetch is interrupted (network error): the "changed upstream" mark stays when Retry finishes it later
+        real = jobs._fetch_job
+        calls = []
+        def flaky(job):
+            calls.append(job["size"])
+            if len(calls) == 2:
+                raise hub.HubError("Network error after 6 retries: test")
+            return real(job)
+        monkeypatch.setattr(jobs, "_fetch_job", flaky)
+        jobs.add("r3net", repo, "main", [dict(item)], "hf")
+        j = [j for j in wait_jobs() if j["batch"] == "r3net"][0]
+        assert j["status"] == "failed" and j["changed"] and j["size"] == len(EXTRA[repo]["SHA256SUMS"])
+        assert jobs.retry(j["id"]) is None
+        j = [j for j in wait_jobs() if j["batch"] == "r3net"][0]
+        assert j["status"] == "done" and j["changed"]
+        # single Retry of an old row is refused when a newer entry for the same file exists
+        with jobs._db() as con:
+            now = time.time()
+            con.execute("""INSERT INTO jobs (batch, repo, revision, path, dest, target, size, sha256, status, error,
+                created, updated) VALUES ('r3old', ?, ?, 'SHA256SUMS', ?, 'hf', 1, NULL, 'failed', 'x', ?, ?)""",
+                        (repo, "0" * 40, dest, now - 10, now - 10))
+            old_id = con.execute("SELECT id FROM jobs WHERE batch='r3old'").fetchone()[0]
+            con.execute("UPDATE jobs SET id=? WHERE batch='r3net'", (old_id + 1000,))
+        assert jobs.retry(old_id) == "newer"
+        with jobs._db() as con:
+            assert con.execute("SELECT status FROM jobs WHERE id=?", (old_id,)).fetchone()[0] == "failed"
+    finally:
+        with jobs._db() as con:
+            con.execute("DELETE FROM jobs WHERE batch LIKE 'r3%'")
+        if os.path.exists(dest):
+            os.remove(dest)
+
+
+
+def test_changed_upstream_review_round4(monkeypatch):
+    repo = "acme/moving"
+    dest = os.path.join(M, "HuggingFace", "acme", "moving-r4", "cfg.json")
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    monkeypatch.setattr(jobs, "paused", lambda: True)       # nothing starts while the states are checked
+    try:
+        with jobs._db() as con:
+            now = time.time()
+            for b, st in (("r4a", "failed"), ("r4b", "cancelled")):
+                con.execute("""INSERT INTO jobs (batch, repo, revision, path, dest, target, size, sha256, status, error,
+                    created, updated) VALUES (?, ?, 'main', 'cfg.json', ?, 'hf', 100, NULL, ?, 'x', ?, ?)""",
+                            (b, repo, dest, st, now, now))
+            ida, idb = [r[0] for r in con.execute("SELECT id FROM jobs WHERE batch IN ('r4a','r4b') ORDER BY id")]
+        # Cancel on the old failed entry keeps the newer stopped entry's partial download
+        open(dest + ".part", "wb").write(b"x" * 60)
+        assert jobs.retry(ida) == "newer"
+        assert jobs.discard(ida) == ("removed", None) and os.path.getsize(dest + ".part") == 60
+        assert jobs.discard(idb) == ("removed", 60) and not os.path.exists(dest + ".part")
+        # a failed file whose copy is already in the archive (its finished entry cleared) isn't retried
+        open(dest, "wb").write(b'{"newer": true}')
+        with jobs._db() as con:
+            con.execute("""INSERT INTO jobs (batch, repo, revision, path, dest, target, size, sha256, status, error,
+                created, updated) VALUES ('r4c', ?, ?, 'cfg.json', ?, 'hf', 5, NULL, 'failed', 'x', ?, ?)""",
+                        (repo, "0" * 40, dest, now, now))
+            idc = con.execute("SELECT id FROM jobs WHERE batch='r4c'").fetchone()[0]
+        assert jobs.retry_failed(repo) == (0, 1) and jobs.retry(idc) == "there"
+        assert open(dest, "rb").read() == b'{"newer": true}'
+        assert jobs.retry(10 ** 9) == "gone"
+    finally:
+        with jobs._db() as con:
+            con.execute("DELETE FROM jobs WHERE batch LIKE 'r4%'")
+        for f in (dest, dest + ".part"):
+            if os.path.exists(f):
+                os.remove(f)
+
+
+def test_changed_upstream_review_round5(monkeypatch):
+    import storage
+    repo = "acme/moving"
+    dest = os.path.join(M, "HuggingFace", "acme", "moving-r5", "cfg.json")
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    monkeypatch.setattr(jobs, "paused", lambda: True)       # nothing starts while the states are checked
+    try:
+        # queued on purpose over a copy already in the archive, failed for an ordinary reason: Retry works
+        open(dest, "wb").write(b'{"old": true}')
+        old = time.time() - 3600
+        os.utime(dest, (old, old))
+        assert jobs.add("r5a", repo, "main", [{"path": "cfg.json", "dest": dest, "size": 20, "sha256": None}], "hf") == 1
+        with jobs._db() as con:
+            ida, rep = con.execute("SELECT id, replaces FROM jobs WHERE batch='r5a'").fetchone()
+            assert rep == 1
+            con.execute("UPDATE jobs SET status='failed', error='Not enough free space' WHERE id=?", (ida,))
+        assert jobs.retry(ida) is None
+        with jobs._db() as con:
+            assert con.execute("SELECT status FROM jobs WHERE id=?", (ida,)).fetchone()[0] == "queued"
+            con.execute("UPDATE jobs SET status='failed' WHERE id=?", (ida,))
+        assert jobs.retry_failed(repo) == (1, 0)
+        # ...but once that copy changed after it was queued (another entry finished it), it is kept
+        with jobs._db() as con:
+            con.execute("UPDATE jobs SET status='failed' WHERE id=?", (ida,))
+        os.utime(dest, None)
+        assert jobs.retry(ida) == "there" and jobs.retry_failed(repo) == (0, 1)
+        # a stopped file whose copy reached the archive after it was queued stays stopped on Resume all
+        with jobs._db() as con:
+            con.execute("UPDATE jobs SET status='cancelled' WHERE id=?", (ida,))
+        assert jobs.resume_all()[1] >= 1
+        with jobs._db() as con:
+            assert con.execute("SELECT status FROM jobs WHERE id=?", (ida,)).fetchone()[0] == "cancelled"
+            con.execute("UPDATE jobs SET status='failed' WHERE id=?", (ida,))
+        # archive drive not connected: nothing retried, it can't be checked
+        monkeypatch.setattr(storage, "connected", lambda max_age=5: False)
+        assert jobs.retry(ida) == "offline" and jobs.retry_failed(repo) is None
+        monkeypatch.undo()
+        monkeypatch.setattr(jobs, "paused", lambda: True)
+        # Cancel on a newer entry deletes the partial file even though an older, stale failed entry exists
+        with jobs._db() as con:
+            con.execute("""INSERT INTO jobs (batch, repo, revision, path, dest, target, size, sha256, status, error,
+                created, updated) VALUES ('r5b', ?, 'main', 'cfg.json', ?, 'hf', 20, NULL, 'cancelled', 'x', ?, ?)""",
+                        (repo, dest, time.time(), time.time()))
+            idb = con.execute("SELECT id FROM jobs WHERE batch='r5b'").fetchone()[0]
+        open(dest + ".part", "wb").write(b"x" * 7)
+        assert jobs.discard(idb) == ("removed", 7) and not os.path.exists(dest + ".part")
+    finally:
+        with jobs._db() as con:
+            con.execute("DELETE FROM jobs WHERE batch LIKE 'r5%'")
+        for f in (dest, dest + ".part"):
+            if os.path.exists(f):
+                os.remove(f)
+
+
+def test_changed_upstream_review_round6(monkeypatch, tmp_path):
+    import sqlite3
+    # a queue.db from before `replaces`: its rows get NULL (unknown), and only the copy's age counts for them
+    old = str(tmp_path / "queue.db")
+    con = sqlite3.connect(old)
+    con.execute("""CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, batch TEXT NOT NULL, repo TEXT NOT NULL,
+        revision TEXT NOT NULL, path TEXT NOT NULL, dest TEXT NOT NULL, target TEXT NOT NULL,
+        size INTEGER NOT NULL DEFAULT 0, sha256 TEXT, status TEXT NOT NULL DEFAULT 'queued',
+        done INTEGER NOT NULL DEFAULT 0, error TEXT, created REAL NOT NULL, updated REAL NOT NULL)""")
+    dest = os.path.join(M, "HuggingFace", "acme", "moving-r6", "README.md")
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    open(dest, "wb").write(b"# archived a day before it was queued\n")
+    day = time.time() - 86400
+    os.utime(dest, (day, day))
+    time.sleep(0.05)
+    now = time.time()
+    for b, st in (("r6f", "failed"), ("r6s", "cancelled")):
+        con.execute("""INSERT INTO jobs (batch, repo, revision, path, dest, target, size, status, error, created, updated)
+            VALUES (?, 'acme/moving', 'main', 'README.md', ?, 'hf', 5, ?, 'x', ?, ?)""", (b, dest, st, now, now))
+    con.commit()
+    con.close()
+    monkeypatch.setattr(jobs, "DB_PATH", old)
+    monkeypatch.setattr(jobs, "paused", lambda: True)
+    try:
+        jobs.init()
+        jobs.init()     # idempotent
+        with jobs._db() as con:
+            rows = {r["batch"]: dict(r) for r in con.execute("SELECT * FROM jobs")}
+        assert rows["r6f"]["replaces"] is None and rows["r6s"]["replaces"] is None
+        assert not jobs._kept_copy(rows["r6f"]) and not jobs._kept_copy(rows["r6s"])
+        # a copy written after the row was queued is kept for a legacy row too
+        later = now + 60
+        os.utime(dest, (later, later))
+        assert jobs._kept_copy(rows["r6f"])
+    finally:
+        os.remove(dest)
