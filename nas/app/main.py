@@ -21,7 +21,7 @@ from functools import wraps
 from urllib.parse import urlsplit
 
 import requests
-from flask import Flask, Response, abort, flash, jsonify, redirect, render_template, request, send_file, session, url_for
+from flask import Flask, Response, abort, flash, g, jsonify, redirect, render_template, request, send_file, session, url_for
 
 import completeness
 import dedup
@@ -34,6 +34,7 @@ import integrity
 import jobs
 import library
 import mirror
+import nasload
 import offline
 import dockerpull
 import origins
@@ -45,6 +46,7 @@ import recommend
 import repos
 import scanner
 import servers
+import space
 import sends
 import standalone
 import storage
@@ -164,7 +166,93 @@ def inject():
     if "csrf" not in session:
         session["csrf"] = secrets.token_hex(16)
     return {"csrf": session["csrf"], "has_password": bool(PASSWORD), "standalone": STANDALONE,
-            "setup_needed": SETUP_NEEDED, "app_version": VERSION, "archive": storage.status(), "scan": scanner.progress(), "navc": _nav_counts()}
+            "setup_needed": SETUP_NEEDED, "app_version": VERSION, "archive": storage.status(), "scan": scanner.progress(), "navc": _nav_counts(),
+            "sview": space.view(), "space_views": space.VIEW_NAMES, "space_ctx": _space_ctx, "space_nav": _space_nav}
+
+
+def _space_ctx(key):
+    """The space view's numbers for Home (key 'home') or one section's page. Never reads the archive while the
+    page waits: the numbers are the last ones worked out, and a side thread works them out again when they're
+    older than space.MAX_AGE (only when a page with a space view is opened)."""
+    if _space_ok() and not nasload.busy_psi():      # a busy NAS (disks or memory) waits for the next page
+        space.refresh(library.cached, still_ok=_space_ok)
+    sm, running = _space_sm()
+    view = space.view()
+    smap = None
+    if view == "c":
+        if key == "home":
+            smap = space.disk_map(sm)
+        elif key in sm["by"] and sm["by"][key]["known"]:
+            smap = space.part_map(sm["by"][key])
+    return {"sm": sm, "running": running, "map": smap}
+
+
+def _space_ok():
+    return storage.ok() and not storage.is_paused()
+
+
+def _space_sm():
+    """The space summary for this request (worked out once, though view C uses it twice)."""
+    if "space_sm" not in g:
+        data, running = space.get()
+        g.space_sm = (space.summary(_disk_cached(), data, space.live(library.cached(), data)), running)
+    return g.space_sm
+
+
+def _space_nav():
+    """View C: each section's size in the menu, with its share of the disk (Mirror: of the second NAS)."""
+    sm, _ = _space_sm()
+    out = {s["key"]: (s["size"], 100 * s["size"] / sm["total"] if sm["total"] else 0, s["colour"])
+           for s in sm["sections"] if s["known"] and s["size"]}
+    m = sm["mirror"]
+    if m and m.get("size"):
+        out["mirror"] = (m["size"], 100 * m["size"] / m["total"] if m.get("total") else 0, sm["mirror_colour"])
+    return out
+
+
+@app.post("/space/view")
+@login_required
+def space_view():
+    try:
+        space.set_view(request.form.get("view", ""))
+    except ValueError:
+        abort(400)
+    except OSError as e:
+        flash(f"The space view couldn't be saved: {e}")
+    return redirect(_local_next(request.form.get("next")))
+
+
+@app.get("/api/space")
+@login_required
+def api_space():
+    """Whether the space numbers are being worked out (the page then offers to show the new ones)."""
+    data, running = space.get()
+    return jsonify({"running": running, "at": (data or {}).get("at")})
+
+
+@app.post("/space/refresh")
+@login_required
+def space_refresh():
+    if storage.is_paused():
+        flash("Everything is paused, so the sizes are worked out again once you resume.")
+    elif not storage.ok():
+        flash("The archive isn't connected, so the sizes can't be worked out now.")
+    elif not space.refresh(library.cached, force=True, still_ok=_space_ok):
+        flash("The sizes are already being worked out.")
+    return redirect(_local_next(request.form.get("next")))
+
+
+def _local_next(nxt):
+    """Back to the page the form was on: only a path on this app (no scheme or host, no control characters,
+    so no tab/newline trick turns it into //other.site)."""
+    if not isinstance(nxt, str) or not nxt.startswith("/") or nxt.startswith("//") or "\\" in nxt:
+        return url_for("overview")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in nxt):      # a plain space is fine (a PC's name)
+        return url_for("overview")
+    u = urlsplit(nxt)
+    if u.scheme or u.netloc or u.path.startswith("//"):
+        return url_for("overview")
+    return nxt
 
 
 _disk_cache = {"at": 0.0, "val": {"free": 0, "total": 0}, "busy": False}
@@ -263,8 +351,7 @@ def login():
     if request.method == "POST":
         if hmac.compare_digest(request.form.get("password", ""), PASSWORD):
             session["ok"] = True
-            nxt = request.args.get("next") or "/"
-            return redirect(nxt if nxt.startswith("/") and not nxt.startswith("//") else "/")
+            return redirect(_local_next(request.args.get("next") or "/"))
         time.sleep(1)
         flash("Wrong password.")
     return render_template("login.html")

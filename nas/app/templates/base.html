@@ -21,7 +21,7 @@
  'mirror_page': ('Mirror', 'A second copy of the parts you choose, on another NAS.'),
  'help_page': ('Help', 'How each page works, and how to restore when the internet is gone.'),
  'setup_page': ('Settings', 'Where the archive lives and how this app runs.'),
-} %}
+} %}{% set navsz = space_nav() if nav_on and not setup_needed and sview == 'c' else {} %}{% macro nsz(k) %}{% set v = navsz.get(k) %}{% if v %}<i class="nsz" title="Space used">{{ v[0]|size }}</i><span class="nline"><i style="width:{{ '%.2f'|format([v[1], 2]|max) }}%;background:{{ v[2] }}"></i></span>{% endif %}{% endmacro %}
 <div class="shell{{ ' bare' if not nav_on }}">
 {% if nav_on %}
 <aside class="side" id="side">
@@ -31,16 +31,16 @@
   </a>
   <a class="nv {{ 'on' if ep == 'overview' }}" href="{{ url_for('overview') }}">{{ icon('home') }}<span>Home</span></a>
   <div class="nvhead">Archive</div>
-  <a class="nv {{ 'on' if ep in ('downloads','browse') }}" href="{{ url_for('downloads') }}">{{ icon('download') }}<span>Downloads</span>{% if navc.queue %}<em>{{ navc.queue }}</em>{% endif %}</a>
-  <a class="nv {{ 'on' if ep == 'library_page' }}" href="{{ url_for('library_page') }}">{{ icon('library') }}<span>Library</span>{% if navc.models %}<em>{{ navc.models }}</em>{% endif %}{% if navc.flagged %}<i class="dot" title="{{ navc.flagged }} safety findings to look at"></i>{% endif %}</a>
+  <a class="nv {{ 'on' if ep in ('downloads','browse') }}" href="{{ url_for('downloads') }}">{{ icon('download') }}<span>Downloads</span>{{ nsz('downloads') }}{% if navc.queue %}<em>{{ navc.queue }}</em>{% endif %}</a>
+  <a class="nv {{ 'on' if ep == 'library_page' }}" href="{{ url_for('library_page') }}">{{ icon('library') }}<span>Library</span>{{ nsz('library') }}{% if navc.models %}<em>{{ navc.models }}</em>{% endif %}{% if navc.flagged %}<i class="dot" title="{{ navc.flagged }} safety findings to look at"></i>{% endif %}</a>
   <a class="nv {{ 'on' if ep == 'gguf_page' }}" href="{{ url_for('gguf_page') }}">{{ icon('convert') }}<span>Make GGUF</span>{% if navc.gguf %}<em>{{ navc.gguf }}</em>{% endif %}</a>
   <a class="nv {{ 'on' if ep in ('pcs','send_page') }}" href="{{ url_for('pcs') }}">{{ icon('pc') }}<span>PCs</span>{% if navc.pcs %}<em>{{ navc.pcs }}</em>{% endif %}</a>
   <a class="nv {{ 'on' if ep == 'servers_page' }}" href="{{ url_for('servers_page') }}">{{ icon('server') }}<span>Servers</span>{% if navc.servers %}<em>{{ navc.servers }}</em>{% endif %}</a>
   <div class="nvhead">Rebuild kit</div>
-  <a class="nv {{ 'on' if ep == 'installers_page' }}" href="{{ url_for('installers_page') }}">{{ icon('box') }}<span>Installers</span></a>
-  <a class="nv {{ 'on' if ep == 'repos_page' }}" href="{{ url_for('repos_page') }}">{{ icon('git') }}<span>Repos</span>{% if navc.repos %}<em>{{ navc.repos }}</em>{% endif %}</a>
-  <a class="nv {{ 'on' if ep == 'offline_page' }}" href="{{ url_for('offline_page') }}">{{ icon('ark') }}<span>Offline kit</span></a>
-  <a class="nv {{ 'on' if ep == 'mirror_page' }}" href="{{ url_for('mirror_page') }}">{{ icon('mirror') }}<span>Mirror</span></a>
+  <a class="nv {{ 'on' if ep == 'installers_page' }}" href="{{ url_for('installers_page') }}">{{ icon('box') }}<span>Installers</span>{{ nsz('installers') }}</a>
+  <a class="nv {{ 'on' if ep == 'repos_page' }}" href="{{ url_for('repos_page') }}">{{ icon('git') }}<span>Repos</span>{{ nsz('repos') }}{% if navc.repos %}<em>{{ navc.repos }}</em>{% endif %}</a>
+  <a class="nv {{ 'on' if ep == 'offline_page' }}" href="{{ url_for('offline_page') }}">{{ icon('ark') }}<span>Offline kit</span>{{ nsz('offline') }}</a>
+  <a class="nv {{ 'on' if ep == 'mirror_page' }}" href="{{ url_for('mirror_page') }}">{{ icon('mirror') }}<span>Mirror</span>{{ nsz('mirror') }}</a>
   <div class="nvsp"></div>
   {% if standalone %}<a class="nv {{ 'on' if ep == 'setup_page' }}" href="{{ url_for('setup_page') }}">{{ icon('settings') }}<span>Settings</span></a>{% endif %}
   <a class="nv {{ 'on' if ep == 'help_page' }}" href="{{ url_for('help_page') }}">{{ icon('help') }}<span>Help</span></a>
@@ -100,7 +100,8 @@
   {% endif %}
 </div>
 {% endif %}
-{% block body %}{% endblock %}
+{% set space_key = {'overview': 'home', 'library_page': 'library', 'repos_page': 'repos', 'installers_page': 'installers', 'offline_page': 'offline', 'downloads': 'downloads', 'mirror_page': 'mirror'}.get(ep) if nav_on and not setup_needed else none %}{% if space_key and sview != 'off' %}{% import "_space.html" as spv with context %}{% set spc = space_ctx(space_key) %}
+{% if space_key == 'home' %}{{ spv.home(spc.sm, sview, spc.running, spc.map) }}{% else %}{{ spv.page(spc.sm, space_key, sview, spc.running, spc.map) }}{% endif %}{% endif %}{% block body %}{% endblock %}{% if space_key == 'home' %}{% import "_space.html" as spv2 with context %}<div class="spfoot">{{ spv2.picker(sview) }}</div>{% endif %}
 </main>
 {# Pro Scientia contact line: part of the public app. Keep it (and the Help page card) in every release. #}
 <footer class="promo">
