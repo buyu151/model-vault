@@ -25,13 +25,16 @@
     <span class="muted" id="shown"></span>
     <button type="button" onclick="tick(true)">Tick shown</button>
     <button type="button" onclick="tick(false)">Untick all</button>
+    <button type="button" id="recbtn" title="Tick the files recommended for where they're saved: for LM Studio, the best size for each of your servers; for a Hugging Face copy, everything needed to rebuild the model">Tick recommended</button>
   </div>
+  <p class="muted" id="recnote" style="margin:8px 0 0" data-gguf="{{ '1' if rec.gguf }}" data-error="{{ '1' if rec.error }}" data-specs="{{ '1' if rec.specs }}" data-run-why="{{ rec.run_why }}" data-master="{{ rec.master }}" data-left="{{ rec.left_out|length }}" title="{% for p, why in rec.left_out[:40] %}{{ p }}: {{ why }}
+{% endfor %}{% if rec.left_out|length > 40 %}... and {{ rec.left_out|length - 40 }} more{% endif %}"></p>
   {% include "_fitbar.html" %}
 </div>
 <div class="card">
   <table class="sortable"><thead><tr><th></th><th>File</th><th class="num">Size</th><th>Checksum</th>{% if servers %}<th>Fits on (whole quant)</th>{% endif %}</tr></thead><tbody>
   {% for f in files %}
-  <tr data-p="{{ f.path|lower }}" {% if f.fit_attr is defined %}data-fit="{{ f.fit_attr }}"{% else %}data-nofit="1"{% endif %}><td><input type="checkbox" name="file" value="{{ f.path }}" data-size="{{ f.size }}"></td>
+  <tr data-p="{{ f.path|lower }}" {% if f.fit_attr is defined %}data-fit="{{ f.fit_attr }}"{% else %}data-nofit="1"{% endif %}{% if f.rec_for %} data-rec-for="{{ f.rec_for }}"{% endif %}{% if f.rec_arch %} data-rec-arch="1"{% endif %}{% if f.rec_weight %} data-rec-w="1"{% endif %}{% if f.rec_on_nas %} data-rec-on="{{ f.rec_on_nas }}"{% endif %}><td><input type="checkbox" name="file" value="{{ f.path }}" data-size="{{ f.size }}"></td>
     <td class="mono" data-sort="{{ f.path }}">{{ f.path }}{% if comfy_auto %} <span class="cf muted" data-cf="{{ f.comfy or '' }}"></span>{% endif %}</td><td class="num" data-sort="{{ f.size }}">{{ f.size|size }}</td>
     <td class="muted">{{ 'SHA-256' if f.sha256 else 'size only' }}</td>
     {% if servers %}{% if f.fits is defined %}{% set fits = f.fits %}{% include "_fitcell.html" %}{% else %}<td></td>{% endif %}{% endif %}</tr>
@@ -52,9 +55,91 @@
 <script>
 function fmt(n){const u=['B','KB','MB','GB','TB'];let i=0;n=+n||0;while(n>=1024&&i<4){n/=1024;i++}return (i<2?n.toFixed(0):n.toFixed(1))+' '+u[i]}
 const boxes=[...document.querySelectorAll('input[name=file]')];
-function upd(){const s=boxes.filter(b=>b.checked);if(s.length){const m=document.getElementById('addmsg');if(m&&m.textContent.startsWith('Tick'))m.hidden=true}document.getElementById('sel').textContent=s.length?`${s.length} file(s), ${fmt(s.reduce((a,b)=>a+ +b.dataset.size,0))}`:'nothing'}
-function tick(on){boxes.forEach(b=>{const r=b.closest('tr');if(!on||!(r.classList.contains('hide')||r.classList.contains('fithide')))b.checked=on});upd()}
-boxes.forEach(b=>b.addEventListener('change',upd));
+function upd(){const s=boxes.filter(b=>b.checked);if(s.length){const m=document.getElementById('addmsg');if(m&&m.textContent.startsWith('Tick'))m.hidden=true}const h=s.filter(b=>{const r=b.closest('tr');return r.classList.contains('hide')||r.classList.contains('fithide')}).length;
+  document.getElementById('sel').textContent=s.length?`${s.length} file(s), ${fmt(s.reduce((a,b)=>a+ +b.dataset.size,0))}`+(h?` (${h} of them not shown)`:''):'nothing'}
+function tick(on){boxes.forEach(b=>{const r=b.closest('tr');if(!on||!(r.classList.contains('hide')||r.classList.contains('fithide'))){b.checked=on;b.dataset.hand=on?'1':''}});handTicks(on?null:'');upd()}
+// data-hand marks a box the user ticked; ticks the recommendation made have none (see the Save to handler)
+boxes.forEach(b=>b.addEventListener('change',()=>{b.dataset.hand=b.checked?'1':'';handTicks();upd()}));
+// the first change by hand ends "ticks follow the recommendation" and replaces the "Ticked ..." note
+function handTicks(msg){const was=auto;auto=false;const n=document.getElementById('recnote');
+  if(msg!==undefined&&msg!==null) n.textContent=msg;
+  else if(was) n.textContent='Your own ticks now: Save to, Fits on and the filter no longer change them. Tick recommended adds the recommended files.'}
+// Recommended ticks (worked out on the NAS from file names and sizes, see recommend.py).
+// LM Studio: data-rec-for="s:GPU-SERVER s:DESKTOP" marks the best size for those servers ("~" = the middle size picked
+// when no server has specs, "*" = projector, README, imatrix: they go with a size). Hugging Face copy:
+// data-rec-arch. data-rec-w marks model weights. data-rec-on="lms hf" = already in that folder on the NAS
+// ("lms?" = couldn't check): recommended but left unticked, so nothing changed upstream is fetched over it.
+// Only rows that are shown are ticked (the filter and Fits on hide rows), so the queue is what the user sees;
+// extras are ticked only with a weight file that is shown or already on the NAS.
+// Ticks follow "Save to", "Fits on" and the filter until a tick is changed by hand; "Tick recommended" puts them back.
+let auto=true;
+const hidden=r=>r.classList.contains('hide')||r.classList.contains('fithide');
+const onNas=(r,t)=>(r.dataset.recOn||'').split(' ').includes(t);
+const skip=(r,t)=>(r.dataset.recOn||'').split(' ').some(x=>x===t||x===t+'?');
+const TNAME={comfy:'ComfyUI',colibri:'Colibri test'};
+function recRows(){
+  const t=document.querySelector('input[name=target]:checked').value, fs=document.getElementById('fitserver');
+  const s=fs?fs.value:'', rows=[...document.querySelectorAll('tr[data-p]')];
+  if(t==='hf'){const all=rows.filter(r=>r.dataset.recArch);return {all:all,weights:all.filter(r=>r.dataset.recW),kind:'hf',t:t}}
+  if(t!=='lms') return {all:[],weights:[],kind:t,t:t};
+  const rf=r=>(r.dataset.recFor||'').split(' ');
+  let w=rows.filter(r=>rf(r).some(x=>x.startsWith('s:')&&(!s||x==='s:'+s)));
+  let fb=false;
+  if(!w.length&&!s){w=rows.filter(r=>rf(r).includes('~'));fb=w.length>0}
+  const extras=rows.filter(r=>rf(r).includes('*'));
+  return {all:w.concat(extras),weights:w,kind:'lms',server:s,fallback:fb,t:t};
+}
+function recNote(c){      // what the recommendation is, or why nothing is ticked
+  const n=document.getElementById('recnote'), sname=c.server?c.server.replace(/_/g,' '):'';
+  if(n.dataset.error) return "The recommendation couldn't be worked out for this repo (see the log), so nothing is ticked: tick the files you want.";
+  if(c.kind!=='hf'&&c.kind!=='lms') return 'Nothing is recommended for '+TNAME[c.kind]+': tick the files you want.';
+  if(c.kind==='lms'&&!c.weights.length){
+    if(!n.dataset.gguf) return 'This repo has no GGUF files for LM Studio, so nothing is ticked.';
+    const o=document.querySelector('#fitserver option:checked');
+    if(c.server) return o&&/no specs yet/.test(o.textContent)?sname+' has no specs yet, so nothing is ticked.':'Nothing here runs on '+sname+' with GPU or GPU + RAM, so nothing is ticked.';
+    return n.dataset.specs?'Nothing here runs on your servers with GPU or GPU + RAM, so nothing is ticked.':'No server has specs yet (add them on Servers) and this repo has no common middle size, so nothing is ticked.';}
+  if(!c.all.length) return 'Nothing is recommended here.';
+  if(!c.withModel){
+    if(c.wUnk&&!c.wHid) return "Couldn't check the archive (is it connected?), so nothing is ticked: tick the files you want.";
+    return c.kind==='hf'?'The model files of the archival copy are hidden by the filter or Fits on, so nothing is ticked.'
+      :(c.server?sname+"'s size is":'The recommended sizes are')+' hidden by the filter or Fits on'+(c.server?' (it may need GPU + RAM: choose that under Fits on)':'')+', so nothing is ticked.';}
+  if(!c.pick.length) return c.hid?c.hid+' recommended file(s) are hidden by the filter or Fits on, so nothing is ticked.'
+    :(c.unk?"Couldn't check the archive (is it connected?), so nothing is ticked: tick the files you want."
+    :'Everything recommended is already in this folder on the NAS, so nothing is ticked.');
+  let msg;
+  if(c.kind==='hf') msg=c.hid?'Ticked part of the archival copy: the files shown.'
+    :'Ticked for a full archival copy: everything needed to rebuild the model'+(n.dataset.master?' (master copy '+n.dataset.master+(n.dataset.runWhy?' plus the sizes your servers run':'')+')':'')+'.';
+  else msg=(c.server?'Ticked the best size for '+sname+'.':(c.fallback?'No server has specs yet: ticked a common middle size.':'Ticked the best size for each server: '+n.dataset.runWhy+'.'))
+    +' Plus the vision projector, README and imatrix when the repo has them.';
+  if(c.hid) msg+=' '+c.hid+' recommended file(s) are hidden by the filter or Fits on and left unticked.';
+  if(c.nas) msg+=' '+c.nas+' recommended file(s) are already in this folder on the NAS and left unticked'+(c.kind==='lms'&&c.wNas&&!c.wShown?' (the size itself is there)':'')+'.';
+  if(c.unk) msg+=' '+c.unk+" recommended file(s) couldn't be checked on the NAS and are left unticked.";
+  if(c.kind==='hf'&&+n.dataset.left) msg+=' '+n.dataset.left+' file(s) left out: other sizes, the same weights in another format, re-packs for other runtimes, training state or draft heads (hover for the list).';
+  return msg;
+}
+// Automatic (page load, Save to, Fits on, filter while the ticks are still the recommendation): the ticks become
+// the recommendation. The button: the same when nothing was ticked by hand; after hand ticks it only ADDS the
+// recommended files and never unticks anything. If nothing would be ticked, the user's ticks are always kept.
+function applyRec(ev){
+  const c=recRows(), t=c.t, n=document.getElementById('recnote'), click=!!(ev&&ev.type==='click');
+  const wShown=c.weights.filter(r=>!hidden(r)&&!skip(r,t));
+  c.wShown=wShown.length; c.wNas=c.weights.filter(r=>onNas(r,t)).length;
+  c.wUnk=c.weights.filter(r=>skip(r,t)&&!onNas(r,t)).length; c.wHid=c.weights.filter(r=>hidden(r)&&!skip(r,t)).length;
+  // extras and configs only go with a model file that is ticked or already there
+  c.withModel=c.wShown+c.wNas>0||(c.kind==='hf'&&!c.weights.length);
+  c.pick=c.withModel?c.all.filter(r=>!hidden(r)&&!skip(r,t)):[];
+  c.hid=c.withModel?c.all.filter(r=>hidden(r)&&!skip(r,t)).length:0;
+  c.nas=c.all.filter(r=>onNas(r,t)).length; c.unk=c.all.filter(r=>skip(r,t)&&!onNas(r,t)).length;
+  const note=recNote(c);
+  if(click&&!c.pick.length&&boxes.some(b=>b.checked)){n.textContent=note+' Your ticks are kept.';return}
+  if(click&&!auto&&boxes.some(b=>b.checked)){
+    let k=0;c.pick.forEach(r=>{const b=r.querySelector('input[name=file]');if(b&&!b.checked){b.checked=true;b.dataset.hand='';k++}});upd();
+    n.textContent=k?'Added '+k+' recommended file(s) to your ticks; nothing was unticked.':'All recommended files are already ticked; your ticks are kept.';return}
+  const set=new Set(c.pick);
+  boxes.forEach(b=>{b.checked=set.has(b.closest('tr'));b.dataset.hand=''});auto=true;upd();
+  n.textContent=(note+(c.pick.length?' Change any tick you like.':'')).trim();
+}
+document.getElementById('recbtn').addEventListener('click',applyRec);
 // Filter: plain text matches anywhere in the path; * and ? are wildcards matched against the whole
 // path or just the file name (so *-Q4_K_M.gguf also finds files in subfolders). Several patterns,
 // separated by commas or spaces, show files matching any of them. Case is ignored.
@@ -71,7 +156,7 @@ function matcher(q){
 function applyFilter(){const m=matcher(document.getElementById('filter').value);let n=0;
   document.querySelectorAll('tr[data-p]').forEach(r=>{const hide=!!m&&!m(r.dataset.p);r.classList.toggle('hide',hide);if(!hide)n++});
   document.getElementById('shown').textContent=m?`${n} shown`:''}
-document.getElementById('filter').addEventListener('input',applyFilter);
+document.getElementById('filter').addEventListener('input',()=>{applyFilter();if(auto)applyRec();else upd()});
 // "Add to queue": queue what is ticked with the current destination and folder, then stay on this list
 // (ticks cleared, filter and choices kept) so more files can be added, e.g. to another ComfyUI folder.
 document.getElementById('addq').addEventListener('click',async()=>{
@@ -83,7 +168,7 @@ document.getElementById('addq').addEventListener('click',async()=>{
     let d; try{d=await r.json()}catch(e){d={ok:false,error:'The NAS answered '+r.status+'. Reload the page and try again.'}}
     box.textContent=d.ok?d.message+' Queue now: '+fmt(d.queued_bytes)+' to download.':d.error;
     box.hidden=false;
-    if(d.ok){boxes.forEach(b=>b.checked=false);upd()}
+    if(d.ok){boxes.forEach(b=>{b.checked=false;b.dataset.hand=''});auto=false;document.getElementById('recnote').textContent='';upd()}
   }catch(e){box.textContent='Could not reach the NAS: '+e;box.hidden=false}
   finally{btn.disabled=false}
 });
@@ -94,7 +179,29 @@ function comfy(){const t=document.querySelector('input[name=target]:checked').va
   // show where each file will land in ComfyUI
   document.querySelectorAll('.cf').forEach(s=>{const f=sel==='auto'?s.dataset.cf:sel;
     s.textContent=!on?'':(f?'→ '+f:(sel==='auto'?'(left out: no ComfyUI folder)':''))})}
-document.querySelectorAll('input[name=target]').forEach(r=>r.addEventListener('change',comfy));
+// Save to changed after hand ticks: the user's own ticks stay; ticks the recommendation made for the old choice
+// are taken off unless the new choice recommends the file too and it isn't already in the new folder on the NAS
+// (or couldn't be checked), so nothing the user didn't tick is fetched over an archived copy; own ticks already
+// there are counted in the note.
+const recFor=(r,t)=>t==='hf'?!!r.dataset.recArch:(t==='lms'?!!r.dataset.recFor:false);
+function ownThere(t){return boxes.filter(b=>b.checked&&b.dataset.hand&&skip(b.closest('tr'),t)).length}
+function targetHand(){
+  const t=document.querySelector('input[name=target]:checked').value, n=document.getElementById('recnote');
+  let k=0;
+  boxes.forEach(b=>{if(!b.checked||b.dataset.hand)return;const r=b.closest('tr');if(!recFor(r,t)||skip(r,t)){b.checked=false;k++}});upd();
+  const own=ownThere(t);
+  if(!boxes.some(b=>b.checked)&&!k){n.textContent='';return}
+  let m='Your own ticks are kept.'+(TNAME[t]?'':' Tick recommended adds what is recommended for this choice.');
+  if(k) m+=' '+k+' file(s) the recommendation had ticked were unticked: not recommended for this choice, or already in this folder on the NAS (or couldn\'t be checked).';
+  if(own) m+=' '+own+' of your own ticked file(s) are already in this folder on the NAS (or couldn\'t be checked): untick them unless you want them fetched again.';
+  n.textContent=m}
+document.querySelectorAll('input[name=target]').forEach(r=>r.addEventListener('change',()=>{comfy();if(auto)applyRec();else targetHand()}));
 document.getElementById('comfyfolder').addEventListener('change',comfy);comfy();
+// after fits.js has put back the remembered "Fits on" server (it runs deferred, before DOMContentLoaded)
+// ticks the browser put back (reload, Back) or made before the page finished loading are the user's: keep them
+document.addEventListener('DOMContentLoaded',()=>{if(boxes.some(b=>b.checked)){auto=false;boxes.forEach(b=>{if(b.checked)b.dataset.hand='1'});upd();
+  const own=ownThere(document.querySelector('input[name=target]:checked').value);
+  document.getElementById('recnote').textContent='Your earlier ticks are kept. Tick recommended adds the recommended files.'
+    +(own?' '+own+" of them are already in this folder on the NAS (or couldn't be checked): untick them unless you want them fetched again.":'')}else applyRec();const fs=document.getElementById('fitserver');if(fs)fs.addEventListener('change',()=>{if(auto)applyRec();else upd()});const fl=document.getElementById('fitlevel');if(fl)fl.addEventListener('change',()=>{if(auto)applyRec();else upd()})});
 </script>
 {% endblock %}

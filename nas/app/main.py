@@ -14,6 +14,7 @@ import threading
 import shutil
 import time
 import traceback
+import unicodedata
 import zipfile
 from datetime import datetime, timedelta
 from functools import wraps
@@ -40,6 +41,7 @@ import pairing
 import puller
 import runstate
 import quarantine
+import recommend
 import repos
 import scanner
 import servers
@@ -412,6 +414,56 @@ def browse():
         if g:      # which servers this file's quant (all its parts) or weights would run on
             f["fits"] = servers.summary([g], srv)
             f["fit_attr"] = servers.attr(f["fits"])
+    try:
+        rec = recommend.for_browse(files, srv)
+    except Exception as e:          # a recommendation is a convenience: never block listing the files
+        print(f"Recommended ticks for {repo} failed: {e}", flush=True)
+        rec = {"run": set(), "archive": set(), "per_path": {}, "fallback": False, "run_why": "",
+               "left_out": [], "master": "", "weights": set(), "gguf": False, "error": True}
+    rec["specs"] = any(servers.has_specs(x) for x in srv)
+    # A recommended file already at its destination is left unticked: ticking it again would re-check it, and
+    # a file that changed upstream would then be downloaded over the archived copy. One listing per folder,
+    # names compared case-folded and NFC-normalised (Windows / macOS in PC mode). When the archive isn't
+    # connected, a path dest_for refuses, or a folder that can't be read: "couldn't check", not ticked either.
+    seen = {}
+    archive_ok = storage.connected()
+
+    def _norm(name):
+        return unicodedata.normalize("NFC", name).casefold()
+
+    def on_nas(t, path):
+        if not archive_ok:
+            return None
+        try:
+            full = dest_for(t, repo, path, "")[1]
+        except (OSError, ValueError, hub.HubError):
+            return None
+        d = os.path.dirname(full)
+        if d not in seen:
+            try:
+                seen[d] = {_norm(n) for n in os.listdir(d)}
+            except (FileNotFoundError, NotADirectoryError):
+                seen[d] = set()
+            except OSError:
+                seen[d] = None
+        return None if seen[d] is None else _norm(os.path.basename(full)) in seen[d]
+
+    for f in files:
+        # checked for both folders whenever either recommends the file, so a tick carried over by a Save to
+        # change can be checked against the new folder too
+        on = {t: on_nas(t, f["path"]) for t in ("lms", "hf")} \
+            if f["path"] in rec["run"] or f["path"] in rec["archive"] else {}
+        f["rec_arch"] = f["path"] in rec["archive"]
+        # "lms" = already in the LM Studio folder, "lms?" = couldn't check: either way not ticked
+        f["rec_on_nas"] = " ".join(t if v else t + "?" for t, v in on.items() if v is not False)
+        f["rec_weight"] = f["path"] in rec["weights"]
+        if f["path"] in rec["per_path"]:      # a size picked for servers ("s:GPU-SERVER s:DESKTOP"), or "~" when no specs
+            names = rec["per_path"][f["path"]]
+            f["rec_for"] = " ".join("s:" + n.replace(" ", "_") for n in names) or "~"
+        elif f["path"] in rec["run"]:         # projector, README, imatrix: go with a size that is ticked
+            f["rec_for"] = "*"
+        else:
+            f["rec_for"] = ""
     comfy_auto = any(f["comfy"] for f in files)
     if comfy_auto:
         target = "comfy"          # e.g. Comfy-Org repos: split_files/<diffusion_models|text_encoders|vae|loras>/...
@@ -420,7 +472,7 @@ def browse():
     else:
         target = "hf"
     return render_template("browse.html", repo=repo, revision=rev, files=files, targets=TARGETS, colibri_url=COLIBRI_URL,
-                           comfy=COMFY_FOLDERS, comfy_auto=comfy_auto, target=target, disk=disk(), servers=srv)
+                           comfy=COMFY_FOLDERS, comfy_auto=comfy_auto, target=target, disk=disk(), servers=srv, rec=rec)
 
 
 def dest_for(target, repo, path, comfy_folder):

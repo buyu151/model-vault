@@ -7064,3 +7064,289 @@ def test_gguf_worker_makes_files(tmp_path, monkeypatch):
     w._stop.set()
     hb.join(5)
     w._info.update(pending=0, paused=False)
+
+
+# ---------- v5.25 recommended ticks on the file list ----------
+def _glimmer():
+    G = 1024 ** 3
+    fl = [(".gitattributes", 3000), ("dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf", int(2.8 * G)),
+          ("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", int(1.8 * G)), ("imatrix_unsloth.gguf_file", 12_800_000),
+          ("mmproj-Muse-Glimmer-1.5-30B-BF16.gguf", int(3.6 * G)), ("mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", int(1.9 * G)),
+          ("Muse-Glimmer-1.5-30B-BF16.gguf", int(51.9 * G)), ("Muse-Glimmer-1.5-30B-Q8_0.gguf", int(27.6 * G)),
+          ("README.md", 14000)]
+    for q, s in [("IQ2_M", 11.4), ("Q3_K_XL", 13.1), ("Q4_K_XL", 14.6), ("Q5_K_XL", 20.3), ("Q6_K_XL", 24.4)]:
+        fl.append((f"Muse-Glimmer-1.5-30B-UD-{q}.gguf", int(s * G)))
+    return fl
+
+
+def test_recommend_run_set_best_size_per_server():
+    import recommend, servers
+    srv = [{"name": "BIG", "gpus": [{"name": "a", "vram_gb": 24}, {"name": "b", "vram_gb": 24}], "ram_gb": 128, "ssd_gb": 5000},
+           {"name": "SMALL", "gpus": [{"name": "c", "vram_gb": 16}], "ram_gb": 32, "ssd_gb": 1000}]
+    r = recommend.run_set(_glimmer(), srv)
+    p = r["paths"]
+    # each server's biggest GPU fit, full precision only when nothing else fits; draft heads never
+    assert "Muse-Glimmer-1.5-30B-Q8_0.gguf" in p and r["why"]["BIG"] == ("Q8_0", "GPU")
+    assert "Muse-Glimmer-1.5-30B-BF16.gguf" not in p
+    assert not any("dflash" in x for x in p)
+    assert r["why"]["SMALL"][1] == "GPU" and r["why"]["SMALL"][0] in ("UD-Q3_K_XL", "UD-Q4_K_XL")
+    # one projector (BF16), README and imatrix; .gitattributes and the other projector not
+    assert "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf" in p and "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf" not in p
+    assert {"README.md", "imatrix_unsloth.gguf_file"} <= p and ".gitattributes" not in p
+    # no specs anywhere: a common middle size
+    r = recommend.run_set(_glimmer(), [{"name": "X", "gpus": [], "ram_gb": 0}])
+    assert "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf" in r["paths"] and not r["why"]
+    # split files: every part
+    G = 1024 ** 3
+    r = recommend.run_set([("Q4/m-Q4_K_M-00001-of-00002.gguf", 5 * G), ("Q4/m-Q4_K_M-00002-of-00002.gguf", 5 * G)], srv)
+    assert len(r["paths"]) == 2
+    # a safetensors-only repo has no run set
+    assert not recommend.run_set([("model.safetensors", 5 * G), ("README.md", 10)], srv)["paths"]
+
+
+def test_recommend_archive_set():
+    import recommend, servers
+    srv = [{"name": "BIG", "gpus": [{"name": "a", "vram_gb": 24}, {"name": "b", "vram_gb": 24}], "ram_gb": 128, "ssd_gb": 5000},
+           {"name": "SMALL", "gpus": [{"name": "c", "vram_gb": 16}], "ram_gb": 32, "ssd_gb": 1000}]
+    a = recommend.archive_set(_glimmer(), srv)
+    # a GGUF repo's archival copy: master BF16 + the servers' sizes + projector + small files
+    assert "Muse-Glimmer-1.5-30B-BF16.gguf" in a["paths"] and "Muse-Glimmer-1.5-30B-Q8_0.gguf" in a["paths"]
+    assert ".gitattributes" in a["paths"] and "Muse-Glimmer-1.5-30B-UD-IQ2_M.gguf" not in a["paths"]
+    G = 1024 ** 3
+    fl = [(".gitattributes", 1500), ("LICENSE", 7000), ("README.md", 30000), ("config.json", 900),
+          ("model-00001-of-00002.safetensors", 5 * G), ("model-00002-of-00002.safetensors", 3 * G),
+          ("model.safetensors.index.json", 30000), ("pytorch_model-00001-of-00002.bin", 5 * G),
+          ("pytorch_model-00002-of-00002.bin", 3 * G),
+          ("pytorch_model.bin.index.json", 30000), ("original/consolidated.00.pth", 8 * G), ("original/params.json", 200),
+          ("original/tokenizer.model", 2_000_000), ("tokenizer.json", 9_000_000), ("chat_template.jinja", 4000),
+          ("onnx/model.onnx", 8 * G), ("executorch/model.pte", 4 * G), ("mtp/model.safetensors", G),
+          ("int4/model.safetensors", 3 * G), ("optimizer.pt", G), ("model-Q4_K_M.gguf", 4 * G),
+          ("unet/diffusion_pytorch_model.safetensors", G), ("unet/diffusion_pytorch_model.fp16.safetensors", G // 2),
+          ("overrides/extra.json", 10)]
+    a = recommend.archive_set(fl, srv)
+    left = dict(a["left_out"])
+    assert {"model-00001-of-00002.safetensors", "model.safetensors.index.json", "tokenizer.json", "chat_template.jinja",
+            "LICENSE", "config.json", "original/params.json", "original/tokenizer.model",
+            "unet/diffusion_pytorch_model.safetensors", "overrides/extra.json"} <= a["paths"]
+    for p in ("pytorch_model-00001-of-00002.bin", "pytorch_model-00002-of-00002.bin", "pytorch_model.bin.index.json", "original/consolidated.00.pth",
+              "onnx/model.onnx", "executorch/model.pte", "mtp/model.safetensors", "int4/model.safetensors",
+              "optimizer.pt", "model-Q4_K_M.gguf", "unet/diffusion_pytorch_model.fp16.safetensors"):
+        assert p in left and p not in a["paths"], p
+    # without safetensors, .bin weights are the model and stay
+    a = recommend.archive_set([("pytorch_model.bin", G), ("config.json", 10)], srv)
+    assert a["paths"] == {"pytorch_model.bin", "config.json"}
+
+
+def test_browse_marks_recommended_rows(c):
+    page = c.post("/browse", data={"csrf": c.token, "repo": "acme/model"}).data.decode()
+    assert 'id="recbtn"' in page and 'id="recnote"' in page
+    row = re.search(r'<tr data-p="model-q4_k_m.gguf"[^>]*>', page).group(0)
+    assert "data-rec-for=\"s:" in row and "data-rec-arch" in row and "data-rec-w" in row
+    assert 'data-rec-for="*"' in re.search(r'<tr data-p="readme.md"[^>]*>', page).group(0)
+    q8 = re.search(r'<tr data-p="sub/model-q8_0.gguf"[^>]*>', page).group(0)
+    assert "data-rec-for" not in q8 and "data-rec-arch" not in q8
+
+
+def test_recommend_review_round1_fixes(c, monkeypatch):
+    import recommend, servers
+    G = 1024 ** 3
+    # near-identical sizes are shared: an 18 GB and a 16 GB GPU both run the 13.1 GB size well
+    srv = [{"name": "A", "gpus": [{"name": "a", "vram_gb": 18}], "ram_gb": 0},
+           {"name": "B", "gpus": [{"name": "b", "vram_gb": 16}], "ram_gb": 0}]
+    fl = [("m-Q3_K_M.gguf", int(13.1 * G)), ("m-Q4_K_M.gguf", int(14.6 * G))]
+    r = recommend.run_set(fl, srv)
+    assert r["paths"] == {"m-Q3_K_M.gguf"} and r["why"]["A"][0] == "Q3_K_M"
+    # specs, but nothing fits even with RAM: nothing ticked, no fallback
+    r = recommend.run_set([("m-Q4_K_M.gguf", 400 * G)], srv)
+    assert not r["paths"] and not r["fallback"]
+    # per_path by variant, not by label: two Q4_K_M files in different folders
+    srv2 = [{"name": "S1", "gpus": [{"name": "a", "vram_gb": 24}], "ram_gb": 0},
+            {"name": "S2", "gpus": [{"name": "b", "vram_gb": 8}], "ram_gb": 0}]
+    r = recommend.run_set([("big/Big-Q4_K_M.gguf", 18 * G), ("small/Small-Q4_K_M.gguf", 4 * G)], srv2)
+    assert r["per_path"] == {"big/Big-Q4_K_M.gguf": ["S1"], "small/Small-Q4_K_M.gguf": ["S2"]}
+    # a model named like a draft head (EAGLE) still gets its sizes ticked
+    assert recommend.run_set([("Eagle2-9B-Q4_K_M.gguf", 5 * G)], srv)["paths"] == {"Eagle2-9B-Q4_K_M.gguf"}
+    # HF copy keeps the only weights there are, even when they look like a re-pack
+    for only in (["onnx/model.onnx", "onnx/model.onnx_data"], ["fp8/model.safetensors"], ["int4/model.safetensors"]):
+        a = recommend.archive_set([(p, G) for p in only] + [("config.json", 10)], srv)
+        assert set(only) <= a["paths"], only
+    # a GGUF repo with a small safetensors projector is still a GGUF repo
+    a = recommend.archive_set([("m-BF16.gguf", 16 * G), ("m-Q4_K_M.gguf", 5 * G), ("mmproj.safetensors", G // 2)], srv)
+    assert "m-BF16.gguf" in a["paths"]
+    # vision_model.bin isn't the same weights as model.safetensors
+    a = recommend.archive_set([("model.safetensors", G), ("vision_model.bin", G)], srv)
+    assert "vision_model.bin" in a["paths"]
+    # a big imatrix file goes with the quants
+    assert "imatrix.dat" in recommend.run_set([("m-Q4_K_M.gguf", G), ("imatrix.dat", 200 * 1024 ** 2)], srv)["paths"]
+    # the page: no server specs at all -> the middle size gets its own marker
+    import main as m
+    monkeypatch.setattr(servers, "load", lambda: [])
+    files = [{"path": "x-Q4_K_M.gguf", "size": 5 * G, "sha256": "a"}, {"path": "x-Q8_0.gguf", "size": 9 * G, "sha256": "b"},
+             {"path": "README.md", "size": 10, "sha256": ""}]
+    monkeypatch.setattr(hub, "list_files", lambda repo, rev: ([dict(f) for f in files], None))
+    page = c.post("/browse", data={"csrf": c.token, "repo": "acme/fallback"}).data.decode()
+    assert 'data-rec-for="~"' in re.search(r'<tr data-p="x-q4_k_m.gguf"[^>]*>', page).group(0)
+    assert 'data-rec-for="*"' in re.search(r'<tr data-p="readme.md"[^>]*>', page).group(0)
+    # a recommended file already in the LM Studio folder is left unticked
+    d = os.path.join(m.MODELS_ROOT, "LM_Studio", "models", "acme", "fallback")
+    os.makedirs(d, exist_ok=True)
+    open(os.path.join(d, "x-Q4_K_M.gguf"), "wb").write(b"old")
+    page = c.post("/browse", data={"csrf": c.token, "repo": "acme/fallback"}).data.decode()
+    row = re.search(r'<tr data-p="x-q4_k_m.gguf"[^>]*>', page).group(0)
+    # still marked as the pick (so the page can say "the size itself is there"), but on the NAS: not ticked
+    assert 'data-rec-for="~"' in row and 'data-rec-on="lms"' in row and "data-rec-arch" in row
+    # a failing recommendation never blocks the list
+    monkeypatch.setattr(recommend, "for_browse", lambda *a: 1 / 0)
+    r = c.post("/browse", data={"csrf": c.token, "repo": "acme/fallback"})
+    assert r.status_code == 200 and "x-Q8_0.gguf" in r.data.decode()
+
+
+
+def test_recommend_review_round2_fixes():
+    import recommend
+    G = 1024 ** 3
+    srv = [{"name": "A", "gpus": [{"name": "a", "vram_gb": 24}], "ram_gb": 0}]
+    # a quant named "imatrix" is a size, not an imatrix file
+    r = recommend.run_set([("M-imatrix-Q4_K_M.gguf", 5 * G), ("M-imatrix-Q8_0.gguf", 9 * G), ("imatrix.dat", 1000)], srv)
+    assert r["paths"] == {"M-imatrix-Q8_0.gguf", "imatrix.dat"}
+    # old-style .gguf.partNofM splits are one size with all parts
+    r = recommend.run_set([("big-Q4_K_M.gguf.part1of2", 6 * G), ("big-Q4_K_M.gguf.part2of2", 6 * G)], srv)
+    assert r["paths"] == {"big-Q4_K_M.gguf.part1of2", "big-Q4_K_M.gguf.part2of2"}
+    # no specs, one size that isn't a usual middle size: that one
+    assert recommend.run_set([("m-BF16.gguf", 8 * G)], [])["paths"] == {"m-BF16.gguf"}
+    # full precision is never left out as a duplicate of a lower-precision copy
+    a = recommend.archive_set([("unet/diffusion_pytorch_model.fp16.safetensors", G), ("unet/diffusion_pytorch_model.bin", 2 * G),
+                               ("unet/diffusion_pytorch_model.fp16.bin", G), ("model.safetensors", G),
+                               ("model.fp32.safetensors", 2 * G)], [])
+    assert {"unet/diffusion_pytorch_model.bin", "model.fp32.safetensors", "model.safetensors"} <= a["paths"]
+    # sharded .bin with another shard count is still the same weights; fp16 shards and index beside the full ones too
+    a = recommend.archive_set([("model-00001-of-00002.safetensors", G), ("model-00002-of-00002.safetensors", G),
+                               ("model.safetensors.index.json", 1), ("pytorch_model-00001-of-00003.bin", G),
+                               ("pytorch_model-00002-of-00003.bin", G // 2), ("pytorch_model-00003-of-00003.bin", G // 2),
+                               ("pytorch_model.bin.index.json", 1), ("model.fp16-00001-of-00002.safetensors", G),
+                               ("model.safetensors.index.fp16.json", 1)], [])
+    assert a["paths"] == {"model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "model.safetensors.index.json"}
+
+
+def test_recommend_review_round3_fixes(c, monkeypatch):
+    import recommend, servers, storage
+    G = 1024 ** 3
+    # an F32 GGUF beside BF16 safetensors (Gemma originals): still a safetensors repo
+    a = recommend.archive_set([("model.safetensors", 8 * G), ("config.json", 10), ("m-f32.gguf", 16 * G + 100),
+                               ("m-Q4_K_M.gguf", 3 * G)], [])
+    assert "model.safetensors" in a["paths"] and "m-f32.gguf" not in a["paths"]
+    # fp16 single file beside fp32 shards; fp16 shards + their index beside fp32 shards of another count
+    a = recommend.archive_set([("model-00001-of-00002.safetensors", 5 * G), ("model-00002-of-00002.safetensors", 5 * G),
+                               ("model.fp16.safetensors", 5 * G)], [])
+    assert "model.fp16.safetensors" not in a["paths"]
+    a = recommend.archive_set([(f"model-0000{i}-of-00004.safetensors", 3 * G) for i in range(1, 5)]
+                              + [("model.fp16-00001-of-00002.safetensors", 3 * G), ("model.fp16-00002-of-00002.safetensors", 3 * G),
+                                 ("model.safetensors.index.fp16.json", 1), ("model.safetensors.index.json", 1)], [])
+    assert not any(".fp16" in p for p in a["paths"]) and "model.safetensors.index.json" in a["paths"]
+    # original/*.pth kept beside a small adapter, dropped beside the full root safetensors
+    a = recommend.archive_set([("original/consolidated.00.pth", 16 * G), ("adapter/adapter_model.safetensors", 50 * 1024 ** 2)], [])
+    assert "original/consolidated.00.pth" in a["paths"]
+    a = recommend.archive_set([("original/consolidated.00.pth", 16 * G), ("model.safetensors", 16 * G)], [])
+    assert "original/consolidated.00.pth" not in a["paths"]
+    # an index with no shards doesn't make the only .bin a duplicate
+    a = recommend.archive_set([("pytorch_model.bin", G), ("model.safetensors.index.json", 1)], [])
+    assert "pytorch_model.bin" in a["paths"]
+    # archive not connected: nothing counts as checked, so nothing is ticked (marked lms? / hf?)
+    files = [{"path": "y-Q4_K_M.gguf", "size": 5 * G, "sha256": "a"}]
+    monkeypatch.setattr(hub, "list_files", lambda repo, rev: ([dict(f) for f in files], None))
+    monkeypatch.setattr(storage, "connected", lambda *a, **k: False)
+    page = c.post("/browse", data={"csrf": c.token, "repo": "acme/unmounted"}).data.decode()
+    assert 'data-rec-on="lms? hf?"' in re.search(r'<tr data-p="y-q4_k_m.gguf"[^>]*>', page).group(0)
+    # a file archived under other case counts as on the NAS
+    monkeypatch.setattr(storage, "connected", lambda *a, **k: True)
+    import main as m
+    d = os.path.join(m.MODELS_ROOT, "HuggingFace", "acme", "unmounted")
+    os.makedirs(d, exist_ok=True)
+    open(os.path.join(d, "Y-q4_k_m.gguf"), "wb").write(b"x")
+    page = c.post("/browse", data={"csrf": c.token, "repo": "acme/unmounted"}).data.decode()
+    assert 'data-rec-on="hf"' in re.search(r'<tr data-p="y-q4_k_m.gguf"[^>]*>', page).group(0)
+
+
+def test_recommend_review_round4_fixes():
+    import recommend
+    # Google-style original: BF16 shards beside one untagged F32 GGUF -> a safetensors repo, shards kept
+    sh = [(f"model-0000{i}-of-00004.safetensors", 17_075_391_360 // 4) for i in range(1, 5)]
+    a = recommend.archive_set(sh + [("model.safetensors.index.json", 30000), ("gemma-7b.gguf", 34_158_344_288),
+                                    ("config.json", 10)], [])
+    assert all(p in a["paths"] for p, _s in sh) and "gemma-7b.gguf" not in a["paths"]
+    # TensorFlow / Flax / Rust copies beside the safetensors
+    G = 1024 ** 3
+    a = recommend.archive_set([("model.safetensors", G), ("tf_model.h5", G), ("flax_model.msgpack", G), ("rust_model.ot", G)], [])
+    assert a["paths"] == {"model.safetensors"}
+    # an imatrix saved as .gguf: archive only, not LM Studio
+    fl = [("m-Q4_K_M.gguf", 5 * G), ("imatrix.gguf", 10 * 1024 ** 2)]
+    assert "imatrix.gguf" not in recommend.run_set(fl, [])["paths"]
+    assert "imatrix.gguf" in recommend.archive_set(fl, [])["paths"]
+    # ONNX files count as weights for the page
+    assert "onnx/model.onnx" in recommend.for_browse([{"path": "onnx/model.onnx", "size": G}], [])["weights"]
+
+
+def test_recommend_review_round5_fixes():
+    import recommend
+    G = 1024 ** 3
+    w = recommend.for_browse([{"path": p, "size": s} for p, s in [("m-Q4_K_M.gguf", 5 * G), ("mmproj-BF16.gguf", G),
+                                                                   ("imatrix.gguf", 10), ("onnx/model.onnx", G)]], [])["weights"]
+    assert w == {"m-Q4_K_M.gguf", "onnx/model.onnx"}
+    # an fp32 .bin beside fp16 safetensors of the same name isn't a duplicate (and keeps its index)
+    a = recommend.archive_set([("model.safetensors", 4 * G), ("pytorch_model.bin", 8 * G), ("pytorch_model.bin.index.json", 1)], [])
+    assert {"pytorch_model.bin", "pytorch_model.bin.index.json"} <= a["paths"]
+    a = recommend.archive_set([("model.safetensors", 4 * G), ("pytorch_model.bin", 4 * G)], [])
+    assert "pytorch_model.bin" not in a["paths"]
+    # an untagged (F32) GGUF ranks like full precision next to tagged quants
+    srv = [{"name": "A", "gpus": [{"name": "a", "vram_gb": 80}], "ram_gb": 0}]
+    r = recommend.run_set([("gemma-7b.gguf", 32 * G), ("gemma-7b-Q4_K_M.gguf", 5 * G)], srv)
+    assert "gemma-7b-Q4_K_M.gguf" in r["paths"] and "gemma-7b.gguf" not in r["paths"]
+    # .sft precision copies
+    a = recommend.archive_set([("model.sft", G), ("model.fp16.sft", G // 2)], [])
+    assert a["paths"] == {"model.sft"}
+
+
+def test_recommend_review_round6_fixes():
+    import recommend
+    G = 1024 ** 3
+    srv = [{"name": "A", "gpus": [{"name": "a", "vram_gb": 80}], "ram_gb": 0}]
+    # an MTP / NextN head with no parameter count in its name is never a server's pick
+    v = recommend._gguf_variants([("DeepSeek-V3-Q4_K_M.gguf", 60 * G), ("DeepSeek-V3-NextN-Q8_0.gguf", 3 * G)])
+    assert v["DeepSeek-V3-NextN-Q8_0.gguf"]["aux"] and not v["DeepSeek-V3-Q4_K_M.gguf"]["aux"]
+    r = recommend.run_set([("m-Q4_K_M.gguf", 100 * G), ("m-MTP-Q8_0.gguf", 2 * G)], srv)
+    assert "m-MTP-Q8_0.gguf" not in r["paths"]
+    # a full GGUF that keeps its MTP layers (about the model's size) still counts
+    v = recommend._gguf_variants([("m-Q4_K_M.gguf", 20 * G), ("m-MTP-Q4_K_M.gguf", 21 * G)])
+    assert not v["m-MTP-Q4_K_M.gguf"]["aux"]
+    # same-size F16 and BF16: BF16 wins, whatever the order
+    for files in ([("m-F16.gguf", 10 * G), ("m-BF16.gguf", 10 * G)], [("m-BF16.gguf", 10 * G), ("m-F16.gguf", 10 * G)]):
+        r = recommend.run_set(files, srv)
+        assert "m-BF16.gguf" in r["paths"] and "m-F16.gguf" not in r["paths"]
+    # training state by whole file name only
+    assert recommend.TRAINING_RE.search("optimizer.pt") and recommend.TRAINING_RE.search("trainer_state.json")
+    assert not recommend.TRAINING_RE.search("optimizer-7b.safetensors")
+    assert not recommend.TRAINING_RE.search("my_trainer_state_notes.md")
+
+
+def test_recommend_review_round7_fixes(c, monkeypatch):
+    import recommend, servers, hub
+    import main as m
+    G = 1024 ** 3
+    # a full low-bit quant named -MTP- is a size, a tiny NextN head isn't (F32 counted as 16-bit)
+    v = recommend._gguf_variants([("m-BF16.gguf", 60 * G), ("m-MTP-IQ1_S.gguf", 6 * G), ("m-NextN-Q8_0.gguf", 2 * G)])
+    assert not v["m-MTP-IQ1_S.gguf"]["aux"] and v["m-NextN-Q8_0.gguf"]["aux"]
+    v = recommend._gguf_variants([("m-F32.gguf", 120 * G), ("m-MTP-IQ1_S.gguf", 6 * G)])
+    assert not v["m-MTP-IQ1_S.gguf"]["aux"]
+    # a file only the archival copy recommends (the master size) is still checked in the LM Studio folder,
+    # so a tick carried over by a Save to change can be told apart
+    monkeypatch.setattr(servers, "load", lambda: [])
+    files = [{"path": "z-Q4_K_M.gguf", "size": 5 * G, "sha256": "a"}, {"path": "z-Q8_0.gguf", "size": 9 * G, "sha256": "b"}]
+    monkeypatch.setattr(hub, "list_files", lambda repo, rev: ([dict(f) for f in files], None))
+    d = os.path.join(m.MODELS_ROOT, "LM_Studio", "models", "acme", "both")
+    os.makedirs(d, exist_ok=True)
+    open(os.path.join(d, "z-Q8_0.gguf"), "wb").write(b"old")
+    page = c.post("/browse", data={"csrf": c.token, "repo": "acme/both"}).data.decode()
+    q8 = re.search(r'<tr data-p="z-q8_0.gguf"[^>]*>', page).group(0)
+    assert "data-rec-arch" in q8 and "data-rec-for" not in q8 and 'data-rec-on="lms"' in q8
+    q4 = re.search(r'<tr data-p="z-q4_k_m.gguf"[^>]*>', page).group(0)
+    assert "data-rec-on" not in q4
