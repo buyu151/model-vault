@@ -28,7 +28,7 @@
   <a href="#complete" role="tab" data-tab="complete">Missing files{% if cc.findings %} <span class="muted">{{ cc.findings|length }}</span>{% endif %}</a>
   <a href="#safety" role="tab" data-tab="safety">Safety{% if ss.flagged %} <span class="muted">{{ ss.flagged|length }}</span>{% endif %}</a>
   <a href="#verify" role="tab" data-tab="verify">Checksums{% if vv.problems %} <span class="muted">{{ vv.problems|length }}</span>{% endif %}</a>
-  <a href="#duplicates" role="tab" data-tab="duplicates">Duplicates{% if dd.groups %} <span class="muted">{{ dd.groups|length }}</span>{% endif %}</a>
+  <a href="#duplicates" role="tab" data-tab="duplicates">Duplicates{% if dd.extra %} <span class="muted">{{ dd.extra|length }}</span>{% endif %}</a>
 </div>
 {% for key, title in [('lms','LM Studio'),('ollama','Ollama'),('comfy','ComfyUI'),('hf','Hugging Face copies'),('colibri','Colibri test')] %}
 <section class="tabpane" id="tab-{{ key }}"><div class="card">
@@ -231,16 +231,22 @@
     </span></div>
   {% if dd.running %}<p id="ddprog" class="muted">{{ 'Sharing copies' if dd.phase == 'sharing' else 'Checking' }}: {{ dd.done }} of {{ dd.todo }} files read...</p>
   {% elif dd.at is none %}<p class="muted">Not checked yet. Only model files are checked (GGUF, safetensors, .bin, .pth, .ckpt, Ollama blobs and similar), not app runtimes or programs. Same file = same size and SHA-256; only files that share a size are read.</p>
-  {% elif not dd.groups %}<p class="muted">No duplicates: every model file is stored once{% if dd.freed %} ({{ dd.freed|size }} freed){% endif %}. Checked {{ dd.at|timestamp }}.</p>
+  {% elif not dd.extra %}<p class="muted">No duplicates taking extra space: every model file is stored once{% if dd.freed %} ({{ dd.freed|size }} freed){% endif %}. Checked {{ dd.at|timestamp }}.</p>
   {% else %}
-  <p class="muted">The same file under more than one path. {% if dd.supported %}<b>Shared</b> copies take no extra space.{% else %}This volume can't store shared copies (needs Btrfs), so delete the copy you don't need by hand.{% endif %}
+  <p class="muted">The same file under more than one path. {% if dd.supported %}<b>Shared</b> copies take no extra space.{% else %}The app can't share copies on this volume (needs Btrfs or XFS), so delete the copy you don't need by hand.{% endif %}
   Checked {{ dd.at|timestamp }}{% if dd.freed %}, {{ dd.freed|size }} freed{% endif %}.</p>
   <table class="sortable"><thead><tr><th>Paths</th><th class="num">Size</th><th class="num">Extra space</th></tr></thead><tbody>
-  {% for g in dd.groups %}
+  {% for g in dd.extra %}
   <tr><td class="mono">{% for p in g.paths %}{{ p.path }}{% if p.shared %} <span class="st complete">shared</span>{% endif %}<br>{% endfor %}</td>
     <td class="num" data-sort="{{ g.size }}">{{ g.size|size }}</td><td class="num" data-sort="{{ g.wasted or 0 }}">{{ g.wasted|size if g.wasted else '—' }}</td></tr>
   {% endfor %}</tbody></table>
   {% endif %}
+  {% if dd.shared and not dd.running %}<details class="findopen" id="ddshared" style="margin:8px 0"><summary>Already shared: {{ dd.shared|length }} file{{ '' if dd.shared|length == 1 else 's' }} <span class="muted">(no extra space, nothing to do)</span></summary>
+  <p class="muted">These files are under more than one path but stored once. Leave every path in place: each model needs its own.</p>
+  <table class="sortable"><thead><tr><th>Paths</th><th class="num">Size</th></tr></thead><tbody>
+  {% for g in dd.shared %}
+  <tr><td class="mono">{% for p in g.paths %}{{ p.path }}<br>{% endfor %}</td><td class="num" data-sort="{{ g.size }}">{{ g.size|size }}</td></tr>
+  {% endfor %}</tbody></table></details>{% endif %}
   {% if dd.error %}<p class="err">{{ dd.error }}</p>{% endif %}
   {% if dd.log %}<details style="margin:8px 0"><summary>Duplicates log <span class="muted">(kept across restarts and updates)</span> <button type="button" class="small copylog" data-src="{{ url_for('log_file', name='duplicates') }}" title="Copy the whole duplicates log">Copy log</button></summary>
   <pre class="mono" style="max-height:240px;overflow:auto;background:var(--deep);padding:10px;border-radius:6px;margin:8px 0 0;white-space:pre-wrap;overflow-wrap:anywhere">{{ dd.log|join('\n') }}</pre></details>{% endif %}

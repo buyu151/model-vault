@@ -1913,8 +1913,9 @@ def log_txt():
     out += ["", "== Duplicates ==",
             f"Shared copies supported (reflink): {'yes' if dd['supported'] else 'no'}; last check "
             + (datetime.fromtimestamp(dd['at']).strftime('%Y-%m-%d %H:%M') if dd['at'] else 'never')
-            + f"; {len(dd['groups'] or [])} group(s), {fmt_size(dd['wasted'])} stored more than once"]
-    for g in (dd["groups"] or [])[:50]:
+            + f"; {len(dd['extra'])} group(s), {fmt_size(dd['wasted'])} stored more than once; "
+            f"{len(dd['shared'])} already shared (no extra space)"]
+    for g in (dd["extra"] + dd["shared"])[:50]:
         out.append(f"{fmt_size(g['size'])} sha256 {g['sha'][:16]}: " + ", ".join(
             p["path"] + (" (shared)" if p["shared"] else "") for p in g["paths"]))
     if dd["error"]:
