@@ -481,6 +481,151 @@ def test_log_txt_has_diagnostics_without_secrets(c):
     assert main.app.test_client().get("/log.txt").status_code in (302, 401)
 
 
+def _fake_extents(monkeypatch, where):
+    """Pretend the disk says where each file's data sits; a clone lands where its source is."""
+    def ficlone(src, dst):
+        shutil.copyfile(src, dst)
+        where[os.stat(dst).st_ino] = where.setdefault(os.stat(src).st_ino, f"own-{os.stat(src).st_ino}")
+    monkeypatch.setattr(dedup, "_ficlone", ficlone)
+    monkeypatch.setitem(dedup._supported, "value", True)
+    monkeypatch.setattr(dedup, "_extents",
+                        lambda p, stop=None: (where.get(os.stat(p).st_ino, f"own-{os.stat(p).st_ino}"), True))
+
+
+def _dup_check(size, share=False):
+    dedup.invalidate()
+    assert dedup.start(do_share=share)
+    wait_for(lambda: not dedup.status()["running"])
+    s = dedup.status()
+    assert not s["error"]
+    return s, next((g for g in s["groups"] if g["size"] == size), None)
+
+
+def test_only_groups_taking_extra_space_count_as_duplicates():
+    def g(size, *copies):
+        return dedup._group("x", size, [{"path": str(i), "shared": False, "copy": n} for i, n in enumerate(copies)])
+    full, none, part = g(10, 0, 0), g(20, 0, 1), g(30, 0, 0, 1)
+    assert [x["wasted"] for x in (full, none, part)] == [0, 20, 30]
+    assert dedup.split([full, none, part]) == ([none, part], [full])
+    assert dedup.split(None) == dedup.split([]) == ([], [])
+    # only our own record says "shared" (the disk couldn't tell, or saved by an older version): stays listed
+    ours = dedup._group("x", 10, [{"path": "a", "shared": False}, {"path": "b", "shared": True}])
+    assert ours["wasted"] == 0 and dedup.split([ours]) == ([ours], [])
+    old = {k: v for k, v in ours.items() if k != "checked"}
+    assert dedup.split([old]) == ([old], [])
+
+
+def test_shared_copies_are_checked_on_the_disk(monkeypatch):
+    where, size = {}, 6007
+    _fake_extents(monkeypatch, where)
+    k, d, e = paths = [os.path.join(M, *p, "chk.gguf") for p in
+                       (("LM_Studio", "models", "chk", "k"), ("HuggingFace", "chk", "d"), ("HuggingFace", "chk", "e"))]
+    for p in paths:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+    try:
+        for p in (k, d):
+            open(p, "wb").write(b"C" * size)
+        s, g = _dup_check(size, share=True)
+        assert g in s["shared"] and g["wasted"] == 0 and s["freed"] >= size
+        open(e, "wb").write(b"C" * size)                     # an independent copy
+        s, g = _dup_check(size)
+        assert g in s["extra"] and g["wasted"] == size
+        # the file d was shared from is deleted: d and e are two full copies, at once and after a new check
+        os.remove(k)
+        dedup.forget([k])
+        for check in (dedup.status, lambda: _dup_check(size)[0]):
+            s = check()
+            g = next(g for g in s["groups"] if g["size"] == size)
+            assert g in s["extra"] and g["wasted"] == size and not any(r["shared"] for r in g["paths"])
+        s, g = _dup_check(size, share=True)
+        assert g in s["shared"] and s["freed"] >= size
+        # the original is downloaded again (new data on the disk, same bytes): extra space again
+        os.remove(d)
+        open(d, "wb").write(b"C" * size)
+        where[os.stat(d).st_ino] = "written-again"
+        s, g = _dup_check(size)
+        assert g in s["extra"] and g["wasted"] == size
+        # a copy shared with another copy but not with the first one: one Store once is enough
+        open(k, "wb").write(b"C" * size)
+        where[os.stat(k).st_ino] = "k"
+        where[os.stat(d).st_ino] = where[os.stat(e).st_ino] = "d-and-e"
+        s, g = _dup_check(size)
+        assert g["wasted"] == size and [r["shared"] for r in g["paths"]] == [False, False, True]
+        s, g = _dup_check(size, share=True)
+        assert g in s["shared"] and s["freed"] >= size
+        # the disk can't tell: never called shared for certain
+        monkeypatch.setattr(dedup, "_extents", lambda p, stop=None: None)
+        s, g = _dup_check(size)
+        assert g in s["extra"] and not g["checked"]
+    finally:
+        for p in paths:
+            if os.path.exists(p):
+                os.remove(p)
+        dedup.forget(paths)
+
+
+def _has_fiemap(path):
+    if dedup.fcntl is None or not sys.platform.startswith("linux"):
+        return False
+    buf = bytearray(dedup._FM_HEAD.size)         # room for no extents: only asks how many there are
+    dedup._FM_HEAD.pack_into(buf, 0, 0, 2 ** 64 - 1, dedup._FM_SYNC, 0, 0, 0)
+    try:
+        with open(path, "rb") as f:
+            dedup.fcntl.ioctl(f.fileno(), dedup.FS_IOC_FIEMAP, buf)
+        return dedup._FM_HEAD.unpack_from(buf)[3] > 0
+    except OSError:
+        return False
+
+
+def _fake_fiemap(monkeypatch, flags, physical=lambda ino: 0):
+    """A FIEMAP answer of one extent per file, as raw bytes, so the parsing is tested too."""
+    def ioctl(fd, op, buf):
+        assert op == 0xC020660B and len(buf) == 32 + 512 * 56
+        st = os.fstat(fd)
+        dedup._FM_HEAD.pack_into(buf, 0, 0, 2 ** 64 - 1, 1, 1, 512, 0)
+        dedup._FM_EXT.pack_into(buf, 32, 0, physical(st.st_ino), st.st_size, 0, 0, flags, 0, 0, 0)
+        return 0
+    monkeypatch.setattr(dedup, "fcntl", type("F", (), {"ioctl": staticmethod(ioctl)}))
+    monkeypatch.setattr(dedup.sys, "platform", "linux")
+
+
+def test_file_system_with_made_up_addresses_hides_nothing(tmp_path, monkeypatch):
+    a, b = str(tmp_path / "a"), str(tmp_path / "b")
+    for p in (a, b):
+        open(p, "wb").write(b"S" * 9000)
+    # an SMB share mounted on Linux: every file "at 0", nothing marked as shared (last extent only)
+    _fake_fiemap(monkeypatch, 0x1)
+    assert dedup._extents(a) == dedup._extents(b) and dedup._copies([a, b]) is None
+    g = dedup._group("x", 9000, [{"path": "a", "shared": False}, {"path": "b", "shared": False}])
+    assert g["wasted"] == 9000 and dedup.split([g]) == ([g], [])
+    _fake_fiemap(monkeypatch, 0x1 | 0x2000)                          # Btrfs/XFS: same place, marked as shared
+    assert dedup._copies([a, b]) == [0, 0]
+    _fake_fiemap(monkeypatch, 0x1 | 0x2000, lambda ino: ino * 4096)  # two places
+    assert dedup._copies([a, b]) == [0, 1]
+    _fake_fiemap(monkeypatch, 0x1 | 0x2)                             # place unknown
+    assert dedup._copies([a, b]) is None
+
+
+def test_hard_links_are_one_copy_and_extents_never_raise(tmp_path, monkeypatch):
+    a, b, c2 = (str(tmp_path / n) for n in "abc")
+    open(a, "wb").write(os.urandom(300000))
+    os.link(a, b)
+    shutil.copyfile(a, c2)
+    assert dedup._extents(str(tmp_path / "missing")) is None
+    if _has_fiemap(a):                           # the real call, on file systems that have it
+        assert dedup._copies([a, b, c2]) == [0, 0, 1]
+        assert dedup._extents(a)[0] == dedup._extents(b)[0] != dedup._extents(c2)[0]
+    monkeypatch.setattr(dedup, "_extents", lambda p, stop=None: ("same", True))
+    assert dedup._copies([a, b, c2]) == [0, 0, 0]
+    monkeypatch.setattr(dedup, "_extents", lambda p, stop=None: ("same", False))
+    assert dedup._copies([a, b]) == [0, 0]       # hard links need no "shared" mark
+    assert dedup._copies([a, b, c2]) is None     # the same place but not marked as shared: can't be trusted
+    assert dedup._copies([a, str(tmp_path / "missing")]) is None
+    monkeypatch.undo()
+    monkeypatch.setattr(dedup, "fcntl", None)    # Windows
+    assert dedup._extents(a) is None
+
+
 def test_duplicates_found_and_shared(c, monkeypatch):
     a = os.path.join(M, "HuggingFace", "dup", "x", "same.gguf")
     b = os.path.join(M, "LM_Studio", "models", "dup", "x", "same.gguf")
@@ -498,18 +643,25 @@ def test_duplicates_found_and_shared(c, monkeypatch):
     assert len(g) == 1 and {p["path"] for p in g[0]["paths"]} == {
         "HuggingFace/dup/x/same.gguf", "LM_Studio/models/dup/x/same.gguf"}
     assert g[0]["wasted"] == 5000
+    assert g[0] in dedup.status()["extra"] and g[0] not in dedup.status()["shared"]
     assert not any("extensions/backends" in p["path"] for g2 in dedup.status()["groups"] for p in g2["paths"])
     assert dedup.is_model_file("Ollama/models/blobs/sha256-" + "a" * 64)
     assert not dedup.is_model_file("machines/X/LM_Studio/extensions/backends/llama/ggml.bin")
     assert b"LM_Studio/models/dup/x/same.gguf" in c.get("/library").data
     # pretend the volume supports reflinks (Btrfs); a plain copy stands in for the clone here
-    monkeypatch.setattr(dedup, "_ficlone", lambda s, d: __import__("shutil").copyfile(s, d))
-    monkeypatch.setitem(dedup._supported, "value", True)
+    _fake_extents(monkeypatch, {})
     mtime = os.stat(a).st_mtime
     c.post("/library/duplicates", data={"csrf": c.token, "action": "share"})
     wait_for(lambda: not dedup.status()["running"])
     g = [g for g in dedup.status()["groups"] if g["size"] == 5000][0]
     assert g["wasted"] == 0 and sum(p["shared"] for p in g["paths"]) == 1
+    # stored once now: listed under "Already shared", no longer counted as a duplicate
+    s = dedup.status()
+    assert g in s["shared"] and g not in s["extra"]
+    page = c.get("/library").data.decode()
+    tab = page.split('data-tab="duplicates">')[1].split("</a>")[0]
+    assert tab == ("Duplicates" + (f' <span class="muted">{len(s["extra"])}</span>' if s["extra"] else ""))
+    assert "LM_Studio/models/dup/x/same.gguf" in page.split('id="ddshared"')[1].split("</details>")[0]
     assert open(a, "rb").read() == open(b, "rb").read() == b"D" * 5000
     assert os.stat(a).st_mtime == mtime          # each path keeps its own date
     # a Hugging Face download whose bytes are already on the NAS is shared, not downloaded

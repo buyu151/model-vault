@@ -18,6 +18,8 @@ import hashlib
 import os
 import re
 import sqlite3
+import struct
+import sys
 import threading
 import time
 
@@ -137,6 +139,94 @@ def _is_shared(con, rel, st, sha):
     r = con.execute("SELECT 1 FROM shared WHERE path=? AND size=? AND mtime=? AND sha256=?",
                     (rel, st.st_size, st.st_mtime, sha)).fetchone()
     return bool(r)
+
+
+# ---------- where the data really is ----------
+FS_IOC_FIEMAP = 0xC020660B      # Linux ioctl: list a file's extents (reads metadata only, never the data)
+_FM_HEAD, _FM_EXT, _FM_BATCH = struct.Struct("=QQLLLL"), struct.Struct("=QQQQQLLLL"), 512
+_FM_SYNC = 1
+_FE_LAST, _FE_SHARED = 0x1, 0x2000
+_FE_UNPLACED = 0x2 | 0x4 | 0x100 | 0x200 | 0x400     # unknown, not written yet, or stored inside metadata
+
+
+def _extents(path, should_stop=None):
+    """(fingerprint of where the file's data sits on the disk, True when every extent is shared), or None
+    when the system can't tell (not Linux, a file system without FIEMAP, data not placed yet)."""
+    if fcntl is None or not sys.platform.startswith("linux"):
+        return None
+    h, run, all_shared, start = hashlib.sha256(), None, True, 0
+    try:
+        with open(path, "rb") as f:
+            while True:
+                if should_stop and should_stop():
+                    raise InterruptedError
+                buf = bytearray(_FM_HEAD.size + _FM_BATCH * _FM_EXT.size)
+                _FM_HEAD.pack_into(buf, 0, start, 2 ** 64 - 1 - start, _FM_SYNC, 0, _FM_BATCH, 0)
+                fcntl.ioctl(f.fileno(), FS_IOC_FIEMAP, buf)
+                n, last = _FM_HEAD.unpack_from(buf)[3], False
+                for i in range(n):
+                    logical, physical, length, _, _, flags, *_ = _FM_EXT.unpack_from(buf, _FM_HEAD.size + i * _FM_EXT.size)
+                    if flags & _FE_UNPLACED or not length:
+                        return None
+                    all_shared = all_shared and bool(flags & _FE_SHARED)
+                    if run and run[0] + run[2] == logical and run[1] + run[2] == physical:
+                        run[2] += length        # one stretch, however the file system cut it up
+                    else:
+                        if run:
+                            h.update(struct.pack("=QQQ", *run))
+                        run = [logical, physical, length]
+                    start, last = logical + length, bool(flags & _FE_LAST)
+                if last or n < _FM_BATCH:
+                    break
+    except InterruptedError:
+        raise
+    except OSError:
+        return None
+    if not run:
+        return None
+    h.update(struct.pack("=QQQ", *run))
+    return h.hexdigest(), all_shared
+
+
+def _copies(paths, should_stop=None):
+    """For paths holding the same bytes: a number per path, equal for paths whose data is stored once
+    (hard links, reflinks). None when that can't be read for every path. Asks the disk, not our records:
+    a copy we shared once may since have been written again, or lost the file it was shared from."""
+    seen, out = [], []
+    for p in paths:
+        try:
+            st = os.stat(p)
+        except OSError:
+            return None
+        inode = (st.st_dev, st.st_ino) if st.st_ino else None
+        n = next((i for i, (ino, _) in enumerate(seen) if inode and ino == inode), None)
+        if n is None:
+            ext = _extents(p, should_stop)
+            if ext is None:
+                return None
+            n = next((i for i, (_, e) in enumerate(seen) if e[0] == ext[0]), None)
+            if n is None:
+                n = len(seen)
+                seen.append((inode, ext))
+            elif not (ext[1] and seen[n][1][1]):
+                # The same place, yet not marked as shared: the file system makes its addresses up (a network
+                # share mounted over SMB reports every file at 0), so it can't tell us anything.
+                return None
+        out.append(n)
+    return out
+
+
+def _group(sha, size, rows):
+    """One duplicate group. With "copy" on every row (read from the disk) the extra space is certain;
+    otherwise it's worked out from the copies we shared ourselves, and "checked" is False."""
+    checked = all(r.get("copy") is not None for r in rows)
+    if checked:
+        seen = set()
+        for r in rows:
+            r["shared"] = r["copy"] in seen
+            seen.add(r["copy"])
+    extra = sum(1 for r in rows if not r["shared"]) - 1
+    return {"sha": sha, "size": size, "paths": rows, "wasted": max(0, extra) * size, "checked": checked}
 
 
 # ---------- reflinks ----------
@@ -311,8 +401,10 @@ def _scan(should_stop):
                 continue
             rows = sorted(({"path": _rel(p), "shared": _is_shared(con, _rel(p), st, sha)} for p, st in members),
                           key=lambda r: _preference(r["path"]))
-            extra = sum(1 for r in rows if not r["shared"]) - 1
-            groups.append({"sha": sha, "size": size, "paths": rows, "wasted": max(0, extra) * size})
+            copies = _copies([os.path.join(MODELS_ROOT, *r["path"].split("/")) for r in rows], should_stop)
+            for r, n in zip(rows, copies or []):
+                r["copy"] = n
+            groups.append(_group(sha, size, rows))
     groups.sort(key=lambda g: -g["wasted"])
     return groups
 
@@ -326,26 +418,31 @@ def _run(do_share):
         if do_share and reflink_supported():
             with _lock:
                 _state.update(phase="sharing")
+            done = {}                # sha -> extra space before, for the groups we shared something in
             for g in groups:
                 keeper = os.path.join(MODELS_ROOT, *g["paths"][0]["path"].split("/"))
                 for r in g["paths"][1:]:
                     if stop():
                         raise InterruptedError
-                    if r["shared"]:
-                        continue
+                    if r["shared"] and r.get("copy") == g["paths"][0].get("copy"):
+                        continue        # already the keeper's data (or, unchecked, shared by us before)
                     try:
                         if share(keeper, os.path.join(MODELS_ROOT, *r["path"].split("/")), g["sha"]):
-                            freed += g["size"]
+                            done[g["sha"]] = g["wasted"]
                     except OSError as e:
                         with _lock:
                             _state["error"] = f"{r['path']}: {e}"
             invalidate()
             groups = _scan(stop)
+            left = {g["sha"]: g["wasted"] for g in groups}
+            freed = sum(max(0, was - left.get(sha, was)) for sha, was in done.items())
         with _lock:
             _state.update(groups=groups, at=time.time(), freed=freed)
         wasted = sum(g["wasted"] for g in groups)
-        LOG.add(f"Finished: {len(groups)} file(s) stored more than once"
+        extra, shared = split(groups)
+        LOG.add(f"Finished: {len(extra)} file(s) stored more than once"
                 + (f", {wasted / 1024 ** 3:.1f} GB extra space" if wasted else "")
+                + (f", {len(shared)} already shared (no extra space)" if shared else "")
                 + (f", {freed / 1024 ** 3:.1f} GB freed" if freed else ""))
     except InterruptedError:
         with _lock:
@@ -372,6 +469,14 @@ def start(do_share=False):
     return True
 
 
+def split(groups):
+    """(groups to look at, groups stored once). Only the first kind counts as duplicates; the second is
+    listed for information. A group counts as stored once only when the disk itself said so ("checked"):
+    where that can't be read, or for results saved before v5.26.1, it stays with the duplicates."""
+    once = [g for g in groups or [] if g.get("checked") and not g["wasted"]]
+    return [g for g in groups or [] if g not in once], once
+
+
 def running():
     return bool(_state["running"])
 
@@ -394,8 +499,7 @@ def forget(paths):
         for g in _state["groups"]:
             rows = [p for p in g["paths"] if p["path"] not in gone]
             if len(rows) > 1:
-                extra = sum(1 for r in rows if not r["shared"]) - 1
-                groups.append(dict(g, paths=rows, wasted=max(0, extra) * g["size"]))
+                groups.append(_group(g["sha"], g["size"], [dict(r) for r in rows]))
         _state["groups"] = sorted(groups, key=lambda g: -g["wasted"])
         if not _state["running"]:
             _saved.save(_state)
@@ -407,5 +511,6 @@ def status():
         s = dict(_state)
     s["log"] = LOG.lines(30)
     s["supported"] = reflink_supported()
-    s["wasted"] = sum(g["wasted"] for g in (s["groups"] or []))
+    s["extra"], s["shared"] = split(s["groups"])
+    s["wasted"] = sum(g["wasted"] for g in s["extra"])
     return s
