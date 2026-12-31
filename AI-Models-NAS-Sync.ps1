@@ -106,6 +106,7 @@ $DefaultInstallerPatterns = @(
     'Hermes*Setup*.exe',         # Hermes
     'Cline_*.exe',               # Cline
     'kimi_*.exe',                # Kimi desktop
+    'magnitude-desktop-windows-x64-*.exe',   # Magnitude desktop
     'ChatGPT Installer*.exe',    # ChatGPT desktop
     '*-desktop-win1*-64bit-*.exe', '*-notebook-win1*-64bit-*.exe',   # NVIDIA GeForce drivers
     'NVIDIA_app_*.exe'           # NVIDIA app

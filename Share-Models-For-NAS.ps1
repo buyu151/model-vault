@@ -3,7 +3,7 @@
 
     Run once per PC, as administrator (right-click > Run with PowerShell, it asks to elevate):
       - creates a local Windows account (default "nasbackup") that the NAS signs in with,
-      - shares the LM Studio, Ollama and ComfyUI model folders READ-ONLY to that account only,
+      - shares the LM Studio, Ollama, ComfyUI and Magnitude model folders READ-ONLY to that account only,
       - allows SMB in through the firewall from the NAS only, on Private networks only,
       - prints the share paths to paste into the NAS app (PCs page).
 
@@ -21,6 +21,7 @@ param(
     [string]$ComfyUIModels = '',      # e.g. D:\AI\ComfyUI\models (asked for if not given and not found)
     [string]$LmStudioModels = '',     # normally found automatically (in the signed-in user's profile)
     [string]$OllamaModels = '',
+    [string]$MagnitudeModels = '',
     [string]$NasAddress = '',     # your NAS's IP address (asked for if not given)
     [string]$NasUrl = '',             # with -PairCode: the NAS app, e.g. http://192.168.1.50:3104
     [string]$PairCode = '',           # from the NAS app's PCs page (Add a PC); the setup command passes it
@@ -75,6 +76,27 @@ function Get-OllamaModels {
     return (Join-Path $env:USERPROFILE '.ollama\models')
 }
 
+function Get-MagnitudeModels {
+    # the folder chosen in Magnitude's Settings > Storage (Model storage), else its default
+    $base = Join-Path $env:USERPROFILE '.magnitude'
+    $store = Join-Path $base 'models'
+    try {
+        $m = [string](Get-Content -LiteralPath (Join-Path $base 'config.json') -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json).modelsDirectory
+        $m = $m.Trim()
+        # like Magnitude, ignore anything but a full path
+        if ($m -match '^([A-Za-z]:[\\/]|\\\\)' -and (Test-Path -LiteralPath $m -PathType Container)) { $store = $m }
+    } catch {}
+    return $store
+}
+
+function Get-MagnitudeHub([string]$Store) {
+    # only its "hub" folder (the downloads) is shared: the store can be any folder, even a whole drive
+    $p = $Store.Trim().Replace('/', '\').TrimEnd('\')
+    if (-not $p) { return '' }
+    if (-not (Test-Path -LiteralPath "$p\hub") -and ($p -split '[\\/]')[-1] -eq 'hub') { return $p }
+    return "$p\hub"
+}
+
 function Get-ComfyModels {
     $cands = @(
         (Join-Path $env:LOCALAPPDATA 'Comfy-Desktop\ComfyUI-Shared\models'),   # Comfy Desktop (hidden AppData folder)
@@ -92,8 +114,11 @@ if (-not (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Securit
     if (-not $LmStudioModels) { $LmStudioModels = Get-LmsModels }
     if (-not $OllamaModels) { $OllamaModels = Get-OllamaModels }
     if (-not $ComfyUIModels) { $ComfyUIModels = Get-ComfyModels }
+    if (-not $MagnitudeModels) { $MagnitudeModels = Get-MagnitudeModels }
+    $MagnitudeModels = Get-MagnitudeHub $MagnitudeModels
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', "`"$PSCommandPath`"", '-Account', $Account,
-                 '-LmStudioModels', "`"$LmStudioModels`"", '-OllamaModels', "`"$OllamaModels`"")
+                 '-LmStudioModels', "`"$LmStudioModels`"", '-OllamaModels', "`"$OllamaModels`"",
+                 '-MagnitudeModels', "`"$MagnitudeModels`"")
     if ($ComfyUIModels) { $argList += @('-ComfyUIModels', "`"$ComfyUIModels`"") }
     if ($NasAddress) { $argList += @('-NasAddress', $NasAddress) }
     if ($NasUrl) { $argList += @('-NasUrl', $NasUrl) }
@@ -130,12 +155,15 @@ if ($Pairing) {
 
 if (-not $LmStudioModels) { $LmStudioModels = Get-LmsModels }
 if (-not $OllamaModels) { $OllamaModels = Get-OllamaModels }
-Write-Host "Running as $($id.Name). LM Studio models: $LmStudioModels  Ollama models: $OllamaModels"
+if (-not $MagnitudeModels) { $MagnitudeModels = Get-MagnitudeModels }
+$MagnitudeModels = Get-MagnitudeHub $MagnitudeModels
+Write-Host "Running as $($id.Name). LM Studio models: $LmStudioModels  Ollama models: $OllamaModels  Magnitude models: $MagnitudeModels"
 
 $shares = [ordered]@{
     'ai-lmstudio-models' = @{ Label = 'LM Studio models'; Path = $LmStudioModels }
     'ai-ollama-models'   = @{ Label = 'Ollama models';    Path = $OllamaModels }
     'ai-comfyui-models'  = @{ Label = 'ComfyUI models';   Path = $ComfyUIModels }
+    'ai-magnitude-models' = @{ Label = 'Magnitude models'; Path = $MagnitudeModels }
 }
 
 if (-not $shares['ai-comfyui-models'].Path) {
@@ -253,7 +281,7 @@ foreach ($name in $shares.Keys) {
 }
 
 if ($Pairing) {
-    if (-not $out) { throw 'No LM Studio, Ollama or ComfyUI model folder was found on this PC, so nothing was shared.' }
+    if (-not $out) { throw 'No LM Studio, Ollama, ComfyUI or Magnitude model folder was found on this PC, so nothing was shared.' }
     $body = @{ name = $env:COMPUTERNAME; address = $ip; shares = @($out | ForEach-Object { $_.Name }) } | ConvertTo-Json -Compress
     try {
         $r = Invoke-RestMethod -Method Post -Uri "$NasUrl/api/join/$PairCode/register" -ContentType 'application/json' `

@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from datetime import datetime
 
 import dedup
+import magnitude
 import applog
 import library
 import origins
@@ -36,6 +37,7 @@ STORES = {
     "lms": ("LM Studio models", ("LM_Studio", "models")),
     "ollama": ("Ollama models", ("Ollama", "models")),
     "comfy": ("ComfyUI models", ("ComfyUI", "models")),
+    "mag": ("Magnitude models", ("Magnitude", "models")),
 }
 SKIP_NAMES = {"desktop.ini", "thumbs.db", ".ds_store"}
 SKIP_SUFFIX = (".part", ".partial", ".tmp", ".download", ".crdownload", "-partial")
@@ -221,19 +223,22 @@ def _skip(rel):
             or bool(PARTIAL_RE.search(name)))
 
 
-def _need_copy(dest, size, mtime):
+def _need_copy(dest, size, mtime, once=False):
+    """once: a file that is already kept is never replaced (a file of one Magnitude revision never changes)."""
     try:
         st = os.stat(dest)
     except OSError:
         return True
+    if once:
+        return False
     return st.st_size != size or mtime > st.st_mtime + 2   # changed size, or newer on the PC
 
 
-def _copy(fs, src, dest, size, mtime):
+def _copy(fs, src, dest, size, mtime, once=False):
     """Copy into a staging file, then publish. A partial copy is only resumed if it came from
     the same source file at the same size and date; otherwise it starts again."""
     with dest_lock(dest):
-        if not _need_copy(dest, size, mtime):
+        if not _need_copy(dest, size, mtime, once):
             return False
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         part = dest + ".pull.part"
@@ -315,6 +320,18 @@ def pull_source(pc, kind, src):
         # Make GGUF's folder: the NAS made those files and is their source. A copy a PC got with Send to PC is
         # never pulled back (it would put an older GGUF over one made again on the NAS).
         files = [f for f in files if f[0].replace("\\", "/").split("/", 1)[0] != "nas-converted"]
+        # the same for Magnitude models sent to this PC (they go to its LM Studio folder)
+        files = magnitude.without_sent(files, os.path.join(MODELS_ROOT, *STORES["mag"][1]))
+    on_pc, commits = {}, {}
+    if kind == "mag":
+        if isinstance(fs, LocalFS):
+            # its entries are links into its own blobs folder; one that leads out of the store is never followed
+            top = os.path.realpath(src)
+            out = [f for f in files if not _inside(os.path.realpath(os.path.join(src, *f[0].split("/"))), top)]
+            for f in out[:20]:
+                _log(f"[{pc}] {label}: NOT copying {f[0]}: it links to a file outside the store")
+            files = [f for f in files if f not in out]
+        files, on_pc, commits = magnitude.plan(files, dest_root)
     if fs.errors:
         for e in fs.errors[:20]:
             _log(f"[{pc}] {label}: could not read {e}")
@@ -332,10 +349,10 @@ def pull_source(pc, kind, src):
         storage.require()       # archive drive unplugged: stop this pull, it is tried again when the drive is back
         parts_rel = [p for p in rel.split("/") if p not in ("", ".", "..")]
         dest = os.path.join(dest_root, *parts_rel)
-        if not _need_copy(dest, size, mtime):
+        if not _need_copy(dest, size, mtime, kind == "mag"):
             skipped += 1
             continue
-        src_file = fs.join(src, *parts_rel)
+        src_file = fs.join(src, *(on_pc[rel].split("/") if on_pc else parts_rel))
         if kind == "ollama" and parts_rel and parts_rel[0] == "manifests":
             why = _manifest_ready(fs, src_file, dest_root)
             if why:
@@ -344,7 +361,10 @@ def pull_source(pc, kind, src):
                 continue
         _log(f"[{pc}] {label}: copying {rel} ({size / 1e9:.2f} GB)")
         try:
-            if _copy(fs, src_file, dest, size, mtime):
+            if commits:
+                folder = "/".join(parts_rel[:2])
+                magnitude.note(os.path.join(dest_root, *parts_rel[:2]), commits[folder])
+            if _copy(fs, src_file, dest, size, mtime, kind == "mag"):
                 copied += 1
                 nbytes += size
                 model = origins.model_of(kind, rel)
@@ -355,9 +375,13 @@ def pull_source(pc, kind, src):
             else:
                 skipped += 1
         except InterruptedError:
+            if commits:
+                magnitude.tidy(os.path.join(dest_root, *parts_rel[:2]))
             raise
         except Exception as e:
             storage.require(max_age=0)     # a copy that failed because the drive went: stop, don't count it
+            if commits:
+                magnitude.tidy(os.path.join(dest_root, *parts_rel[:2]))
             failed += 1
             _log(f"[{pc}] {label}: FAILED {rel}: {e}")
     failed += len(fs.errors)

@@ -77,7 +77,7 @@ SKIP_TOP = {"logs", "#recycle"}
 PICKLE_EXT = {".pt", ".pth", ".bin", ".ckpt", ".pkl", ".pickle", ".joblib", ".mar", ".tar"}
 TEXT_NAMES = {"config.json", "tokenizer_config.json", "generation_config.json", "chat_template.json",
               "processor_config.json", "preprocessor_config.json", "special_tokens_map.json", "modelfile", "params.json"}
-MODEL_STORES = ("LM_Studio/", "HuggingFace/", "Colibri_test/", "ComfyUI/")
+MODEL_STORES = ("LM_Studio/", "HuggingFace/", "Colibri_test/", "ComfyUI/", "Magnitude/")
 LEVELS = {"clean": 0, "review": 1, "danger": 2}
 PICKLE_LIMIT = 256 * 1024 * 1024     # opcodes read per pickle file (tensor data in modern files sits outside it)
 META_LIMIT = 512 * 1024 * 1024        # GGUF metadata / safetensors header read at most
@@ -1536,6 +1536,8 @@ def owner(rel):
     p = rel.split("/")
     if len(p) >= 5 and p[0] == "LM_Studio" and p[1] == "models":
         return "lms", f"{p[2]}/{p[3]}"
+    if len(p) >= 5 and p[0] == "Magnitude" and p[1] == "models":
+        return "mag", f"{p[2]}/{p[3]}"
     if len(p) >= 4 and p[0] in ("HuggingFace", "Colibri_test"):
         return ("hf" if p[0] == "HuggingFace" else "colibri"), f"{p[1]}/{p[2]}"
     if len(p) >= 4 and p[0] == "ComfyUI" and p[1] == "models":

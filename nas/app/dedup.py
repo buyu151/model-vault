@@ -371,7 +371,7 @@ CONVERTED = "LM_Studio/models/nas-converted/"     # made by the Make GGUF conver
 def _preference(rel):
     if rel.startswith(CONVERTED):
         return 99, rel                  # never the keeper: the others are shared from an original, not from these
-    order = ("LM_Studio/", "ComfyUI/", "HuggingFace/", "Ollama/")
+    order = ("LM_Studio/", "ComfyUI/", "HuggingFace/", "Magnitude/", "Ollama/")
     return next((i for i, o in enumerate(order) if rel.startswith(o)), len(order)), rel
 
 

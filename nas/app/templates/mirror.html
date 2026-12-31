@@ -99,16 +99,17 @@
       <a href="#m-ollama" data-tab="m-ollama">Ollama <span class="muted">{{ (data.ollama or [])|length }}</span></a>
       <a href="#m-comfy" data-tab="m-comfy">ComfyUI <span class="muted">{{ (data.comfy or [])|length }}</span></a>
       <a href="#m-hf" data-tab="m-hf">Hugging Face <span class="muted">{{ (data.hf or [])|length }}</span></a>
+      {% if data.mag %}<a href="#m-mag" data-tab="m-mag">Magnitude <span class="muted">{{ data.mag|length }}</span></a>{% endif %}
       {% if data.colibri %}<a href="#m-colibri" data-tab="m-colibri">Colibri test <span class="muted">{{ data.colibri|length }}</span></a>{% endif %}
       <a href="#m-repos" data-tab="m-repos">Repos <span class="muted">{{ slugs|length }}</span></a>
     </div>
     <section class="tabpane" id="m-folders">
-      {% set rows %}{% for n in folders %}{{ row('dir:' ~ n, n, none, {'offline': 'Offline kit', 'installers': 'Installers', 'GitHub': 'every repo', 'machines': "each PC's runtime backups", 'LM_Studio': 'every LM Studio model', 'Ollama': 'every Ollama model', 'ComfyUI': 'every ComfyUI model', 'HuggingFace': 'every Hugging Face copy'}.get(n, '')) }}{% endfor %}
+      {% set rows %}{% for n in folders %}{{ row('dir:' ~ n, n, none, {'offline': 'Offline kit', 'installers': 'Installers', 'GitHub': 'every repo', 'machines': "each PC's runtime backups", 'LM_Studio': 'every LM Studio model', 'Ollama': 'every Ollama model', 'ComfyUI': 'every ComfyUI model', 'Magnitude': 'every Magnitude model', 'HuggingFace': 'every Hugging Face copy'}.get(n, '')) }}{% endfor %}
       {{ row('data', "This app's data", none, ('settings, lists and logs' ~ (', with saved keys' if cfg.secrets else ', without saved keys'))) }}
       {% for i in gone_items %}{{ row(i, label(i), none, '(no longer in the archive; its copy stays)') }}{% endfor %}{% endset %}
       {{ table(rows) }}
     </section>
-    {% for k in ('lms', 'ollama', 'comfy', 'hf', 'colibri') %}{% if k != 'colibri' or data.colibri %}
+    {% for k in ('lms', 'ollama', 'comfy', 'mag', 'hf', 'colibri') %}{% if k not in ('mag', 'colibri') or data[k] %}
     <section class="tabpane" id="m-{{ k }}">
       {% set rows %}{% for m in data[k] or [] %}{{ row(k ~ ':' ~ m.name, m.name, m.size) }}{% endfor %}{% endset %}
       {% if data[k] %}{{ table(rows) }}{% else %}<p class="muted">None in the archive.</p>{% endif %}

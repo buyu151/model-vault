@@ -2734,7 +2734,7 @@ def test_detect_model_folders(tmp_path):
     (home / "ComfyUI" / "models").mkdir(parents=True)
     f = standalone.detect_model_folders(str(home), env={})
     assert f == {"lms": str(home / ".lmstudio" / "models"), "ollama": str(home / ".ollama" / "models"),
-                 "comfy": str(home / "ComfyUI" / "models")}
+                 "comfy": str(home / "ComfyUI" / "models"), "mag": ""}
     # LM Studio moved its folder: the pointer and settings.json win; OLLAMA_MODELS wins for Ollama
     other = tmp_path / "big" / "lms"
     (other / "models").mkdir(parents=True)
@@ -8108,3 +8108,316 @@ def test_space_review_round5(monkeypatch):
     monkeypatch.setattr(space.runstate, "save", lambda *a: None)
     monkeypatch.setitem(space._state, "mirror_good", None)
     assert space._mirror()["failed_files"] == 1
+
+
+# ---------- v5.27: Magnitude ----------
+def _mag_pc(root, owner="magpub", name="Mag-GGUF", commit="a" * 40, files=None, mtime=None, link=os.link):
+    """A Magnitude model store as Magnitude writes it: blobs, and a snapshot of links to them."""
+    repo = os.path.join(root, "hub", f"models--{owner}--{name}")
+    os.makedirs(os.path.join(repo, "blobs"), exist_ok=True)
+    for rel, data in (files or {}).items():
+        blob = os.path.join(repo, "blobs", hashlib.sha256(data).hexdigest())
+        if not os.path.exists(blob):
+            open(blob, "wb").write(data)
+        if mtime:
+            os.utime(blob, (mtime, mtime))
+        dst = os.path.join(repo, "snapshots", commit, *rel.split("/"))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        link(blob if link is os.link else os.path.relpath(blob, os.path.dirname(dst)), dst)
+    return repo
+
+
+def test_magnitude_file_names(tmp_path):
+    import magnitude
+    c1, c2, root = "a" * 40, "b" * 40, str(tmp_path)
+    walked = [
+        (f"hub/models--own--mod/snapshots/{c1}/m.gguf", 10, 100.0),
+        (f"hub/models--own--mod/snapshots/{c2}/m.gguf", 20, 200.0),
+        (f"hub/models--own--mod/snapshots/{c1}/EQ1/part-00001-of-00002.gguf", 5, 100.0),
+        (f"models--own--flat/snapshots/{c1}/x.gguf", 1, 1.0),                  # the share is the hub folder itself
+        (f"hub/models--gpt2/snapshots/{c1}/model.safetensors", 1, 1.0),
+        ("hub/models--own--mod/blobs/" + "c" * 64, 10, 100.0),
+        ("hub/models--own--mod/blobs/" + "d" * 64 + ".incomplete", 3, 100.0),
+        (f"hub/models--own--mod/snapshots/.{c1}.123.tmp/m.gguf", 9, 999.0),    # not published yet
+        ("hub/models--own--mod/refs/main", 40, 100.0),
+        (f"hub/models--..--mod/snapshots/{c1}/m.gguf", 1, 1.0), (f"hub/models----x/snapshots/{c1}/m.gguf", 1, 1.0),
+        # a repo may hold any path: this one must not add files to evil/repo
+        (f"hub/models--own--mod/snapshots/{c2}/sub/models--evil--repo/snapshots/{c1}/y.gguf", 2, 1.0),
+        (f"hub/models--own--mod/snapshots/{c2}/m.gguf.invalid-1700-3", 4, 1.0),       # damaged, set aside by Magnitude
+        ("indexes/inventory.json", 7, 100.0)]
+    old = f"own/mod-rev-{c1[:12]}"
+    files, src, commits = magnitude.plan(walked, root)
+    assert files == [("_no-owner/gpt2/model.safetensors", 1, 1.0), ("own/flat/x.gguf", 1, 1.0),
+                     (f"{old}/EQ1/part-00001-of-00002.gguf", 5, 100.0), (f"{old}/m.gguf", 10, 100.0), ("own/mod/m.gguf", 20, 200.0),
+                     (f"own/mod/sub/models--evil--repo/snapshots/{c1}/y.gguf", 2, 1.0)]
+    assert src["own/mod/m.gguf"] == f"hub/models--own--mod/snapshots/{c2}/m.gguf"
+    assert commits == {"own/mod": c2, old: c1, "own/flat": c1, "_no-owner/gpt2": c1}
+    # what is already kept decides: the first revision keeps the plain name, whatever the dates say later
+    magnitude.note(str(tmp_path / "own" / "mod"), c1)
+    assert magnitude.plan(walked, root)[2]["own/mod"] == c1 and magnitude.plan(walked, root)[2][f"own/mod-rev-{c2[:12]}"] == c2
+    (tmp_path / "own" / "mod" / magnitude.NOTE).unlink()        # not recorded: nothing goes into that folder
+    assert "own/mod" not in magnitude.plan(walked, root)[2]
+    assert magnitude.repo_of(old) == "own/mod" and magnitude.repo_of("_no-owner/gpt2") == ""
+    # a repo whose own name ends like the app's suffix keeps its name
+    odd = str(tmp_path / "own" / ("x-rev-" + "c" * 12))
+    magnitude.note(odd, c1)
+    assert magnitude.repo_of("own/x-rev-" + "c" * 12, odd) == "own/x-rev-" + "c" * 12
+    assert magnitude.send_name("own/x-rev-" + "c" * 12, odd) == f"own/x-rev-{'c' * 12}-rev-{'a' * 12}"
+    magnitude.tidy(odd)
+    assert not os.path.exists(odd)
+
+
+def test_magnitude_revisions_never_mix(c):
+    """A split model whose parts have interleaved dates on two PCs, and an older revision downloaded later."""
+    owner, a, b = "magmix", "a" * 40, "b" * 40
+    parts = ["m-00001-of-00002.gguf", "m-00002-of-00002.gguf"]
+    base = os.path.join(M, "Magnitude", "models", owner)
+    for pc, commit, times in (("MIXA", a, (1_700_000_000, 1_700_009_000)), ("MIXB", b, (1_700_005_000, 1_700_001_000))):
+        root = os.path.join(IMP, "mag" + pc)
+        for fn, t in zip(parts, times):
+            _mag_pc(root, owner, commit=commit, files={fn: f"{commit[0]} {fn}".encode() * 9}, mtime=t)
+        c.post("/pcs/save", data={"csrf": c.token, "old_name": "", "name": pc, "enabled": "on", "src_mag": root})
+
+    def kept(folder):
+        return {open(os.path.join(base, folder, fn), "rb").read()[:1].decode() for fn in parts}
+
+    try:
+        assert puller.run(["MIXA"]) and puller.run(["MIXB"])
+        assert kept("Mag-GGUF") == {"a"} and kept("Mag-GGUF-rev-" + "b" * 12) == {"b"}
+        # PC A now also downloads a third revision, and B downloads A's revision later under a new date
+        _mag_pc(os.path.join(IMP, "magMIXA"), owner, commit="c" * 40, files={"m.gguf": b"c one file"}, mtime=1_800_000_000)
+        _mag_pc(os.path.join(IMP, "magMIXB"), owner, commit=a, files={fn: f"a {fn}".encode() * 9 for fn in parts}, mtime=1_810_000_000)
+        assert puller.run(["MIXA"]) and puller.run(["MIXB"])
+        assert sorted(os.listdir(base)) == ["Mag-GGUF"] + [f"Mag-GGUF-rev-{x * 12}" for x in "bc"]
+        assert kept("Mag-GGUF") == {"a"} and kept("Mag-GGUF-rev-" + "b" * 12) == {"b"}
+        assert sorted(os.listdir(os.path.join(base, "Mag-GGUF"))) == [".magnitude.json"] + parts
+        assert "[MIXB] Magnitude models: 0 copied (0.0 GB), 4 already on the NAS, 0 failed" in "\n".join(puller.status()["log"])
+    finally:
+        for pc in ("MIXA", "MIXB"):
+            c.post("/pcs/delete", data={"csrf": c.token, "name": pc})
+        shutil.rmtree(base, ignore_errors=True)
+        library.invalidate()
+
+
+def test_magnitude_failed_first_copy_leaves_no_folder(c, monkeypatch):
+    root = os.path.join(IMP, "magfail")
+    _mag_pc(root, "magfail", files={"sub/m.gguf": b"x" * 9})
+    base = os.path.join(M, "Magnitude", "models", "magfail", "Mag-GGUF")
+
+    def fail(*a):
+        os.makedirs(os.path.join(base, "sub"), exist_ok=True)
+        raise OSError("PC went off")
+    monkeypatch.setattr(puller, "_copy", fail)
+    try:
+        assert puller.pull_source("FAILPC", "mag", root) == 1
+        assert not os.path.exists(base)
+    finally:
+        shutil.rmtree(os.path.dirname(base), ignore_errors=True)
+        library.invalidate()
+
+
+def test_magnitude_sent_models_are_not_pulled_back(c):
+    import magnitude
+    base = os.path.join(M, "Magnitude", "models", "magback")
+    lms = os.path.join(M, "LM_Studio", "models", "magback")
+    pc = os.path.join(IMP, "magback")
+    kept = {"One": "a" * 40, "Two-rev-" + "b" * 12: "b" * 40, "Old": ""}
+    for name, rev in kept.items():
+        os.makedirs(os.path.join(base, name))
+        open(os.path.join(base, name, "m.gguf"), "wb").write(b"x" * 30)
+        if rev:
+            magnitude.note(os.path.join(base, name), rev)
+        for f in sends.files_for("mag", "magback/" + name):              # what Send to PC puts on the PC
+            os.makedirs(os.path.dirname(os.path.join(pc, f["dest"])))
+            shutil.copy(os.path.join(M, f["src"]), os.path.join(pc, f["dest"]))
+    one = "One-rev-" + "a" * 12
+    assert sorted(os.listdir(os.path.join(pc, "magback"))) == ["Old-from-magnitude", one, "Two-rev-" + "b" * 12]
+    own = os.path.join(pc, "magback", "Mine-rev-" + "d" * 12)            # not in the archive: a normal model
+    os.makedirs(own)
+    open(os.path.join(own, "m.gguf"), "wb").write(b"y" * 30)
+    open(os.path.join(pc, "magback", one, "extra.gguf"), "wb").write(b"z" * 5)      # added on the PC
+    try:
+        assert puller.pull_source("BACKPC", "lms", pc) == 0
+        got = sorted(os.path.relpath(os.path.join(d, f), lms) for d, _s, fs in os.walk(lms) for f in fs)
+        assert got == ["Mine-rev-" + "d" * 12 + "/m.gguf", one + "/extra.gguf"]
+        # deleted from the archive: the PC's copy is backed up like any other
+        shutil.rmtree(os.path.join(base, "Old"))
+        assert puller.pull_source("BACKPC", "lms", pc) == 0
+        assert os.path.exists(os.path.join(lms, "Old-from-magnitude", "m.gguf"))
+    finally:
+        for d in (base, lms, pc):
+            shutil.rmtree(d, ignore_errors=True)
+        library.invalidate()
+
+
+def test_magnitude_links_out_of_the_store_are_not_followed(c, tmp_path):
+    root = os.path.join(IMP, "magout")
+    repo = _mag_pc(root, "magout", files={"m.gguf": b"fine"}, link=os.symlink)
+    secret = os.path.join(IMP, "id_secret")
+    open(secret, "w").write("secret")
+    os.symlink(secret, os.path.join(repo, "snapshots", "a" * 40, "config.json"))
+    try:
+        puller.pull_source("OUTPC", "mag", root)
+        base = os.path.join(M, "Magnitude", "models", "magout")
+        assert sorted(os.listdir(os.path.join(base, "Mag-GGUF"))) == [".magnitude.json", "m.gguf"]
+        assert "it links to a file outside the store" in "\n".join(puller.status()["log"])
+    finally:
+        os.remove(secret)
+        shutil.rmtree(base, ignore_errors=True)
+        library.invalidate()
+
+
+@pytest.mark.parametrize("link", [os.link, os.symlink], ids=["windows-hard-links", "linux-symlinks"])
+def test_magnitude_pull_library_send_delete(c, link):
+    import export
+    import origins
+    n = "HARD" if link is os.link else "SOFT"
+    owner = "mag" + n.lower()
+    root = os.path.join(IMP, "magpc" + n)
+    big = os.urandom(5000)
+    repo = _mag_pc(root, owner, files={"m-Q4_K_M.gguf": big, "sub/mmproj-F16.gguf": b"p" * 900}, mtime=1_700_000_000, link=link)
+    open(os.path.join(repo, "blobs", "e" * 64 + ".incomplete"), "wb").write(b"half")
+    open(os.path.join(root, "auth.json"), "w").write("secret")
+    r = c.post("/pcs/save", data={"csrf": c.token, "old_name": "", "name": "MAG" + n, "enabled": "on", "src_mag": root})
+    assert r.status_code == 302
+    page = c.get("/pcs").data.decode()
+    assert "Magnitude models" in page and "ai-magnitude-models" in page
+    assert puller.run(["MAG" + n])
+    dest = os.path.join(M, "Magnitude", "models", owner, "Mag-GGUF")
+    got = sorted(os.path.relpath(os.path.join(d, f), dest).replace(os.sep, "/") for d, _s, fs in os.walk(dest) for f in fs)
+    assert got == [".magnitude.json", "m-Q4_K_M.gguf", "sub/mmproj-F16.gguf"]         # real names, once, no blobs or half downloads
+    assert open(os.path.join(dest, "m-Q4_K_M.gguf"), "rb").read() == big and not os.path.islink(os.path.join(dest, "m-Q4_K_M.gguf"))
+    assert not any("auth" in f for _d, _s, fs in os.walk(os.path.join(M, "Magnitude")) for f in fs)
+    log = "\n".join(puller.status()["log"])
+    assert f"[MAG{n}] Magnitude models: model(s) copied from MAG{n}: {owner}/Mag-GGUF" in log
+    assert puller.run(["MAG" + n])                                  # nothing to do the second time
+    assert f"[MAG{n}] Magnitude models: 0 copied (0.0 GB), 2 already on the NAS, 0 failed" in "\n".join(puller.status()["log"])
+
+    # the same revision on a second PC, downloaded later: nothing to copy, and both PCs are noted
+    two = os.path.join(IMP, "magpc2" + n)
+    _mag_pc(two, owner, files={"m-Q4_K_M.gguf": big}, mtime=1_750_000_000, link=link)
+    c.post("/pcs/save", data={"csrf": c.token, "old_name": "", "name": "MAGTWO" + n, "enabled": "on", "src_mag": two})
+    assert puller.run(["MAGTWO" + n])
+    assert f"[MAGTWO{n}] Magnitude models: 0 copied" in "\n".join(puller.status()["log"])
+    s = origins.summary(origins.lookup()[("mag", f"{owner}/mag-gguf")])
+    assert s["came"] == ["MAG" + n] and set(s["still"]) == {"MAG" + n, "MAGTWO" + n}
+
+    library.invalidate()
+    page = c.get("/library").data.decode()
+    assert 'id="tab-mag"' in page and f"{owner}/Mag-GGUF" in page and f"Copied from MAG{n} on" in page
+    assert c.get("/").status_code == 200 and f"mag:{owner}/Mag-GGUF" in c.get("/mirror").data.decode()
+    rows = export.rows(origins.annotate(main._with_checks(library.scan(M, max_age=0))))
+    row = dict(zip(rows[0], next(r for r in rows if r[1] == f"{owner}/Mag-GGUF")))
+    assert row["Type"] == "Magnitude" and row["Folder in the archive"] == f"Magnitude/models/{owner}/Mag-GGUF"
+    assert row["Revision / version"] == "a" * 40 and row["Files"] == 2
+    assert scanner.owner(f"Magnitude/models/{owner}/Mag-GGUF/m-Q4_K_M.gguf") == ("mag", f"{owner}/Mag-GGUF")
+
+    # Send to PC: the helper is told to put it in the LM Studio folder, the kind it already knows
+    assert f"mag|{owner}/Mag-GGUF" in c.get(f"/pcs/MAG{n}/send").data.decode()
+    c.post(f"/pcs/MAG{n}/send", data={"csrf": c.token, "m": [f"mag|{owner}/Mag-GGUF", f"mag|{owner}/..", "mag|x"]})
+    items = main.app.test_client().get(f"/api/pc/MAG{n}/sends", headers={"Authorization": "Bearer tok123"}).get_json()["items"]
+    assert [(i["kind"], sorted(f["dest"] for f in i["files"])) for i in items] == [
+        ("lms", [f"{owner}/Mag-GGUF-rev-{'a' * 12}/{f}" for f in ("m-Q4_K_M.gguf", "sub/mmproj-F16.gguf")])]
+    assert sends.listing("MAG" + n)[0]["kind"] == "mag"
+
+    msg = c.get(f"/library/delete?store=mag&name={owner}/Mag-GGUF").json["message"]
+    assert f"Still on MAG{n}, MAGTWO{n} at the last pull" in msg
+    c.post("/library/delete", data={"csrf": c.token, "store": "mag", "name": f"{owner}/Mag-GGUF", "code": _code(msg)})
+    assert not os.path.exists(dest)
+    for pc in ("MAG" + n, "MAGTWO" + n):
+        c.post("/pcs/delete", data={"csrf": c.token, "name": pc})
+    library.invalidate()
+
+
+def test_magnitude_missing_files_ignores_draft_models(monkeypatch):
+    """A draft model Magnitude fetched for speed isn't "missing" a projector; a full vision model is."""
+    import completeness
+    import magnitude
+    base = os.path.join(M, "Magnitude", "models", "magdraft")
+    listing = [{"path": p, "size": 10, "sha256": None} for p in ("X-DFlash-Q8_0.gguf", "X-Q4_K_M.gguf", "mmproj-BF16.gguf")]
+    monkeypatch.setattr(completeness, "_listing", lambda repo, cache, rev: listing if rev == "a" * 40 else None)
+    for name, fn in (("Draft", "X-DFlash-Q8_0.gguf"), ("Full", "X-Q4_K_M.gguf")):
+        os.makedirs(os.path.join(base, name))
+        open(os.path.join(base, name, fn), "wb").write(b"x" * 10)
+        magnitude.note(os.path.join(base, name), "a" * 40)
+    try:
+        got = {n: completeness._check_weights_folder("mag", f"magdraft/{n}", os.path.join(base, n), f"magdraft/{n}", {}, {}, True)
+               for n in ("Draft", "Full")}
+        assert got["Draft"] is None and "mmproj-BF16.gguf" in got["Full"]["missing"][0]
+        assert got["Full"]["fix"]["revision"] == "a" * 40        # completed from its own revision, not from main
+        queued = []
+        monkeypatch.setattr(main.jobs, "add", lambda batch, repo, rev, items, target: queued.append((repo, rev)) or len(items))
+        assert main.queue_fix(got["Full"]["fix"]) == 1 and queued == [("magdraft/Full", "a" * 40)]
+    finally:
+        shutil.rmtree(base)
+
+
+def test_magnitude_folder_detection(tmp_path):
+    assert standalone.magnitude_models(str(tmp_path)) == ""
+    d = tmp_path / ".magnitude" / "models" / "hub"
+    d.parent.mkdir(parents=True)
+    assert standalone.magnitude_models(str(tmp_path)) == ""              # nothing downloaded yet
+    d.mkdir()
+    assert standalone.magnitude_models(str(tmp_path)) == str(d)          # only the downloads, not the whole folder
+    cfg = tmp_path / ".magnitude" / "config.json"
+    moved = tmp_path / "moved"
+    for bad in ("{not json", "[]", json.dumps({"modelsDirectory": "relative"}), json.dumps({"modelsDirectory": str(moved)})):
+        cfg.write_text(bad)
+        assert standalone.magnitude_models(str(tmp_path)) == str(d)      # unreadable, relative or gone: the default
+    (moved / "hub").mkdir(parents=True)
+    assert standalone.magnitude_models(str(tmp_path)) == str(moved / "hub")
+
+
+def test_installers_magnitude():
+    import installers
+    srv_app = Flask("fakemagnitude")
+    u = "http://127.0.0.1:18770/dl/"
+
+    broken = []
+
+    def rel(ver, **kw):
+        names = ["magnitude-cli-windows-x64-msvc.tar.gz", f"magnitude-desktop-windows-arm64-{ver}.exe",
+                 f"magnitude-desktop-windows-x64-{ver}.exe", f"magnitude-desktop_{ver}-126_amd64.deb",
+                 f"magnitude-desktop_{ver}-126_arm64.deb", "magnitude-icn-base-linux-arm64-gnu.tar.gz",
+                 "magnitude-icn-base-linux-x64-gnu.tar.gz", "magnitude-icn-base-windows-x64-msvc.tar.gz", "magnitude-release.json"]
+        return {"tag_name": f"@magnitudedev/cli@{ver}",
+                "assets": [{"name": n, "browser_download_url": u + n} for n in names], **kw}
+
+    @srv_app.get("/repos/magnitudedev/magnitude/releases")
+    def releases():
+        if broken:                                              # the engine isn't up yet
+            x = rel("0.3.56")
+            x["assets"] = [a for a in x["assets"] if "icn-base" not in a["name"]]
+            return [x]
+        return [{"tag_name": "@magnitudedev/sdk@9.9.9", "assets": []}, rel("0.4.0-beta.1", prerelease=True), rel("0.3.55")]
+
+    @srv_app.get("/dl/<name>")
+    def dl(name):
+        return Response(name.encode() * 20)
+
+    srv = make_server("127.0.0.1", 18770, srv_app, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(installers, "GITHUB_API", "http://127.0.0.1:18770")
+        by = {s["id"]: s for s in installers.SOURCES}
+        for sid, os_, want in (
+                ("magnitude-win", "Windows", ["magnitude-desktop-windows-x64-0.3.55.exe",
+                                              "magnitude-icn-base-windows-x64-msvc.tar.gz", "magnitude-release.json"]),
+                ("magnitude-linux", "Linux", ["magnitude-desktop_0.3.55-126_amd64.deb",
+                                              "magnitude-icn-base-linux-x64-gnu.tar.gz", "magnitude-release.json"])):
+            installers.check_one(by[sid])
+            v = installers.index()[sid][0]
+            assert v["version"] == "0.3.55" and [f["name"] for f in v["files"]] == want
+            assert v["files"][0]["rel"] == f"Magnitude/{os_}/0.3.55/{want[0]}"
+            assert "already kept" in installers.check_one(by[sid])
+        broken.append(1)
+        with pytest.raises(RuntimeError, match="no file matching"):
+            installers.check_one(by["magnitude-win"])                   # not kept without its engine; tried again later
+        assert "Magnitude" in [t["name"] for t in installers.tabs(installers.listing())]
+    finally:
+        mp.undo()
+        srv.shutdown()
+    owner = lambda n: next(sid for rx, sid in installers.IMPORT_RULES if re.search(rx, n, re.I))  # noqa: E731
+    assert owner("magnitude-desktop-windows-x64-0.3.55.exe") == "magnitude-win"
+    assert owner("magnitude-desktop_0.3.55-126_amd64.deb") == "magnitude-linux"

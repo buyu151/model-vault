@@ -303,7 +303,7 @@ def _nav_counts():
 
 
 _home_walk = {"started": False}
-LIB_NAMES = {"lms": "LM Studio", "ollama": "Ollama", "comfy": "ComfyUI", "hf": "Hugging Face copies", "colibri": "Colibri"}
+LIB_NAMES = {"lms": "LM Studio", "ollama": "Ollama", "comfy": "ComfyUI", "mag": "Magnitude", "hf": "Hugging Face copies", "colibri": "Colibri"}
 
 
 @app.get("/")
@@ -799,7 +799,7 @@ def jobs_clear():
     return redirect(url_for("downloads") + ("#finished" if request.form.get("tab") == "finished" else ""))
 
 
-SAFETY_ROOTS = {"lms": "LM_Studio/models/", "hf": "HuggingFace/", "colibri": "Colibri_test/"}
+SAFETY_ROOTS = {"lms": "LM_Studio/models/", "mag": "Magnitude/models/", "hf": "HuggingFace/", "colibri": "Colibri_test/"}
 
 
 def _model_safety(store, name, files=False):
@@ -1423,13 +1423,13 @@ def queue_fix(fix):
                 raise hub.HubError(f"Unsafe file path: {it['dest']}")
             items.append({"path": it["path"], "dest": full, "size": it["size"], "sha256": it["sha256"],
                           "git_oid": it.get("git_oid")})
-        plans.append((part["repo"], items))
-    need = sum(i["size"] for _r, items in plans for i in items) + jobs.pending_bytes()
+        plans.append((part["repo"], part.get("revision") or "main", items))
+    need = sum(i["size"] for _r, _v, items in plans for i in items) + jobs.pending_bytes()
     if need > disk()["free"]:
         raise hub.HubError(f"Not enough free space on the NAS: needs {fmt_size(need)} (including the queue).")
     n = 0
-    for repo, items in plans:
-        n += jobs.add(f"complete:{repo}@main", repo, "main", items, "fix")
+    for repo, rev, items in plans:
+        n += jobs.add(f"complete:{repo}@{rev}", repo, rev, items, "fix")
     return n
 
 
@@ -1511,7 +1511,8 @@ def _clean_src(p):
     raise ValueError(f"Use a share path like \\\\192.168.1.20\\ai-lmstudio-models (got {p}).")
 
 
-SHARE_NAMES = {"lms": "ai-lmstudio-models", "ollama": "ai-ollama-models", "comfy": "ai-comfyui-models"}
+SHARE_NAMES = {"lms": "ai-lmstudio-models", "ollama": "ai-ollama-models", "comfy": "ai-comfyui-models",
+               "mag": "ai-magnitude-models"}
 
 
 @app.get("/pcs")
@@ -1971,7 +1972,7 @@ def send_page(name):
     if servers.has_specs(srv):
         for k, rows in cat.items():
             for m in rows:
-                vs = servers.variants(m.get("weights") or []) if k == "lms" else [("", m["size"])]
+                vs = servers.variants(m.get("weights") or []) if k in sends.FOLDERS else [("", m["size"])]
                 m["fit"] = servers.summary(vs, [srv]).get(srv["name"]) if vs else None
                 m["nvar"] = len(vs)
     counts = {k: sum(1 for m in rows if (m.get("fit") or {}).get("rank") == 3 and not m.get("incomplete")
@@ -2056,7 +2057,8 @@ def api_pc_sends(name):
         puller.update_address(name, addr)       # writes nothing unless the PC's address really changed
     if not storage.ok():        # paused, or the archive is away: nothing to fetch now; the helper asks again later
         return jsonify(items=[], paused=storage.is_paused(), reason=storage.reason())
-    return jsonify(items=[{"id": s["id"], "kind": s["kind"], "name": s["name"], "total": s["total"], "status": s["status"],
+    return jsonify(items=[{"id": s["id"], "kind": sends.HELPER_KIND.get(s["kind"], s["kind"]), "name": s["name"],
+                           "total": s["total"], "status": s["status"],
                            "files": [{"i": i, "dest": f["dest"], "size": f["size"]} for i, f in enumerate(s["files"])]}
                           for s in sends.pending(name)])
 
@@ -2712,7 +2714,7 @@ def _mirror_ctx():
     newest = max((x for x in (last, prev) if x.get("items")), key=lambda x: x.get("at", 0), default={})
     by_item = {i["item"]: i for i in newest.get("items", [])}
     known = {"data"} | {"dir:" + n for n in mirror.top_folders()} | {"repo:" + s for s in slugs}
-    for k in ("lms", "ollama", "comfy", "hf", "colibri"):
+    for k in ("lms", "ollama", "comfy", "mag", "hf", "colibri"):
         known |= {f"{k}:{m['name']}" for m in data.get(k, [])}
     gone = [i for i in cfg["items"] if i not in known]
     return dict(cfg=cfg, st=mirror.status(), last=last, prev=prev, by_item=by_item, data=data, slugs=slugs,
@@ -3250,7 +3252,7 @@ def pcs_add_this_pc():
         abort(404)
     found = {k: v for k, v in standalone.detect_model_folders().items() if v}
     if not found:
-        flash("No LM Studio, Ollama or ComfyUI model folders found on this computer. Add them by hand below.")
+        flash("No LM Studio, Ollama, ComfyUI or Magnitude model folders found on this computer. Add them by hand below.")
     else:
         try:
             for v in found.values():

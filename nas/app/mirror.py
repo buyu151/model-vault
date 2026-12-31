@@ -60,9 +60,10 @@ SKIP_SUFFIX = (".part", ".partial", ".tmp", ".download", ".crdownload", "-partia
 SKIP_NAMES = {"desktop.ini", "thumbs.db", ".ds_store"}
 SECRET_DIRS = {"secrets"}
 SECRET_FILES = {"secret.key"}
-FOLDER_STORES = {"lms": ("LM_Studio", "models"), "hf": ("HuggingFace",), "colibri": ("Colibri_test",)}
+FOLDER_STORES = {"lms": ("LM_Studio", "models"), "mag": ("Magnitude", "models"), "hf": ("HuggingFace",),
+                 "colibri": ("Colibri_test",)}
 KINDS = {"dir": "Folder", "data": "This app's data", "lms": "LM Studio", "ollama": "Ollama", "comfy": "ComfyUI",
-         "hf": "Hugging Face copy", "colibri": "Colibri test", "repo": "GitHub repo"}
+         "mag": "Magnitude", "hf": "Hugging Face copy", "colibri": "Colibri test", "repo": "GitHub repo"}
 
 LOG = applog.Log(os.path.join(DATA_DIR, "logs", "mirror.log"), keep=300, stamp="%d/%m %H:%M:%S ")
 _lock = threading.Lock()
@@ -191,7 +192,7 @@ def parse_item(item):
         return None
     if kind in ("dir",) and ("/" in name or name.startswith(".") or name in SKIP_DIRS):
         return None
-    if kind in ("lms", "hf", "colibri", "repo") and name.count("/") != 1:
+    if kind in ("lms", "mag", "hf", "colibri", "repo") and name.count("/") != 1:
         return None
     return kind, name
 

@@ -12,6 +12,7 @@
     <div class="stat"><span class="muted">LM Studio</span><b>{{ data.lms|length }}</b>{{ totals.lms|size }}</div>
     <div class="stat"><span class="muted">Ollama</span><b>{{ data.ollama|length }}</b>{{ totals.ollama|size }}</div>
     <div class="stat"><span class="muted">ComfyUI</span><b>{{ data.comfy|length }}</b>{{ totals.comfy|size }}</div>
+    {% if data.mag %}<div class="stat"><span class="muted">Magnitude</span><b>{{ data.mag|length }}</b>{{ totals.mag|size }}</div>{% endif %}
     <div class="stat"><span class="muted">Hugging Face copies</span><b>{{ data.hf|length }}</b>{{ totals.hf|size }}</div>
     {% if data.colibri %}<div class="stat"><span class="muted">Colibri test</span><b>{{ data.colibri|length }}</b>{{ totals.colibri|size }}</div>{% endif %}
     <div class="stat"><span class="muted">Free space</span><b>{{ disk.free|size }}</b>of {{ disk.total|size }}</div>
@@ -24,21 +25,21 @@
   <span class="muted" id="lcount" aria-live="polite"></span>
 </div>
 <div class="tabs" role="tablist">
-  {% for key, title in [('lms','LM Studio'),('ollama','Ollama'),('comfy','ComfyUI'),('hf','Hugging Face copies'),('colibri','Colibri test')] %}<a href="#tab-{{ key }}" role="tab" data-tab="tab-{{ key }}">{{ title }} <span class="muted">{{ data[key]|length }}</span></a>{% endfor %}
+  {% for key, title in [('lms','LM Studio'),('ollama','Ollama'),('comfy','ComfyUI'),('mag','Magnitude'),('hf','Hugging Face copies'),('colibri','Colibri test')] %}<a href="#tab-{{ key }}" role="tab" data-tab="tab-{{ key }}">{{ title }} <span class="muted">{{ data[key]|length }}</span></a>{% endfor %}
   <a href="#complete" role="tab" data-tab="complete">Missing files{% if cc.findings %} <span class="muted">{{ cc.findings|length }}</span>{% endif %}</a>
   <a href="#safety" role="tab" data-tab="safety">Safety{% if ss.flagged %} <span class="muted">{{ ss.flagged|length }}</span>{% endif %}</a>
   <a href="#verify" role="tab" data-tab="verify">Checksums{% if vv.problems %} <span class="muted">{{ vv.problems|length }}</span>{% endif %}</a>
   <a href="#duplicates" role="tab" data-tab="duplicates">Duplicates{% if dd.extra %} <span class="muted">{{ dd.extra|length }}</span>{% endif %}</a>
 </div>
-{% for key, title in [('lms','LM Studio'),('ollama','Ollama'),('comfy','ComfyUI'),('hf','Hugging Face copies'),('colibri','Colibri test')] %}
+{% for key, title in [('lms','LM Studio'),('ollama','Ollama'),('comfy','ComfyUI'),('mag','Magnitude'),('hf','Hugging Face copies'),('colibri','Colibri test')] %}
 <section class="tabpane" id="tab-{{ key }}"><div class="card">
   <h2>{{ title }}</h2>
   {% if key == 'colibri' %}<p class="muted" style="margin:0 0 10px">GGUF quants saved for trying with <a href="https://justvugg.github.io/colibri/" target="_blank" rel="noopener">Colibri</a>, kept apart from the original-weight archive. Copy a model to a fast local NVMe drive on the PC before running it: Colibri streams weights from disk, and the network is far slower.</p>{% endif %}
   {% if data[key] %}
-  <table class="sortable"><thead><tr><th>Model</th>{% if key in ('lms','ollama','comfy') %}<th title="The PC(s) this model was copied from. Struck through: no longer on that PC at its last pull. Hover for dates.">From PC</th>{% endif %}{% if key in ('lms','hf','colibri') %}<th class="num">Files</th>{% endif %}<th class="num">Size</th><th>Status</th><th>Checksum</th><th>Safety</th>{% if servers %}<th>Fits on</th>{% endif %}<th class="nosort"></th></tr></thead><tbody>
+  <table class="sortable"><thead><tr><th>Model</th>{% if key in ('lms','ollama','comfy','mag') %}<th title="The PC(s) this model was copied from. Struck through: no longer on that PC at its last pull. Hover for dates.">From PC</th>{% endif %}{% if key in ('lms','mag','hf','colibri') %}<th class="num">Files</th>{% endif %}<th class="num">Size</th><th>Status</th><th>Checksum</th><th>Safety</th>{% if servers %}<th>Fits on</th>{% endif %}<th class="nosort"></th></tr></thead><tbody>
   {% for m in data[key] %}
-  <tr data-fit="{{ m.fit_attr }}"><td class="mono">{{ m.name }}</td>{% if key in ('lms','ollama','comfy') %}{% set o = m.origin %}
-    <td class="frompc" data-sort="{{ o.sort if o else '~' }}">{% if o %}<span title="{{ o.title }}">{% for e in o.entries %}{% if e.on_pc is sameas false %}<s class="muted">{{ e.pc }}</s>{% else %}{{ e.pc }}{% if e.on_pc is none %}<span class="muted">?</span>{% endif %}{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% else %}<span class="muted" style="font-size:12px" title="Shows after the next pull from the PCs">not known yet</span>{% endif %}</td>{% endif %}{% if key in ('lms','hf','colibri') %}<td class="num">{{ m.files }}</td>{% endif %}
+  <tr data-fit="{{ m.fit_attr }}"><td class="mono">{{ m.name }}</td>{% if key in ('lms','ollama','comfy','mag') %}{% set o = m.origin %}
+    <td class="frompc" data-sort="{{ o.sort if o else '~' }}">{% if o %}<span title="{{ o.title }}">{% for e in o.entries %}{% if e.on_pc is sameas false %}<s class="muted">{{ e.pc }}</s>{% else %}{{ e.pc }}{% if e.on_pc is none %}<span class="muted">?</span>{% endif %}{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% else %}<span class="muted" style="font-size:12px" title="Shows after the next pull from the PCs">not known yet</span>{% endif %}</td>{% endif %}{% if key in ('lms','mag','hf','colibri') %}<td class="num">{{ m.files }}</td>{% endif %}
     <td class="num" data-sort="{{ m.size }}">{{ m.size|size }}</td>
     <td>{% if m.status %}<span class="st {{ 'complete' if m.status.lower().startswith('complete') else 'problem' }}">{{ m.status }}</span>{% endif %}</td>
     <td data-sort="{{ {'bad': 0, 'none': 1, 'ok': 2}[m.verify.state] if m.verify else 1 }}">{% if m.verify %}{% if m.verify.state == 'none' %}<span class="muted" style="font-size:12px">{{ m.verify.label }}</span>{% else %}<a href="#verify" class="st {{ 'complete' if m.verify.state == 'ok' else 'problem' }}">{{ m.verify.label }}</a>{% endif %}{% endif %}</td>
@@ -71,7 +72,7 @@
   <p class="muted">{{ cc.findings|length }} model(s) are missing files. Checked {{ cc.at|timestamp }}.</p>
   <table class="sortable"><thead><tr><th>Model</th><th>Missing</th><th>Get it from</th><th class="nosort"></th></tr></thead><tbody>
   {% for f in cc.findings %}
-  <tr><td class="mono" data-sort="{{ f.store }} {{ f.model }}"><span class="muted">{{ {'lms':'LM Studio','hf':'HF copy','comfy':'ComfyUI','ollama':'Ollama'}[f.store] }}</span><br>{{ f.model }}</td>
+  <tr><td class="mono" data-sort="{{ f.store }} {{ f.model }}"><span class="muted">{{ {'lms':'LM Studio','hf':'HF copy','comfy':'ComfyUI','ollama':'Ollama','mag':'Magnitude'}[f.store] }}</span><br>{{ f.model }}</td>
     <td>{% for m in f.missing %}<div class="mono" style="font-size:12px">{{ m }}</div>{% endfor %}
         {% for n in f.notes %}<div class="muted" style="font-size:12px">{{ n }}</div>{% endfor %}</td>
     <td>{% if f.fix %}{% for part in (f.fix.parts or [f.fix]) %}<div class="mono" style="font-size:12px"><a href="https://huggingface.co/{{ part.repo }}" target="_blank" rel="noopener">{{ part.repo }}</a></div>{% endfor %}

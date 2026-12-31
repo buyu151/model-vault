@@ -31,7 +31,7 @@
 {% if standalone and not this_pc %}
 <div class="card">
   <h2>Back up this computer</h2>
-  <p class="muted">The app runs on this computer, so it can back up its own LM Studio, Ollama and ComfyUI model folders
+  <p class="muted">The app runs on this computer, so it can back up its own LM Studio, Ollama, ComfyUI and Magnitude model folders
   straight into the archive. It looks for them in the usual places; you can change the paths afterwards.</p>
   <form method="post" action="{{ url_for('pcs_add_this_pc') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
   <button class="primary">Add this computer ({{ this_pc_name }})</button></form>
@@ -60,7 +60,7 @@
       <button formaction="{{ url_for('pcs_pull') }}" {{ 'disabled' if st.running }}>Pull now</button>
       <button formaction="{{ url_for('pcs_pair') }}" name="for_pc" value="{{ pc.name }}" title="A one-line command that sets this PC up again (shares, helper{{ ', address tracking' if not pc.track_address }}) and keeps its name here">Set up again</button>
       <button formaction="{{ url_for('pcs_helper_zip') }}" name="for_pc" value="{{ pc.name }}" title="The PC helper as a .zip of double-click files, with a one-time code that sets this PC up again under the same name">Download PC helper</button>
-      <a class="btn" href="{{ url_for('send_page', name=pc.name) }}" title="Pick models on the NAS; this PC's helper copies them into its LM Studio, Ollama or ComfyUI folder">Send models to this PC</a>
+      <a class="btn" href="{{ url_for('send_page', name=pc.name) }}" title="Pick models on the NAS; this PC's helper copies them into its LM Studio, Ollama or ComfyUI folder (Magnitude models go to the LM Studio one)">Send models to this PC</a>
       <button formaction="{{ url_for('pcs_delete') }}" onclick="return confirm('Remove {{ pc.name }} from the list? Its models stay on the NAS.')">Remove</button>
     </div>
   </form>
@@ -70,7 +70,7 @@
 <div class="card" id="add">
   <h2>Add a PC</h2>
   {% if pair %}
-  <p>Paste this into <b>PowerShell</b> (or Command Prompt) on {% if pair.for_pc %}<b>{{ pair.for_pc }}</b>{% else %}the new Windows PC{% endif %}, signed in as the person who uses LM Studio, Ollama or ComfyUI there:</p>
+  <p>Paste this into <b>PowerShell</b> (or Command Prompt) on {% if pair.for_pc %}<b>{{ pair.for_pc }}</b>{% else %}the new Windows PC{% endif %}, signed in as the person who uses LM Studio, Ollama, ComfyUI or Magnitude there:</p>
   <div class="row">
     <input type="text" id="paircmd" class="mono" readonly value="{{ pair.command }}" style="flex:1;min-width:300px" onclick="this.select()">
     <button type="button" id="paircopy">Copy</button>
@@ -86,7 +86,7 @@
   <form method="post" action="{{ url_for('pcs_pair') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Make a new code</button></form>
   {% else %}
   <p class="muted">One step for a Windows PC: get a setup command here and paste it into PowerShell on that PC. It shares the PC's
-  LM Studio, Ollama and ComfyUI model folders read-only, adds the PC to this page and installs the Send to PC helper.</p>
+  LM Studio, Ollama, ComfyUI and Magnitude model folders read-only, adds the PC to this page and installs the Send to PC helper.</p>
   <form method="post" action="{{ url_for('pcs_pair') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
   <button class="primary">Get a setup command</button></form>
   {% endif %}
@@ -97,7 +97,7 @@
   <form method="post" action="{{ url_for('pcs_helper_zip') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
   <button class="primary">Download PC helper (.zip)</button></form>
   <ol style="margin:10px 0 0 0">
-    <li>Copy the .zip to the PC (or download it there), signed in as the person who uses LM Studio, Ollama or ComfyUI.</li>
+    <li>Copy the .zip to the PC (or download it there), signed in as the person who uses LM Studio, Ollama, ComfyUI or Magnitude.</li>
     <li>Right-click the .zip → <b>Properties</b> → tick <b>Unblock</b> → OK. Then right-click → <b>Extract All…</b></li>
     <li>Double-click <b>Set up this PC (automatic).cmd</b> and approve the administrator prompt. The PC appears on this page and its first pull starts; the Send to PC helper is installed too.</li>
     <li>Code expired, or you'd rather do it yourself? Use the <b>(by hand)</b> files: <b>Share model folders</b> prints the share paths for <b>Add a PC by hand</b> below, then <b>Install Send to PC helper</b>. <span class="mono">READ ME FIRST.txt</span> in the .zip has every step, the undo files and the Ubuntu scripts.</li>

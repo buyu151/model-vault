@@ -314,9 +314,26 @@ def comfy_models(home=None, env=None):
     return _first_dir(c)
 
 
+def magnitude_models(home=None):
+    """The downloads in Magnitude's model storage (the folder chosen in its Settings > Storage, else ~/.magnitude/models):
+    its hub folder only, since a chosen folder can hold anything else too."""
+    base = os.path.join(home or os.path.expanduser("~"), ".magnitude")
+    moved = ""
+    try:
+        with open(os.path.join(base, "config.json"), encoding="utf-8-sig") as f:
+            v = json.load(f).get("modelsDirectory")
+        if isinstance(v, str) and os.path.isabs(v.strip()):
+            moved = v.strip()
+    except (OSError, ValueError, AttributeError):
+        pass
+    store = _first_dir([moved, os.path.join(base, "models")])
+    return _first_dir([os.path.join(store, "hub")]) if store else ""
+
+
 def detect_model_folders(home=None, env=None):
-    """{'lms': path, 'ollama': path, 'comfy': path}; '' where nothing was found."""
-    return {"lms": lmstudio_models(home), "ollama": ollama_models(home, env), "comfy": comfy_models(home, env)}
+    """{'lms': path, 'ollama': path, 'comfy': path, 'mag': path}; '' where nothing was found."""
+    return {"lms": lmstudio_models(home), "ollama": ollama_models(home, env), "comfy": comfy_models(home, env),
+            "mag": magnitude_models(home)}
 
 
 # ---------- start at sign-in ----------

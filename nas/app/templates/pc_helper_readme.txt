@@ -2,12 +2,12 @@ AI Models NAS Sync - PC helper
 ==============================
 
 These files set up a PC so that {{ 'the app' if standalone else 'the NAS app' }} at {{ url }}
-can back up (pull) its LM Studio, Ollama and ComfyUI models, and so that you can send
+can back up (pull) its LM Studio, Ollama, ComfyUI and Magnitude models, and so that you can send
 models from {{ 'the archive' if standalone else 'the NAS' }} to this PC ("Send models to this PC").
 No command line needed: everything is a double-click.
 
 What it changes on the PC:
-  - shares the LM Studio, Ollama and ComfyUI model folders READ-ONLY, to one local account
+  - shares the LM Studio, Ollama, ComfyUI and Magnitude model folders READ-ONLY, to one local account
     ("{{ smb_user }}") that only {{ 'that computer' if standalone else 'the NAS' }} signs in with, and lets that in through the firewall
     from {{ host }} only, on Private networks only;
   - installs the "Send to PC" helper for the signed-in user (a hidden task that checks for
@@ -17,7 +17,7 @@ Nothing on the PC is deleted, and {{ 'the app' if standalone else 'the NAS' }} c
 
 BEFORE YOU START
 ----------------
-1. Sign in to the PC as the person who uses LM Studio, Ollama or ComfyUI there.
+1. Sign in to the PC as the person who uses LM Studio, Ollama, ComfyUI or Magnitude there.
 2. Right-click the downloaded .zip > Properties > tick "Unblock" (bottom right) > OK.
    (Without this, Windows may say "Windows protected your PC": press More info > Run anyway.)
 3. Right-click the .zip > Extract All..., and open the extracted folder.

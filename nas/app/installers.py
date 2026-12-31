@@ -87,6 +87,20 @@ SOURCES = [
     {"id": "opencode-desktop-linux", "app": "OpenCode Desktop", "os": "Linux", "kind": "github", "repo": "anomalyco/opencode",
      "assets": [r"^opencode-desktop-linux-x86_64\.AppImage$", r"^opencode-desktop-linux-amd64\.deb$"],
      "note": "Desktop app: AppImage and .deb"},
+    # Magnitude: the desktop app doesn't include its inference engine. On first start it downloads the engine named in the
+    # release's magnitude-release.json, so both are kept next to the installer for a PC with no internet
+    {"id": "magnitude-win", "app": "Magnitude", "os": "Windows", "kind": "github", "repo": "magnitudedev/magnitude",
+     "tag_re": r"^@magnitudedev/cli@\d",
+     "assets": [r"^magnitude-desktop-windows-x64-.*\.exe$", r"^magnitude-icn-base-windows-x64-msvc\.tar\.gz$",
+                r"^magnitude-release\.json$"],
+     "need": 3, "note": "Installer (.exe), plus the inference engine it downloads on first start (.tar.gz) and the release list (.json). "
+                        "New versions come out most days: consider Keep newest 3"},
+    {"id": "magnitude-linux", "app": "Magnitude", "os": "Linux", "kind": "github", "repo": "magnitudedev/magnitude",
+     "tag_re": r"^@magnitudedev/cli@\d",
+     "assets": [r"^magnitude-desktop_.*_amd64\.deb$", r"^magnitude-icn-base-linux-x64-gnu\.tar\.gz$",
+                r"^magnitude-release\.json$"],
+     "need": 3, "note": "amd64 .deb (install: sudo apt install ./<file>), plus its inference engine (.tar.gz) and the release list (.json). "
+                        "New versions come out most days: consider Keep newest 3"},
     # Claude: the desktop app (it includes Claude Code) and the Claude Code terminal app
     {"id": "claude-desktop-win", "app": "Claude", "os": "Windows", "kind": "url",
      "url": "https://claude.ai/api/desktop/win32/x64/msix/latest/redirect",
@@ -194,6 +208,8 @@ IMPORT_RULES = [
     (r"^(opencode-desktop-win|OpenCode[ _-]Desktop|opencode).*\.exe$", "opencode-desktop-win"),
     (r"^Claude.*\.(exe|msix)$", "claude-desktop-win"), (r"^ChatGPT.*\.(exe|msix)$", "chatgpt-win"),
     (r"^kimi_.*\.exe$", "kimi-win"),
+    (r"^magnitude-desktop-windows-x64-.*\.exe$", "magnitude-win"),
+    (r"^magnitude-desktop_.*_amd64\.deb$", "magnitude-linux"),
     (r"^Hermes.*Setup.*\.exe$", "hermes-setup-win"), (r"^Hermes.*\.(msix|msixbundle)$", "hermes-desktop-win"),
     (r"^hermes-agent-.*\.(tar\.gz|zip)$", "hermes-agent-src"),
     (r"^AI-Models-NAS-Sync.*\.zip$", "nas-sync-pc"),

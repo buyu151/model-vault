@@ -22,7 +22,7 @@ from datetime import datetime
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 MODELS_ROOT = os.environ.get("MODELS_ROOT", "/models")
 DB_PATH = os.path.join(DATA_DIR, "origins.db")
-STORES = ("lms", "ollama", "comfy")
+STORES = ("lms", "ollama", "comfy", "mag")
 MODEL_EXT = {".gguf", ".safetensors", ".sft", ".ckpt", ".pt", ".pth", ".bin", ".onnx"}
 PUSH_BLOB_MIN = 50 * 1024 * 1024      # a pushed Ollama blob this big is a model's weights, not a shared template
 
@@ -47,7 +47,7 @@ def model_of(store, rel):
     """The Library name of the model a file belongs to (rel = path inside the store, '/'-separated),
     or None for files that aren't one model's (Ollama blobs, loose files, non-model ComfyUI files)."""
     parts = [p for p in (rel or "").replace("\\", "/").split("/") if p not in ("", ".")]
-    if store == "lms":
+    if store in ("lms", "mag"):
         return f"{parts[0]}/{parts[1]}" if len(parts) >= 3 else None
     if store == "ollama":
         if len(parts) < 3 or parts[0] != "manifests":

@@ -16,7 +16,8 @@ import repos
 import scanner
 
 STORE_TYPES = [("lms", "LM Studio", "LM_Studio/models/"), ("ollama", "Ollama", "Ollama/models/manifests/"),
-               ("comfy", "ComfyUI", "ComfyUI/models/"), ("hf", "Hugging Face copy", "HuggingFace/"),
+               ("comfy", "ComfyUI", "ComfyUI/models/"),
+               ("mag", "Magnitude", "Magnitude/models/"), ("hf", "Hugging Face copy", "HuggingFace/"),
                ("colibri", "Colibri test", "Colibri_test/")]
 COLUMNS = ["Type", "Name", "Source", "On PCs (last pull)", "Revision / version", "Folder in the archive", "Size (bytes)", "Size (GB)",
            "Files", "Last changed", "Checksum", "Safety", "Notes"]
@@ -86,8 +87,10 @@ def rows(models, safe=None):
             else:
                 folder = base + m["name"]
                 source, rev = _source_of(srcs, folder)
-                if not source and key == "lms":
+                if not source and key in ("lms", "mag"):
                     source = pcs
+                if key == "mag":
+                    rev = m.get("revision") or rev
                 files = m.get("files", "")
             on_pcs = ""
             if o:

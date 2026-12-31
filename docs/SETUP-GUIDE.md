@@ -18,7 +18,7 @@ This guide sets up the whole system: the NAS app on your NAS or Linux server, ev
 - A NAS or Linux box that runs **Docker with Docker Compose v2** and can be reached over SSH: Synology (Container Manager), UGREEN (UGOS Docker), QNAP (Container Station), TrueNAS SCALE, Unraid, or any Linux server.
 - A shared folder on it for the models, with plenty of space. Large models are tens to hundreds of GB each.
 - A **Btrfs** (or XFS with reflink) volume is best: the duplicate finder and repeated downloads then share disk space instead of using it twice. ext4 and ZFS work too, just without that saving.
-- PCs on the same LAN, with LM Studio, Ollama or ComfyUI.
+- PCs on the same LAN, with LM Studio, Ollama, ComfyUI or Magnitude.
 
 Wherever this guide says `<nas-ip>`, use your NAS's LAN address, for example `192.168.1.50`.
 
@@ -124,21 +124,21 @@ The app is meant for your **LAN only**. Don't forward its port on your router. T
 
 ## Part 2: Each PC (once per PC)
 
-Repeat this part on every PC that has LM Studio, Ollama or ComfyUI models, such as your desktop, your GPU server and your laptop.
+Repeat this part on every PC that has LM Studio, Ollama, ComfyUI or Magnitude models, such as your desktop, your GPU server and your laptop.
 
 ### 2.0 The quick way: one setup command (Windows)
 
 This does steps 2.2 to 2.4 and Part 8.2 in one go. It needs `SMB_USERNAME`, `SMB_PASSWORD` and (for the Send to PC helper) `PULL_TOKEN` in the NAS `.env` (Part 1.3 and 8.1).
 
 1. In the NAS app, open **PCs → Add a PC** and press **Get a setup command**, then **Copy**.
-2. On the new PC, signed in as the person who uses LM Studio, Ollama or ComfyUI, open **PowerShell** (or Command Prompt). Paste the command and press Enter. It looks like:
+2. On the new PC, signed in as the person who uses LM Studio, Ollama, ComfyUI or Magnitude, open **PowerShell** (or Command Prompt). Paste the command and press Enter. It looks like:
 
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -Command "irm http://<nas-ip>:3104/join/K7QF2M9X | iex"
    ```
 
 3. Approve the **administrator prompt**. A second window:
-   - finds the LM Studio, Ollama and ComfyUI model folders (if ComfyUI isn't found it asks for the folder; Enter skips it, see 2.1),
+   - finds the LM Studio, Ollama, ComfyUI and Magnitude model folders (if ComfyUI isn't found it asks for the folder; Enter skips it, see 2.1),
    - creates the `nasbackup` account with the password from the NAS app (or sets an existing account's password to it), so nothing has to be typed,
    - shares the folders read-only and opens the firewall for the NAS only (same as step 2.2),
    - adds the PC on the NAS PCs page with the right share paths and starts its first pull,
@@ -159,7 +159,7 @@ Notes:
 The same set-up as 2.0, as a .zip of double-click files. Use it when you'd rather not open PowerShell, or to carry the set-up to a PC on a USB stick.
 
 1. In the NAS app, open **PCs → Add a PC** and press **Download PC helper (.zip)**. For a PC that is already on the list, press **Download PC helper** on its card instead (like **Set up again**, it keeps its name).
-2. Copy the .zip to the PC and sign in there as the person who uses LM Studio, Ollama or ComfyUI.
+2. Copy the .zip to the PC and sign in there as the person who uses LM Studio, Ollama, ComfyUI or Magnitude.
 3. Right-click the .zip → **Properties** → tick **Unblock** → **OK**. Then right-click → **Extract All…** and open the folder. (If you skip Unblock, Windows may say "Windows protected your PC": **More info** → **Run anyway**.)
 4. Double-click **Set up this PC (automatic).cmd** and approve the administrator prompt. It does exactly what the setup command does (steps 3 and 4 of 2.0): shares, adds the PC on the PCs page, starts the first pull and installs the Send to PC helper.
 
@@ -206,7 +206,7 @@ If ComfyUI wants to update when you open it, let it finish first.
 3. **NAS address:** the script asks for your NAS's IP address (or add `-NasAddress <nas-ip>` to the command). The PC's firewall lets only that address in.
 4. **Password for `nasbackup`:** on the first run the script asks for one. Type the same value as `SMB_PASSWORD` in the NAS `.env` file, and use that same value on every PC. The script can't check the password against the NAS, so a wrong one only shows up later, when a pull fails to sign in.
 5. Read what it prints:
-   - **Running as …, LM Studio models: …, Ollama models: …** Check that these folders are right.
+   - **Running as …, LM Studio models: …, Ollama models: …, Magnitude models: …** Check that these folders are right.
    - **This PC's LAN address: 192.168.1.x.** Reserve this address for the PC in the router (step 2.3).
    - **Shared … -> \\192.168.1.x\ai-…-models.** There is one line for each folder it shared, then a table of paths for the NAS app.
    - If it warns that a network is **Public**, open **Windows Settings → Network**, set that network to **Private**, and run the script again.
@@ -244,7 +244,7 @@ On the **PCs** page, tick **Pull every day at**, set the time, for example `21:0
 
 ### 2.6 The PC app
 
-With the NAS pulling every day, the PC doesn't need its own scheduled backup. In the PC app, use **Remove schedule**, but keep **Back up now** for pushing whenever you want. Use the PC app for **Restore from NAS**, and to back up LM Studio runtimes, settings and installers.
+With the NAS pulling every day, the PC doesn't need its own scheduled backup. In the PC app, use **Remove schedule**, but keep **Back up now** for pushing whenever you want. Use the PC app for **Restore from NAS**, and to back up LM Studio runtimes, settings and installers. **Back up now** doesn't cover Magnitude models: the NAS pulls those.
 
 ---
 
@@ -398,11 +398,12 @@ Ubuntu machines work the same way as Windows PCs. A read-only share lets the NAS
    - **LM Studio:** `~/.lmstudio/models`, or the folder set in LM Studio's settings.
    - **Ollama:** the system service's folder `/usr/share/ollama/.ollama/models`, or `OLLAMA_MODELS`, or `~/.ollama/models`.
    - **ComfyUI:** `~/ComfyUI/models` and a few other usual places.
+   - **Magnitude:** the folder chosen in its **Settings → Storage**, or `~/.magnitude/models`. Magnitude makes its files readable by you only, so this share reads them as your user (`force user`), still read-only and only after `nasbackup` signs in. Links that lead out of the shared folder aren't followed. Only the `hub` folder inside it (the downloads) is shared. If Magnitude hasn't downloaded a model yet there is no such folder: run the script again after the first download (on Windows, **Set up again**).
 
-   To point it at a folder yourself, use `--comfy <path>`, `--lmstudio <path>` or `--ollama <path>`.
+   To point it at a folder yourself, use `--comfy <path>`, `--lmstudio <path>`, `--ollama <path>` or `--magnitude <path>`.
    It asks for your NAS's IP address, or pass it with `--nas <nas-ip>`.
 3. It installs Samba if needed and creates the system user `nasbackup`, which can't log in. It then asks for that user's Samba password. Type **the same password as `SMB_PASSWORD`** in the NAS `.env`, the same one your Windows PCs use.
-4. It shares each folder **read-only**, to `nasbackup` only, and only to the NAS's address. The share names are the same as on Windows: `ai-lmstudio-models`, `ai-ollama-models` and `ai-comfyui-models`. If `ufw` is on, it opens port 445 for the NAS only.
+4. It shares each folder **read-only**, to `nasbackup` only, and only to the NAS's address. The share names are the same as on Windows: `ai-lmstudio-models`, `ai-ollama-models`, `ai-comfyui-models` and `ai-magnitude-models`. If `ufw` is on, it opens port 445 for the NAS only.
 5. It prints the share paths, for example `\\192.168.1.40\ai-lmstudio-models`. Reserve that address in the router (step 2.3), then add the machine on the NAS **PCs** page (step 2.4) and press **Pull now**.
 
 **Run it again** after moving a model folder. It takes `nasbackup`'s access off the old folder and shares the new one under the same name. Nothing changes on the NAS.
@@ -506,7 +507,7 @@ It uses the same `~/.config/ai-models-nas-sync.conf` as `nas-pull-now.sh`, so if
 2. Tick the models (the filter takes wildcards such as `*Q4_K_M*`) and press **Send**. The **Fit on <PC>** column says how well each model runs on that PC, from the PC's entry on the **Servers** page (9.8; same name, case doesn't matter): green **best fit · GPU** runs fully in its GPU memory, yellow **+RAM** needs system RAM too (slower), grey **Colibri** only streams from SSD, orange **too big** doesn't fit (the page asks before sending one). A folder with several quants names the biggest quant that runs best, but Send copies the whole folder. The list next to the filter shows all models, best fit only, or everything that runs (GPU or +RAM); click **Fit on** to sort. Each section heading counts its best fits. If the PC has no entry, or no GPU and RAM, on Servers, the page says so and shows no labels.
 3. Within a minute the PC starts copying. The page shows progress, with **Cancel** (deletes the partial file on the PC) and **Retry**.
 
-Files already on the PC with the same size are skipped, and an interrupted copy resumes where it stopped. If the NAS is off, the helper simply waits. Ollama models arrive data first and manifest last, so Ollama never sees half a model. LM Studio and ComfyUI may need a refresh to show new files.
+Files already on the PC with the same size are skipped, and an interrupted copy resumes where it stopped. If the NAS is off, the helper simply waits. Ollama models arrive data first and manifest last, so Ollama never sees half a model. LM Studio and ComfyUI may need a refresh to show new files. Magnitude models go to the PC's LM Studio folder, which Magnitude reads too (its **Settings → Storage → Model locations**); nothing is written into Magnitude's own storage. Their folder has the revision in its name (`<model>-rev-<commit>`), so they never replace a model LM Studio downloaded itself. A pull doesn't copy them back into the archive's LM Studio folder while the archive still has them under Magnitude.
 
 ## Part 9: Using the app day to day
 
@@ -544,10 +545,11 @@ Every page has a **sidebar** on the left with all the pages (on a phone it slide
 
 ### 9.3 Library
 
-- **Everything on the NAS**: the totals are at the top, and each store has its own tab (**LM Studio**, **Ollama**, **ComfyUI**, **Hugging Face copies**), with **Missing files**, **Checksums** and **Duplicates** as tabs too. The number on a tab is how many models it lists. Click a column header to sort.
+- **Everything on the NAS**: the totals are at the top, and each store has its own tab (**LM Studio**, **Ollama**, **ComfyUI**, **Magnitude**, **Hugging Face copies**), with **Missing files**, **Checksums** and **Duplicates** as tabs too. The number on a tab is how many models it lists. Click a column header to sort.
 - **Missing files: Check every model.** This lists models that have no model file at all (for example, only the vision projector, or only a draft or MTP head: "no main weights"), or that lack a split GGUF part, a vision projector (`mmproj`), a safetensors shard, a config or tokenizer file, or a ComfyUI text encoder or VAE. It also lists Ollama models with missing blobs. **Queue missing files** downloads what's missing next to the model. Sources marked **guess: check it** came from a Hugging Face search, so check them before queueing. **Queue all** leaves the guesses out. Files already in the download queue (from any page) show as queued, with their progress, and are never offered again.
-- **Delete** (last column of each store tab) deletes that model's files from the NAS for good: the model folder for LM Studio, Hugging Face copies and Colibri test, the file for ComfyUI, and for Ollama the model's manifest and the blobs no other Ollama model uses (shared blobs stay). It first says how many files and how much space, and shows a short code; type the code to delete it, so a stray click can't. It waits while a pull from the PCs, a checksum check or a duplicates check is running, or while files for that folder are still in the download queue, including failed or stopped ones (cancel those first). For Ollama it also refuses if any Ollama manifest can't be read, since it then can't tell which blobs other models use. LM Studio, Ollama and ComfyUI models come from the PCs, so if a PC still has the model, its next pull copies it back: the question names the PCs that still had it at their last pull (see **From PC** below), so delete it there too. This can't be undone.
-- **From PC** (column on the LM Studio, Ollama and ComfyUI tabs) shows which PC each model was copied from. Every pull walks each PC's model folders, copied or not, so the app also knows which PCs still have each model: a name struck through was no longer on that PC at its last pull, and `?` means not known yet. Hover for dates. Models copied before this column existed are filled in once from the pull log (`nas/data/pull.log`) and from the old PowerShell PC app's logs in the archive's `logs` folder (pushed files are matched by file name and size). Anything else shows *not known yet* until the next pull. The pull log also gets one line per PC and store listing the models that pull copied. The records are kept in `nas/data/origins.db`.
+- **Delete** (last column of each store tab) deletes that model's files from the NAS for good: the model folder for LM Studio, Magnitude, Hugging Face copies and Colibri test, the file for ComfyUI, and for Ollama the model's manifest and the blobs no other Ollama model uses (shared blobs stay). It first says how many files and how much space, and shows a short code; type the code to delete it, so a stray click can't. It waits while a pull from the PCs, a checksum check or a duplicates check is running, or while files for that folder are still in the download queue, including failed or stopped ones (cancel those first). For Ollama it also refuses if any Ollama manifest can't be read, since it then can't tell which blobs other models use. LM Studio, Ollama, ComfyUI and Magnitude models come from the PCs, so if a PC still has the model, its next pull copies it back: the question names the PCs that still had it at their last pull (see **From PC** below), so delete it there too. This can't be undone.
+- **Magnitude** models are kept as plain files in `Magnitude/models/<owner>/<model>`, not in the cache layout Magnitude uses on the PC (where every file shows twice: once under `blobs`, once under `snapshots`). Only finished downloads are copied. Each folder holds one revision of the model. The first one kept has the plain name; any other revision, from the same PC or another, goes to `<model>-rev-<start of its commit>`. So files of two revisions are never mixed, and a file already kept is never replaced. A small hidden file, `.magnitude.json`, records the full commit. Models Magnitude only borrows from LM Studio or Ollama are backed up from those apps' folders. Models it borrows from the Hugging Face cache aren't backed up.
+- **From PC** (column on the LM Studio, Ollama, ComfyUI and Magnitude tabs) shows which PC each model was copied from. Every pull walks each PC's model folders, copied or not, so the app also knows which PCs still have each model: a name struck through was no longer on that PC at its last pull, and `?` means not known yet. Hover for dates. Models copied before this column existed are filled in once from the pull log (`nas/data/pull.log`) and from the old PowerShell PC app's logs in the archive's `logs` folder (pushed files are matched by file name and size). Anything else shows *not known yet* until the next pull. The pull log also gets one line per PC and store listing the models that pull copied. The records are kept in `nas/data/origins.db`.
 - **Download CSV** (top of the Library, and on the Repos and Installers pages) saves one spreadsheet of everything backed up, for keeping a record outside the app. It has one row per model (every Library tab), per GitHub repo and per kept installer version, with these columns: Type, Name, Source (the Hugging Face repo a download came from, `Copied from` and the PC names, the GitHub address or the installer's download link), On PCs (last pull) (the PCs that still had it at their last pull), Revision / version, Folder on the NAS, Size (bytes and GB), Files, Last changed (newest file), Checksum, Safety and Notes (PC app status; branches, tags and releases for repos). It opens in Excel, Google Sheets or LibreOffice. It uses the lists the Library already has (at most 10 minutes old) and the app's own records, so it doesn't read the disks again.
 - **Duplicates: Check for duplicates**, then **Store once**. This finds identical model files under different paths and makes them share the same disk space (Btrfs reflinks). Nothing is deleted. The number on the tab counts only files that take extra space; files already shared are listed under **Already shared**, with nothing to do. LM Studio runtime DLLs under `machines/<PC>/` are not model files and are never listed, so don't delete those by hand: each PC's restore needs them. The last results of Duplicates, Missing files, Checksums and Safety, and their logs, are kept in `nas/data` and survive restarts and updates.
 - **Checksums: are the files still intact?** Each store tab has a **Checksum** column (**Verified**, **N failed** or **Not checked**). The **Checksums** tab reads every model file again from disk and compares it with its reference:
@@ -580,7 +582,7 @@ Every page has a **sidebar** on the left with all the pages (on a phone it slide
 
 ### 9.5 Installers: every version of your AI apps (or the newest few)
 
-The **Installers** page keeps the app installers on the NAS, for Windows and Ubuntu, and keeps every version unless you set a limit (see **Keep newest** below). That lets you set up a reinstalled PC without the internet, or roll back when a new version breaks something. Each app has its own tab (LM Studio, Ollama, ComfyUI, Bionic, Cline, OpenCode, Claude, Claude Code, ChatGPT, Hermes, Colibri, Git, NVIDIA driver, nvdriver (experimental), Kimi, NAS Sync PC app, Other), showing its Windows, Linux and other versions. The settings and the log stay at the top.
+The **Installers** page keeps the app installers on the NAS, for Windows and Ubuntu, and keeps every version unless you set a limit (see **Keep newest** below). That lets you set up a reinstalled PC without the internet, or roll back when a new version breaks something. Each app has its own tab (LM Studio, Ollama, ComfyUI, Bionic, Cline, OpenCode, Magnitude, Claude, Claude Code, ChatGPT, Hermes, Colibri, Git, NVIDIA driver, nvdriver (experimental), Kimi, NAS Sync PC app, Other), showing its Windows, Linux and other versions. The settings and the log stay at the top.
 
 | App | Windows | Ubuntu |
 |---|---|---|
@@ -590,6 +592,7 @@ The **Installers** page keeps the app installers on the NAS, for Windows and Ubu
 | LM Studio Bionic | Installer `.exe` | The Linux build, if lmstudio.ai offers one |
 | Cline | VS Code extension `.vsix` (any OS), and the Cline Desktop installer `.exe` | Cline Desktop `.deb`. The Cline CLI is kept as its npm package `.tgz` |
 | OpenCode | Terminal app `.zip`, and the OpenCode Desktop installer `.exe` | Terminal app `.tar.gz`, and OpenCode Desktop AppImage and `.deb` |
+| Magnitude | Desktop app installer `.exe`, plus its inference engine `.tar.gz` and `magnitude-release.json` | Desktop app `.deb`, plus the same two files for Linux |
 | Claude | Claude desktop app `.msix` (it includes Claude Code) | |
 | Claude Code | Terminal app `claude.exe` | Terminal app `claude` |
 | ChatGPT | ChatGPT desktop app `.msix`, plus `ChatGPT-License.xml` for offline installs | |
@@ -608,6 +611,7 @@ The **Installers** page keeps the app installers on the NAS, for Windows and Ubu
   - Cline Desktop on Ubuntu: `sudo apt install ./Cline_<version>_amd64.deb`.
   - Cline CLI: `npm install -g ./cline-<version>.tgz`. It needs Node.js, and the internet for its dependencies.
   - OpenCode terminal app: on Windows, unzip it and put `opencode.exe` in a folder on your PATH. On Ubuntu, run `tar xzf opencode-linux-x64.tar.gz` and move `opencode` to `~/.local/bin`.
+  - Magnitude: run the `.exe`, or on Ubuntu `sudo apt install ./magnitude-desktop_*_amd64.deb`. On its first start it downloads its inference engine from GitHub. The engine is kept too, for a PC with no internet: make a folder, for example `mag`, with the folders `@magnitudedev/cli@<version>` inside it, and copy the `.tar.gz` and `magnitude-release.json` of the same version into the innermost one. In `mag` itself (the folder that contains `@magnitudedev`), run `python -m http.server 8099 --bind 127.0.0.1` (Windows doesn't come with Python: install the one kept on the Installers page first). Quit Magnitude completely, its background service too, set the environment variable `MAGNITUDE_RELEASE_BASE_URL` to `http://127.0.0.1:8099`, and start it again. Remove the variable afterwards. (Worked out from Magnitude's source, not tried on a PC yet.) Magnitude often releases several times a week, so its **Keep newest** box is worth setting.
   - Claude desktop app: double-click the `.msix`, or run `Add-AppxPackage .\Claude*.msix` in PowerShell.
   - Claude Code: on Windows, put `claude.exe` in `%USERPROFILE%\.local\bin` (add it to your PATH). On Ubuntu, run `chmod +x claude` and move it to `~/.local/bin`. The NAS checks each file against Anthropic's signed release manifest.
   - ChatGPT: double-click the `.msix`. For an offline install for every user, run this as admin: `DISM /Online /Add-ProvisionedAppxPackage /PackagePath:ChatGPT-x64.msix /LicensePath:ChatGPT-License.xml`.
@@ -802,7 +806,7 @@ The **Mirror** page keeps a second copy of the parts of the archive you choose o
 **On the Mirror page:**
 
 1. **Second NAS**: where the copy goes, as `\\<second NAS IP>\Backup\Local_AI_models` (the last folder is made if it isn't there), with that user and password. **Check the connection** shows the space free there. The password is saved in `nas/data/secrets`, readable only by the app.
-2. **What to mirror**: tabs for whole **Folders** (each top-level folder of the archive, plus **This app's data**: its settings, lists and logs), **LM Studio**, **Ollama**, **ComfyUI** and **Hugging Face** models one by one, and **Repos** one by one. The line at the top adds up what is ticked against the space free on the second NAS. **Save what to mirror**.
+2. **What to mirror**: tabs for whole **Folders** (each top-level folder of the archive, plus **This app's data**: its settings, lists and logs), **LM Studio**, **Ollama**, **ComfyUI**, **Magnitude** and **Hugging Face** models one by one, and **Repos** one by one. The line at the top adds up what is ticked against the space free on the second NAS. **Save what to mirror**.
 3. **Check what needs copying** walks the ticked items and the copy, and says how much needs copying and whether it fits. It writes nothing.
 4. **Mirror now** copies what is new or changed. Tick **Mirror by itself every day / N days at HH:MM** for a scheduled run.
 
@@ -871,7 +875,7 @@ The app doesn't need a NAS or Docker. It can run on any Windows 10/11, macOS or 
 
 1. **Archive folder.** Press **Use ...** next to a drive to fill in the suggested folder (`AI Models Archive` on that drive), or type any folder.
    - On Windows, give a USB drive a fixed letter (**Disk Management > right-click the drive > Change Drive Letter and Paths**) so it always comes back as the same letter.
-2. **Back up this computer.** The app looks for this computer's LM Studio, Ollama and ComfyUI model folders, including folders that LM Studio or `OLLAMA_MODELS` moved. Tick the ones to copy into the archive. You can change the paths later on the **PCs** page.
+2. **Back up this computer.** The app looks for this computer's LM Studio, Ollama, ComfyUI and Magnitude model folders, including folders that LM Studio, Magnitude or `OLLAMA_MODELS` moved. Tick the ones to copy into the archive. You can change the paths later on the **PCs** page.
 3. **Free space to keep.** Leave it empty for automatic: 5% of the drive, between 5 and 50 GB. Downloads, installers and repos stop short of it.
 4. **Tokens.** These are optional: a Hugging Face token for gated models, and a GitHub token for private repos.
 5. **Who can open the app.** The default is **Only this computer**. If you choose **Other computers on my network too**, you must set a password, and the other computers then open `http://<this computer's address>:3104`.
