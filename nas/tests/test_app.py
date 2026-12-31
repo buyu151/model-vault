@@ -3503,6 +3503,7 @@ def test_add_pc_with_setup_command(c, monkeypatch):
     assert c.post("/pcs/pair", data={"csrf": c.token}).status_code == 302
     code = pairing.active()[0][0]
     page = c.get("/pcs").data.decode()
+    assert "/help#nasbackup-password" in page and 'id="nasbackup-password"' in c.get("/help").data.decode()
     assert f"irm http://localhost/join/{code} | iex" in page and "which other computers can't reach" in page    # localhost: warned
 
     # the one-liner's script carries the code; a wrong code only gets a message
