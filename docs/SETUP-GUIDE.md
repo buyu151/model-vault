@@ -143,10 +143,15 @@ This does steps 2.2 to 2.4 and Part 8.2 in one go. It needs `SMB_USERNAME`, `SMB
    - shares the folders read-only and opens the firewall for the NAS only (same as step 2.2),
    - adds the PC on the NAS PCs page with the right share paths and starts its first pull,
    - and closes by itself after 15 seconds. If something goes wrong it stays open with the reason.
+
+   It can sit on a "Sharing …" line for a few minutes while it goes through a big model folder. Leave it open. If the window's title starts with "Select", a click has paused it: press Esc.
+
+   If you pasted the command into a PowerShell that already runs as administrator, there is no prompt and no second window. It all happens in that window, which stays open.
 4. The first window then installs the **Send to PC** helper (Part 8.2) and says **All done**.
 
 Notes:
 
+- **Which password is it talking about?** `nasbackup` is a separate Windows account that the setup makes on the PC, only so the NAS can read the shared model folders (its name is `SMB_USERNAME`, if you chose another one). Its password is `SMB_PASSWORD` from the NAS `.env` (Part 1.3; in PC mode, **Settings → Other PCs' shared folders**), the same on every PC. It is not your Windows password or the app's sign-in password. The setup command and `Set up this PC (automatic).cmd` (2.0b) get it from the NAS and set it for you, also when you set up a PC again, so you don't type it. You only type it when you run the share script by hand on a PC that doesn't have the account yet (2.2), on Ubuntu (Part 7), or if you change it by hand. To change it, change it on the NAS first and then on every PC (6.5): changed only on a PC, its pulls fail, and **Set up again** puts the NAS's value back.
 - **No router reservation needed (step 2.3).** The helper checks in with the NAS every minute and tells it the PC's current address, signed with a secret only that PC's helper has (from its setup command). If the address changed, the NAS updates that PC's share paths and writes a line in the pull log. This only applies to PCs added with the setup command (or set up again with it).
 - **The code works once, for 30 minutes,** and restarting the app cancels it. It is the only thing that lets the PC get the `nasbackup` password and `PULL_TOKEN` from the NAS, so don't post the command anywhere. After 10 wrong codes in a minute, the NAS refuses all codes for a minute.
 - **The command downloads over plain HTTP on your network**, like the rest of the app, and the `nasbackup` password and `PULL_TOKEN` travel the same way. Only use it on your own network. If you reach the app through HTTPS (a reverse proxy, see Optional extras), open the PCs page that way: the command then uses HTTPS too.
@@ -208,6 +213,7 @@ If ComfyUI wants to update when you open it, let it finish first.
 5. Read what it prints:
    - **Running as …, LM Studio models: …, Ollama models: …, Magnitude models: …** Check that these folders are right.
    - **This PC's LAN address: 192.168.1.x.** Reserve this address for the PC in the router (step 2.3).
+   - **Sharing …: giving 'nasbackup' read access to every file.** This can take a few minutes for a big folder.
    - **Shared … -> \\192.168.1.x\ai-…-models.** There is one line for each folder it shared, then a table of paths for the NAS app.
    - If it warns that a network is **Public**, open **Windows Settings → Network**, set that network to **Private**, and run the script again.
 
@@ -327,10 +333,10 @@ Pulls only ever **add** files to the NAS. An empty, moved or missing folder on a
      3. Set a user environment variable `OLLAMA_MODELS` to the new path: Start → "Edit environment variables for your account".
      4. Start Ollama again.
    - **ComfyUI:** Comfy Desktop **Settings → Folders**. For portable ComfyUI, move the folder or point `extra_model_paths.yaml` at the new place.
-2. **Run the share script again** (step 2.2), from a new PowerShell window so it sees the new `OLLAMA_MODELS`.
+2. **Share the folders again**, from a new PowerShell window so it sees the new `OLLAMA_MODELS`: press **Set up again** on the PC's card on the PCs page and run that command (nothing to type), or run the share script by hand (step 2.2).
    - It notices the new folder, removes the old share and its permissions, and shares the new folder **under the same name**.
    - The share path (`\\192.168.1.x\ai-…-models`) doesn't change, so **nothing needs changing in the NAS app**.
-   - If ComfyUI isn't found automatically, add `-ComfyUIModels "<new path>"` to the command.
+   - If ComfyUI isn't found automatically, it asks for the folder. By hand you can also add `-ComfyUIModels "<new path>"` to the share script's command.
 3. In the PC app, point **Backup now** at the new folder with **Browse**.
 4. In the NAS app, press **Pull now** for that PC. Moving files keeps their dates, so the log should say `0 copied, N already on the NAS`. If some are copied again, they go to the same place on the NAS, so you don't get a second copy.
 
@@ -338,7 +344,7 @@ Pulls only ever **add** files to the NAS. An empty, moved or missing folder on a
 
 1. Install the app. Check where it keeps models (see 6.1), because a new version may use a new default folder. Comfy Desktop, for example, uses `AppData\Local\Comfy-Desktop\ComfyUI-Shared\models`.
 2. **Get the models back without downloading them again:** in the PC app, use **Restore from NAS**. Tick the models and restore them into the app's models folder.
-3. **Run the share script again** (step 2.2). If the folder is the same as before, it only confirms the shares. If it moved, see 6.1.
+3. **Share the folders again:** press **Set up again** on the PC's card and run that command (nothing to type), or run the share script by hand (step 2.2). If the folder is the same as before, it only confirms the shares. If it moved, see 6.1.
 4. Press **Pull now** for that PC in the NAS app.
 
 ### 6.3 You reinstalled Windows
@@ -349,7 +355,7 @@ The NAS still has every model. Until the PC is set up again, its pull just repor
 2. **Address:** the router reservation is tied to the network card, so the PC normally gets the same `192.168.1.x` address back. Check it with `ipconfig`.
 3. Install LM Studio, Ollama and ComfyUI. Get the PC app from the repo's latest release.
 4. **Restore the models** with the PC app's **Restore from NAS**, into each app's models folder.
-5. **Run the share script** (step 2.2).
+5. **Share the folders again.** The quick way is **Set up again** on the PC's card: run that command on the PC. It creates the `nasbackup` account with the right password, updates the share paths and installs the Send to PC helper, so skip step 6. Or run the share script by hand (step 2.2):
    - It creates the `nasbackup` account again. Give it the **same password as `SMB_PASSWORD`** in the NAS `.env`.
    - If you type a different one, fix it with `net user nasbackup *` in an admin PowerShell.
 6. In the NAS app, compare the share paths the script printed with that PC's boxes:
@@ -369,10 +375,11 @@ This happens with a new network card, a new router, or a lost reservation.
 2. Run the share script once to see the new share paths. Then paste them into that PC's boxes on the PCs page and click **Save**.
 3. If you use `SMB_ALLOWED_HOSTS` in `.env`, add the new address there too. Then restart the app with `sudo docker compose -f compose.nas.yaml up -d`.
 
-### 6.5 You changed the `nasbackup` password
+### 6.5 You want to change the `nasbackup` password
 
-1. On the NAS, change `SMB_PASSWORD` in `nas/.env`, then run `sudo docker compose -f compose.nas.yaml up -d`.
-2. On **every** PC, open an admin PowerShell, run `net user nasbackup *`, and type the same password.
+1. On the NAS, change `SMB_PASSWORD` in `nas/.env`, then run `sudo docker compose -f compose.nas.yaml up -d` in the `nas` folder. Without this restart the app keeps using the old password. (PC mode: type the new one in **Settings → Other PCs' shared folders** and press **Save and restart the app**.)
+2. On **every** Windows PC, set the same password. Either press **Set up again** on the PC's card and run the command on that PC, which sets it for you, or open an admin PowerShell there, run `net user nasbackup *` and type the same password.
+3. On Ubuntu machines, run `sudo smbpasswd nasbackup` and type the same password.
 
 ### 6.6 You retire a PC
 

@@ -78,6 +78,7 @@
   <p class="muted">It shares the PC's model folders read-only to the NAS (approve the administrator prompt), adds the PC to this page,
   starts its first pull and installs the Send to PC helper. Nothing to type or paste back, and no fixed address needed in the router:
   the helper tells the NAS when the PC's address changes.
+  It also sets the password of the PC's <code>{{ smb_user or 'nasbackup' }}</code> account for you (<a href="{{ url_for('help_page') }}#nasbackup-password">which password?</a>).
   {% if pair.for_pc %}This code only sets up {{ pair.for_pc }} again, under the same name.{% else %}This code only adds a new PC; to set up a PC that is already on the list again, use <b>Set up again</b> on its card.{% endif %}
   The code <span class="mono">{{ pair.code }}</span> works once, until {{ pair.until|int|timestamp }}{% if pair.pc %}; {{ pair.pc }} is using it now{% endif %}.
   Restarting the app cancels it.</p>
@@ -99,7 +100,7 @@
   <ol style="margin:10px 0 0 0">
     <li>Copy the .zip to the PC (or download it there), signed in as the person who uses LM Studio, Ollama, ComfyUI or Magnitude.</li>
     <li>Right-click the .zip → <b>Properties</b> → tick <b>Unblock</b> → OK. Then right-click → <b>Extract All…</b></li>
-    <li>Double-click <b>Set up this PC (automatic).cmd</b> and approve the administrator prompt. The PC appears on this page and its first pull starts; the Send to PC helper is installed too.</li>
+    <li>Double-click <b>Set up this PC (automatic).cmd</b> and approve the administrator prompt. The PC appears on this page and its first pull starts; the Send to PC helper is installed too. There is no password to type (<a href="{{ url_for('help_page') }}#nasbackup-password">which password?</a>).</li>
     <li>Code expired, or you'd rather do it yourself? Use the <b>(by hand)</b> files: <b>Share model folders</b> prints the share paths for <b>Add a PC by hand</b> below, then <b>Install Send to PC helper</b>. <span class="mono">READ ME FIRST.txt</span> in the .zip has every step, the undo files and the Ubuntu scripts.</li>
   </ol>
   <p class="muted">For a PC already on the list, use <b>Download PC helper</b> on its card: that code sets it up again under the same name. <a href="{{ url_for('help_page') }}#pc-helper">More in Help</a>.</p>

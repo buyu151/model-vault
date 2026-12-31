@@ -181,6 +181,7 @@ if ($Remove) {
         $s = Get-SmbShare -Name $name -ErrorAction SilentlyContinue
         if ($s) {
             # folder permission first, so an interrupted run can be repeated (the share still says where it is)
+            Write-Host "Removing '$Account' from $($s.Path). This can take a few minutes; nothing to type..."
             & icacls $s.Path /remove:g $Account /T /C /Q | Out-Null
             if ($LASTEXITCODE -ne 0) { Write-Warning "Could not remove all of $Account's permissions on $($s.Path) (icacls exit $LASTEXITCODE). Share kept; run -Remove again." ; continue }
             Remove-SmbShare -Name $name -Force
@@ -201,10 +202,10 @@ if ($Pairing) {
             -Description 'Read-only access for the NAS model backup' | Out-Null
         $usersGroup = (New-Object Security.Principal.SecurityIdentifier('S-1-5-32-545')).Translate([Security.Principal.NTAccount]).Value.Split('\')[-1]
         Add-LocalGroupMember -Group $usersGroup -Member $Account -ErrorAction SilentlyContinue
-        Write-Host "Created local account '$Account' with the NAS app's password."
+        Write-Host "Done: created the local account '$Account' with the password stored in the NAS app. Nothing to type."
     } else {
         Set-LocalUser -Name $Account -Password $NasPassword
-        Write-Host "Set the password of the existing account '$Account' to the NAS app's password."
+        Write-Host "Done: the account '$Account' now has the password stored in the NAS app. Nothing to type."
     }
 } elseif (-not $user) {
     Write-Host "Creating local account '$Account' (use the same password on every PC, and in the NAS .env)."
@@ -252,7 +253,10 @@ foreach ($name in $shares.Keys) {
         # an old share for this store (folder moved or app removed) would leave the NAS reading a dead path
         $stale = Get-SmbShare -Name $name -ErrorAction SilentlyContinue
         if ($stale) {
-            if (Test-Path -LiteralPath $stale.Path) { & icacls $stale.Path /remove:g $Account /T /C /Q | Out-Null }
+            if (Test-Path -LiteralPath $stale.Path) {
+                Write-Host "Removing '$Account' from the old folder $($stale.Path). This can take a few minutes; nothing to type..."
+                & icacls $stale.Path /remove:g $Account /T /C /Q | Out-Null
+            }
             Remove-SmbShare -Name $name -Force
             Write-Host "Removed old share $name (was $($stale.Path)). Clear its box on the NAS PCs page."
         }
@@ -262,7 +266,10 @@ foreach ($name in $shares.Keys) {
     $existing = Get-SmbShare -Name $name -ErrorAction SilentlyContinue
     if ($existing -and $existing.Path -ne $s.Path) {
         # the folder moved: take the account's permission off the old folder before re-sharing
-        if (Test-Path -LiteralPath $existing.Path) { & icacls $existing.Path /remove:g $Account /T /C /Q | Out-Null }
+        if (Test-Path -LiteralPath $existing.Path) {
+            Write-Host "Removing '$Account' from the old folder $($existing.Path). This can take a few minutes; nothing to type..."
+            & icacls $existing.Path /remove:g $Account /T /C /Q | Out-Null
+        }
         Remove-SmbShare -Name $name -Force; $existing = $null
         Write-Host "Moved share $name from its old folder. The share path stays the same."
     }
@@ -273,7 +280,8 @@ foreach ($name in $shares.Keys) {
         Revoke-SmbShareAccess -Name $name -AccountName $Account -Force -ErrorAction SilentlyContinue | Out-Null
         Grant-SmbShareAccess -Name $name -AccountName $Account -AccessRight Read -Force | Out-Null
     }
-    # Folder permission: read only, inherited by everything inside
+    # Folder permission: read only, inherited by everything inside (icacls prints nothing and can take minutes)
+    Write-Host "Sharing $($s.Label): giving '$Account' read access to every file. This can take a few minutes; nothing to type..."
     & icacls $s.Path /grant "${Account}:(OI)(CI)RX" /T /C /Q | Out-Null
     $unc = "\\$hostPart\$name"
     Write-Host ("Shared {0,-17} {1}  ->  {2}" -f $s.Label, $s.Path, $unc)
