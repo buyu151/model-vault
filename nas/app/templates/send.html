@@ -6,7 +6,7 @@
     <a class="btn" href="{{ url_for('pcs') }}">Back to PCs</a>
   </div>
   <p class="muted">Tick models stored on the NAS. The helper on {{ pc }} checks every minute, copies them into its own LM Studio, Ollama or ComfyUI folder,
-  and resumes if it is interrupted. The NAS never writes to the PC: its shares stay read-only.</p>
+  and resumes if it is interrupted. Magnitude models go to the LM Studio folder, which Magnitude also reads (its Settings &gt; Storage &gt; Model locations). The NAS never writes to the PC: its shares stay read-only.</p>
   <p id="seen">{% if seen %}<span class="st complete">helper online</span> <span class="muted">last checked in {{ seen|int|timestamp }}</span>
     {% else %}<span class="st problem">helper not seen yet</span> <span class="muted">Install it on {{ pc }} once:
     <a href="{{ url_for('help_page') }}#send">Help &gt; Send models to a PC</a>. Requests wait here until it checks in.</span>{% endif %}</p>

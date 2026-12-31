@@ -3,7 +3,7 @@
 {% if local %}#  1. uses Share-Models-For-NAS.ps1 and Get-Models-From-NAS.ps1 next to this file (PC helper download),
 {% else %}#  1. downloads Share-Models-For-NAS.ps1 and Get-Models-From-NAS.ps1 from the NAS,
 {% endif %}
-#  2. shares this PC's LM Studio, Ollama and ComfyUI model folders read-only to the NAS
+#  2. shares this PC's LM Studio, Ollama, ComfyUI and Magnitude model folders read-only to the NAS
 #     (asks for administrator approval) and adds the PC on the NAS, which starts a first pull,
 #  3. installs the Send to PC helper for you (no administrator needed).
 {% if local %}$here = $PSScriptRoot

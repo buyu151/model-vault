@@ -33,7 +33,7 @@ For every detail and the less common cases (other NAS brands, Ubuntu machines, d
 AI Models NAS Sync keeps every local AI model you own in one place, and gets any of them back onto any PC, even without the internet. It is free and open source (MIT), made by [Pro Scientia](https://proscientia.ai). Get it from the [GitHub repository][repo].
 
 - **Downloads** Hugging Face models straight into your archive: LM Studio, ComfyUI or plain Hugging Face folders.
-- **Backs up your PCs**: copies new LM Studio, Ollama and ComfyUI models from each PC every day.
+- **Backs up your PCs**: copies new LM Studio, Ollama, ComfyUI and Magnitude models from each PC every day.
 - **Sends models back** to any PC when you ask.
 - **Checks the archive**: finds missing files, damaged files and duplicates, and scans for malware and booby-trapped models.
 - **Keeps every version** of the AI apps you use (LM Studio, Ollama, ComfyUI, Git, NVIDIA drivers and more), so you can reinstall offline or roll back.
@@ -171,7 +171,7 @@ The first page asks where the archive should go.
 
 1. **Archive folder:** press **Use ...** next to a drive to fill in a folder called `AI Models Archive` on it, or type any folder.
    - On Windows, give a USB drive a fixed letter (**Disk Management → right-click the drive → Change Drive Letter and Paths**), so it always comes back as the same letter.
-2. **Back up this computer:** the app finds this computer's LM Studio, Ollama and ComfyUI model folders. Tick the ones to copy into the archive.
+2. **Back up this computer:** the app finds this computer's LM Studio, Ollama, ComfyUI and Magnitude model folders. Tick the ones to copy into the archive.
 3. **Space, tokens and access:**
    - **Free space to keep on the drive:** leave it empty for automatic (5% of the drive, 5 to 50 GB).
    - **Hugging Face token** and **GitHub token:** optional, only for gated models and private repos.
@@ -267,7 +267,7 @@ The **PCs** page copies new and changed models from each PC into the archive, ev
 ### Add a Windows PC with the PC helper (no command line)
 
 1. In the app, open **PCs → Add a PC** and press **Download PC helper (.zip)**.
-2. Copy the .zip to the PC and sign in there as the person who uses LM Studio, Ollama or ComfyUI.
+2. Copy the .zip to the PC and sign in there as the person who uses LM Studio, Ollama, ComfyUI or Magnitude.
 3. Right-click the .zip → **Properties** → tick **Unblock** → **OK**, then right-click → **Extract All…**.
 4. Double-click **Set up this PC (automatic).cmd** and approve the administrator prompt. It shares the model folders read-only, adds the PC on the **PCs** page, starts its first pull and installs the Send to PC helper (Part 7).
 
@@ -305,7 +305,7 @@ Tick **Pull every day at**, set a time when the PCs are usually on, and press **
 
 ## Part 7: Send models back to a PC
 
-**PCs → Send models to this PC** copies models from the archive into that PC's LM Studio, Ollama or ComfyUI folder. The PC's shares stay read-only: a small helper on the PC checks every minute and copies what you sent.
+**PCs → Send models to this PC** copies models from the archive into that PC's LM Studio, Ollama or ComfyUI folder. Magnitude models go to the LM Studio folder, which Magnitude also reads, under a name that includes their revision. The PC's shares stay read-only: a small helper on the PC checks every minute and copies what you sent.
 
 ![Send models to a PC](images/guide/12-send-to-pc.png)
 
@@ -358,6 +358,8 @@ The **Library** shows everything in the archive, with a tab per app. The cards a
 **ComfyUI** lists each file by its folder.
 
 ![Library, ComfyUI tab](images/guide/15-library-comfyui.png)
+
+**Magnitude** lists each model Magnitude downloaded on a PC, as plain files. Its models are copied once, although Magnitude's own folder shows each file twice.
 
 **Hugging Face copies** lists the repos kept as they are on Hugging Face.
 
@@ -451,7 +453,7 @@ The converter is the **gguf-worker** container, which `docker compose up` downlo
 
 ## Part 10: Installers
 
-The **Installers** page keeps the installers for LM Studio, LM Studio Bionic, Ollama, ComfyUI, Cline, OpenCode, Claude, Claude Code, ChatGPT, Hermes, Colibri, Git and Git LFS, plus the NVIDIA GPU driver, for Windows and Linux. **Every version is kept**, so you can set up a PC with no internet, or roll back after a bad update. If you'd rather save space on some of them, keep only the newest few (see **Keep** below).
+The **Installers** page keeps the installers for LM Studio, LM Studio Bionic, Ollama, ComfyUI, Cline, OpenCode, Magnitude, Claude, Claude Code, ChatGPT, Hermes, Colibri, Git and Git LFS, plus the NVIDIA GPU driver, for Windows and Linux. **Every version is kept**, so you can set up a PC with no internet, or roll back after a bad update. If you'd rather save space on some of them, keep only the newest few (see **Keep** below).
 
 ![Installers page](images/guide/21-installers.png)
 

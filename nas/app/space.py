@@ -46,7 +46,8 @@ SECTIONS = [
 ]
 OTHER_COLOUR = "#5d6e6a"
 MIRROR_COLOUR = "#7fa39b"
-LIB_NAMES = {"lms": "LM Studio", "ollama": "Ollama", "comfy": "ComfyUI", "hf": "Hugging Face copies", "colibri": "Colibri test"}
+LIB_NAMES = {"lms": "LM Studio", "ollama": "Ollama", "comfy": "ComfyUI", "mag": "Magnitude",
+             "hf": "Hugging Face copies", "colibri": "Colibri test"}
 OFFLINE_NAMES = [("kiwix", "Kiwix (offline Wikipedia and more)"), ("docker", "Docker images"),
                  ("ubuntu", "Ubuntu install media"), ("manual", "Saved by hand (Windows and more)"),
                  ("nvidia", "NVIDIA CUDA and cuDNN"), ("wheels", "Python packages"), ("vscode", "VS Code extensions")]

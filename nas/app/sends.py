@@ -9,19 +9,25 @@ ComfyUI folder.
 Each file of a request has a destination relative to that store's folder on the PC:
   lms     <owner>/<model>/<file>                    (LM Studio models folder)
   ollama  blobs/sha256-...  then  manifests/...      (Ollama models folder; manifest last)
-  comfy   <folder>/<file>                           (ComfyUI models folder)"""
+  comfy   <folder>/<file>                           (ComfyUI models folder)
+  mag     <owner>/<model>-rev-<commit>/<file>       (goes to the PC's LM Studio models folder, which Magnitude
+          reads too: Magnitude's own folder is its private store, so nothing is written into it. The revision in
+          the name keeps it apart from LM Studio's own download of the same model)"""
 import json
 import os
 import sqlite3
 import threading
 import time
 
+import magnitude
 import servers
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 MODELS_ROOT = os.environ.get("MODELS_ROOT", "/models")
 DB_PATH = os.path.join(DATA_DIR, "sends.db")
-KINDS = {"lms": "LM Studio", "ollama": "Ollama", "comfy": "ComfyUI"}
+KINDS = {"lms": "LM Studio", "ollama": "Ollama", "comfy": "ComfyUI", "mag": "Magnitude"}
+HELPER_KIND = {"mag": "lms"}      # the folder the PC's helper is told to use, where it isn't the kind itself
+FOLDERS = {"lms": "LM_Studio", "mag": "Magnitude"}
 COMFY_EXT = {".gguf", ".safetensors", ".sft", ".ckpt", ".pt", ".pth", ".bin", ".onnx"}
 _lock = threading.Lock()
 _seen = {}     # pc -> time the PC helper last asked for work
@@ -54,18 +60,19 @@ def _walk(d):
 # ---------- what can be sent ----------
 def catalog():
     """{kind: [{key, name, size, files}]} of everything on the NAS that can go to a PC."""
-    out = {"lms": [], "ollama": [], "comfy": []}
-    base = os.path.join(MODELS_ROOT, "LM_Studio", "models")
-    for pub in _dirs(base):
-        for mod in _dirs(os.path.join(base, pub)):
-            files = _lms_files(pub, mod)
-            if files:
-                ok = any(f["dest"].lower().endswith((".safetensors", ".bin", ".pth")) or
-                         (f["dest"].lower().endswith(".gguf") and "mmproj" not in f["dest"].rsplit("/", 1)[-1].lower()
-                          and not servers._aux(f["dest"], f["size"])) for f in files)
-                out["lms"].append({"key": f"{pub}/{mod}", "name": f"{pub}/{mod}", "size": sum(f["size"] for f in files),
-                                   "files": len(files), "incomplete": not ok, "srcs": [f["src"] for f in files],
-                                   "weights": [(f["dest"].split("/", 2)[2], f["size"]) for f in files]})
+    out = {"lms": [], "ollama": [], "comfy": [], "mag": []}
+    for kind, folder in FOLDERS.items():
+        base = os.path.join(MODELS_ROOT, folder, "models")
+        for pub in _dirs(base):
+            for mod in _dirs(os.path.join(base, pub)):
+                files = _model_files(folder, pub, mod)
+                if files:
+                    ok = any(f["dest"].lower().endswith((".safetensors", ".bin", ".pth")) or
+                             (f["dest"].lower().endswith(".gguf") and "mmproj" not in f["dest"].rsplit("/", 1)[-1].lower()
+                              and not servers._aux(f["dest"], f["size"])) for f in files)
+                    out[kind].append({"key": f"{pub}/{mod}", "name": f"{pub}/{mod}", "size": sum(f["size"] for f in files),
+                                      "files": len(files), "incomplete": not ok, "srcs": [f["src"] for f in files],
+                                      "weights": [(f["dest"].split("/", 2)[2], f["size"]) for f in files]})
     for key, name, files in _ollama_models():
         out["ollama"].append({"key": key, "name": name, "size": sum(f["size"] for f in files), "files": len(files),
                               "srcs": [f["src"] for f in files]})
@@ -86,14 +93,15 @@ def _dirs(p):
         return []
 
 
-def _lms_files(pub, mod):
-    d = os.path.join(MODELS_ROOT, "LM_Studio", "models", pub, mod)
+def _model_files(folder, pub, mod):
+    d = os.path.join(MODELS_ROOT, folder, "models", pub, mod)
+    to = magnitude.send_name(f"{pub}/{mod}", d) if folder == "Magnitude" else f"{pub}/{mod}"
     out = []
     for fp in _walk(d):
         n = os.path.basename(fp)
-        if n in ("HF_FILES.json", "MODEL_CARD.md", "gguf-source.json") or ".gguf.old-" in n:
+        if n in (magnitude.NOTE, "HF_FILES.json", "MODEL_CARD.md", "gguf-source.json") or ".gguf.old-" in n:
             continue     # NAS-side notes and older GGUFs Make GGUF kept aside, not part of the model
-        out.append({"src": _rel(fp), "dest": f"{pub}/{mod}/" + os.path.relpath(fp, d).replace(os.sep, "/"),
+        out.append({"src": _rel(fp), "dest": f"{to}/" + os.path.relpath(fp, d).replace(os.sep, "/"),
                     "size": os.path.getsize(fp)})
     return out
 
@@ -131,11 +139,11 @@ def _ollama_models():
 
 def files_for(kind, key):
     """Files of one model, or [] if it isn't on the NAS."""
-    if kind == "lms":
+    if kind in FOLDERS:
         parts = key.split("/")
         if len(parts) != 2 or any(p in ("", ".", "..") for p in parts):
             return []
-        return _lms_files(*parts)
+        return _model_files(FOLDERS[kind], *parts)
     if kind == "ollama":
         return next((f for k, _n, f in _ollama_models() if k == key), [])
     if kind == "comfy":

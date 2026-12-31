@@ -10,9 +10,9 @@
 # It:
 #   - installs Samba if needed,
 #   - creates the system user "nasbackup" (no login, no home) and its Samba password,
-#   - gives nasbackup READ-ONLY access to the LM Studio, Ollama and ComfyUI model folders,
+#   - gives nasbackup READ-ONLY access to the LM Studio, Ollama, ComfyUI and Magnitude model folders,
 #   - shares them READ-ONLY, to nasbackup only, from the NAS address only,
-#     under the same names as on Windows (ai-lmstudio-models, ai-ollama-models, ai-comfyui-models),
+#     under the same names as on Windows (ai-lmstudio-models, ai-ollama-models, ai-comfyui-models, ai-magnitude-models),
 #   - opens TCP 445 for the NAS only if ufw is active,
 #   - prints the share paths for the NAS app (PCs page).
 #
@@ -25,6 +25,7 @@ NAS=""   # your NAS's IP address: --nas <address>, or asked for
 COMFY=""
 LMS=""
 OLLAMA=""
+MAG=""
 REMOVE=0
 CONF=/etc/samba/smb.conf
 BEGIN="# BEGIN ai-models-nas-sync (managed by share-models-for-nas.sh)"
@@ -35,6 +36,7 @@ while [ $# -gt 0 ]; do
     --comfy) COMFY="$2"; shift 2 ;;
     --lmstudio) LMS="$2"; shift 2 ;;
     --ollama) OLLAMA="$2"; shift 2 ;;
+    --magnitude) MAG="$2"; shift 2 ;;
     --nas) NAS="$2"; shift 2 ;;
     --account) ACCOUNT="$2"; shift 2 ;;
     --remove) REMOVE=1; shift ;;
@@ -106,17 +108,35 @@ comfy_models() {
   echo ""
 }
 
+magnitude_models() {      # the folder chosen in Magnitude's Settings > Storage, else its default
+  local base="$USER_HOME/.magnitude" p=""
+  if [ -f "$base/config.json" ] && command -v python3 >/dev/null; then
+    p="$(python3 - "$base/config.json" <<'PY' 2>/dev/null || true
+import json, os, sys
+v = json.load(open(sys.argv[1], encoding="utf-8-sig")).get("modelsDirectory")
+if isinstance(v, str) and os.path.isabs(v.strip()) and os.path.isdir(v.strip()):
+    print(v.strip())
+PY
+)"
+  fi
+  echo "${p:-$base/models}"
+}
+
 [ -z "$LMS" ] && LMS="$(lms_models)"
 [ -z "$OLLAMA" ] && OLLAMA="$(ollama_models)"
 [ -z "$COMFY" ] && COMFY="$(comfy_models)"
+[ -z "$MAG" ] && MAG="$(magnitude_models)"
+# only its "hub" folder (the downloads) is shared: the store can be any folder, even your home folder
+MAG="${MAG%/}"
+if [ -d "$MAG/hub" ] || [ "${MAG##*/}" != hub ]; then MAG="$MAG/hub"; fi
 if [ "$REMOVE" -eq 0 ] && [ -z "$COMFY" ]; then
   read -r -p 'ComfyUI "models" folder (Enter to skip): ' COMFY || true
   COMFY="${COMFY%/}"
 fi
 
-declare -A PATHS=( [ai-lmstudio-models]="$LMS" [ai-ollama-models]="$OLLAMA" [ai-comfyui-models]="$COMFY" )
-declare -A LABELS=( [ai-lmstudio-models]="LM Studio models" [ai-ollama-models]="Ollama models" [ai-comfyui-models]="ComfyUI models" )
-ORDER=(ai-lmstudio-models ai-ollama-models ai-comfyui-models)
+declare -A PATHS=( [ai-lmstudio-models]="$LMS" [ai-ollama-models]="$OLLAMA" [ai-comfyui-models]="$COMFY" [ai-magnitude-models]="$MAG" )
+declare -A LABELS=( [ai-lmstudio-models]="LM Studio models" [ai-ollama-models]="Ollama models" [ai-comfyui-models]="ComfyUI models" [ai-magnitude-models]="Magnitude models" )
+ORDER=(ai-lmstudio-models ai-ollama-models ai-comfyui-models ai-magnitude-models)
 
 # ---------- helpers ----------
 old_share_paths() {   # paths in our managed block of smb.conf
@@ -197,7 +217,7 @@ if [ "$REMOVE" -eq 1 ]; then
 fi
 
 # ---------- set up ----------
-echo "Running for $USER_NAME. LM Studio models: $LMS   Ollama models: $OLLAMA   ComfyUI models: ${COMFY:-none}"
+echo "Running for $USER_NAME. LM Studio models: $LMS   Ollama models: $OLLAMA   ComfyUI models: ${COMFY:-none}   Magnitude models: $MAG"
 
 if ! command -v smbd >/dev/null || ! command -v setfacl >/dev/null; then
   echo "Installing Samba and ACL tools..."
@@ -232,7 +252,10 @@ for n in "${ORDER[@]}"; do
     continue
   fi
   echo "Sharing ${LABELS[$n]}: $d"
-  grant "$d" || continue
+  # Magnitude makes its files readable by their owner only (mode 600), which would switch off a permission given to
+  # nasbackup on every new download. So its files are left as they are, and this one read-only share reads them as
+  # their owner; nasbackup still has to sign in.
+  if [ "$n" != ai-magnitude-models ]; then grant "$d" || continue; fi
   BLOCK+=("[$n]"
           "   path = $d"
           "   comment = ${LABELS[$n]} for the NAS (read-only)"
@@ -242,8 +265,9 @@ for n in "${ORDER[@]}"; do
           "   hosts allow = $NAS 127.0.0.1"
           "   hosts deny = ALL"
           "   follow symlinks = yes"
-          "   wide links = no"
-          "")
+          "   wide links = no")
+  [ "$n" = ai-magnitude-models ] && BLOCK+=("   force user = $USER_NAME")
+  BLOCK+=("")
   SHARED+=("$n")
 done
 

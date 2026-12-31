@@ -4,7 +4,7 @@
 
 **Keep every local AI model you own in one place, on your own NAS, and get any of them back onto any PC without the internet.**
 
-Free and open source (MIT), made by [Pro Scientia](https://proscientia.ai). It backs up and archives the models and apps you run locally — **LM Studio, Ollama and ComfyUI**, plus models straight from **Hugging Face** — to a NAS or Linux server you control.
+Free and open source (MIT), made by [Pro Scientia](https://proscientia.ai). It backs up and archives the models and apps you run locally — **LM Studio, Ollama, ComfyUI and Magnitude**, plus models straight from **Hugging Face** — to a NAS or Linux server you control.
 
 **[→ Install it](INSTALL.md)**: on a NAS with Docker (about 20 minutes) or on a PC or laptop with no NAS (about 5 minutes). No Git or GitHub account needed.
 
@@ -26,13 +26,13 @@ Open-weights models get pulled, re-licensed, renamed or quietly replaced. Instal
 
 - **Downloads**: search Hugging Face, list a repo's files, filter with wildcards (`*Q4_K_M*`), and queue them straight into the LM Studio, ComfyUI (including automatic sorting of Comfy-Org repos) or plain Hugging Face folders. Resumable, parallel, SHA-256 checked, and the queue survives restarts and power-offs. Gated models work with a read token.
 - **PCs**: the NAS pulls new and changed models from each PC's **read-only** shares, every day and on demand. Pulls only ever add files: nothing on the NAS is deleted because a PC changed.
-- **Send models to a PC**: pick models on the NAS and a small helper on the PC copies them into LM Studio, Ollama or ComfyUI. The PC shares stay read-only.
+- **Send models to a PC**: pick models on the NAS and a small helper on the PC copies them into LM Studio, Ollama or ComfyUI (Magnitude models go to the LM Studio folder, which Magnitude also reads). The PC shares stay read-only.
 - **Library**: everything the NAS holds, per app, with:
   - **Missing files**: finds models missing a split GGUF part, vision projector, shard, config or tokenizer, and queues what's missing;
   - **Duplicates**: stores identical files once (Btrfs/XFS reflinks), deleting nothing;
   - **Checksums**: re-reads every file on a schedule and flags bit rot or damaged copies, with one-click re-download;
   - **Safety scan**: finds booby-trapped model files without ever loading them: pickles that run code when loaded, chat templates that reach Python internals, hidden instructions in templates and metadata, extra bytes in safetensors, files that no longer match Hugging Face's checksum or that Hugging Face's own scan flags, plus ClamAV for installers and other files. Dangerous files are quarantined: Send to PC refuses them until you approve or delete them.
-- **Installers**: keeps every version of LM Studio, Ollama, ComfyUI, Cline, OpenCode, Claude, Claude Code, ChatGPT, Hermes, Colibri, Git, NVIDIA drivers and more, for Windows and Linux, so you can reinstall offline or roll back.
+- **Installers**: keeps every version of LM Studio, Ollama, ComfyUI, Cline, OpenCode, Magnitude, Claude, Claude Code, ChatGPT, Hermes, Colibri, Git, NVIDIA drivers and more, for Windows and Linux, so you can reinstall offline or roll back.
 - **Repos**: keeps full Git copies of GitHub repositories (every branch, tag and the whole history) and checks them for new commits on a schedule. Branches or tags deleted or force-pushed upstream keep their old version, and a repo removed from GitHub stays on your NAS.
 - **Servers and "Fits on"**: enter your machines' GPUs, RAM and SSD space, and filter models by what runs on each: on the GPUs, with GPU + RAM, or streamed from SSD with [Colibri](https://justvugg.github.io/colibri/).
 - **Make GGUF**: turns a Hugging Face copy into GGUF files for LM Studio on the NAS with llama.cpp, in its own locked-down container (no network, archive read-only). Before you start it shows each size's memory at 8K and 32K of context and which of your machines can run it (GPU, GPU + experts in RAM for MoE models, GPU + RAM). Only models the safety scan passed.
@@ -57,6 +57,7 @@ Open-weights models get pulled, re-licensed, renamed or quietly replaced. Instal
  │  models folder (LM Studio / Ollama /  │◀───────│  ai-lmstudio-models      │
  │  ComfyUI / Hugging Face / installers) │  pull  │  ai-ollama-models        │
  │                                       │        │  ai-comfyui-models       │
+ │                                       │        │  ai-magnitude-models     │
  │                                       │───────▶│  fetch helper (optional) │
  └───────────────────────────────────────┘  send  │  PC app: push / restore  │
                                                   └──────────────────────────┘
@@ -124,6 +125,7 @@ Local_AI_models/
   LM_Studio/models/<publisher>/<model>/    LM Studio models (+ MODEL_CARD.md, HF_FILES.json)
   Ollama/models/                           Ollama store (manifests + blobs)
   ComfyUI/models/                          ComfyUI models
+  Magnitude/models/<owner>/<model>/        Magnitude models (pulled by the web app)
   HuggingFace/<owner>/<model>/             plain Hugging Face copies
   Colibri_test/<owner>/<model>/            quants for testing huge models with Colibri
   installers/<App>/<OS>/<version>/         every version of each app, with .sha256 files

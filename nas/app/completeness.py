@@ -24,6 +24,7 @@ import traceback
 
 import applog
 import hub
+import magnitude
 import runstate
 import servers
 
@@ -91,14 +92,15 @@ def _files_under(d):
     return out
 
 
-def _listing(repo, cache):
+def _listing(repo, cache, rev="main"):
     """Repo file list, or None if the repo can't be read. Cached for one check run."""
-    if repo not in cache:
+    key = repo if rev == "main" else (repo, rev)
+    if key not in cache:
         try:
-            cache[repo] = hub.list_files(repo, "main")[0]
+            cache[key] = hub.list_files(repo, rev)[0]
         except Exception:
-            cache[repo] = None
-    return cache[repo]
+            cache[key] = None
+    return cache[key]
 
 
 def _pick_mmproj(names):
@@ -184,7 +186,11 @@ def _fix(repo, files_by_path, picks, guessed):
 
 # ---------- per-store checks ----------
 def _check_weights_folder(store, name, folder, repo_hint, cache, searched, online):
-    """LM Studio model folder or Hugging Face copy. Returns a finding or None."""
+    """LM Studio or Magnitude model folder, or Hugging Face copy. Returns a finding or None."""
+    # a Magnitude folder holds one revision: it is compared with that one, and completed from it
+    rev = magnitude.revision(folder) if store == "mag" else "main"
+    if not rev:
+        online = False
     local = _files_under(folder)
     local_set = {p.lower() for p in local}
     local_base = {os.path.basename(p).lower(): p for p in local}
@@ -238,7 +244,7 @@ def _check_weights_folder(store, name, folder, repo_hint, cache, searched, onlin
     # 3) compare with the repo (needs internet)
     fix = None
     if online:
-        repo, files, guessed = repo_hint, (_listing(repo_hint, cache) if repo_hint else None), False
+        repo, files, guessed = repo_hint, (_listing(repo_hint, cache, rev) if repo_hint else None), False
         sample = next((os.path.basename(p) for p in local if p.lower().endswith((".gguf", ".safetensors"))), None)
         if no_main:
             sample = None   # the folder name is all we have; mmproj names are too generic to match on
@@ -267,7 +273,8 @@ def _check_weights_folder(store, name, folder, repo_hint, cache, searched, onlin
                     extra.append(f"suggested: {os.path.basename(mains[0])}" + (f" and {len(mains) - 1} more part(s)" if len(mains) > 1 else "")
                                  + f" ({hub_size(total)}). Another quant? Pick it in Downloads")
                     picks += [(p, os.path.basename(p)) for p in mains]
-            if has_gguf:
+            # Magnitude downloads draft models (for speed) from repos of their own: those need no projector
+            if has_gguf and (store != "mag" or any(is_main_gguf(p, _size(p)) for p in local)):
                 proj = [f["path"] for f in files if "mmproj" in os.path.basename(f["path"]).lower()
                         and f["path"].lower().endswith(".gguf")]
                 if proj and not any("mmproj" in b for b in local_base):
@@ -285,6 +292,8 @@ def _check_weights_folder(store, name, folder, repo_hint, cache, searched, onlin
             missing += extra
             base = _rel(folder)
             fix = _fix(repo, by_path, [(p, f"{base}/{d}") for p, d in picks], guessed)
+            if fix and rev != "main":
+                fix["revision"] = rev
     if not missing:
         return None
     return {"store": store, "model": name, "missing": missing, "notes": notes, "fix": fix, "path": _rel(folder)}
@@ -392,6 +401,11 @@ def _run(online):
             continue
         for mod in _subdirs(os.path.join(lbase, pub)):
             targets.append(("lms", f"{pub}/{mod}", os.path.join(lbase, pub, mod), f"{pub}/{mod}"))
+    mbase = os.path.join(root, "Magnitude", "models")
+    for owner in _subdirs(mbase):
+        for mod in _subdirs(os.path.join(mbase, owner)):
+            targets.append(("mag", f"{owner}/{mod}", os.path.join(mbase, owner, mod),
+                            magnitude.repo_of(f"{owner}/{mod}", os.path.join(mbase, owner, mod))))
     hbase = os.path.join(root, "HuggingFace")
     for org in _subdirs(hbase):
         for mod in _subdirs(os.path.join(hbase, org)):

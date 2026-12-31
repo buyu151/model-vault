@@ -8,6 +8,7 @@ import shutil
 import threading
 import time
 
+import magnitude
 BLOB_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 MODEL_EXT = {".gguf", ".safetensors", ".sft", ".ckpt", ".pt", ".pth", ".bin", ".onnx"}
 _cache = {"at": 0.0, "data": None, "gen": 0}
@@ -20,7 +21,7 @@ def _dir_size(path, weights=None, newest=None):
     total, files, latest = 0, 0, 0.0
     for root, _dirs, names in os.walk(path):
         for n in names:
-            if n.endswith(".part") or n.startswith(".incoming-"):    # a download, or Make GGUF copying in
+            if n.endswith(".part") or n.startswith(".incoming-") or n == magnitude.NOTE:    # a download, or Make GGUF copying in
                 continue
             try:
                 st = os.stat(os.path.join(root, n))
@@ -93,7 +94,7 @@ def listed_at():
 
 def _scan(root):
     status = _status_map(root)
-    out = {"lms": [], "ollama": [], "comfy": [], "hf": [], "colibri": []}
+    out = {"lms": [], "ollama": [], "comfy": [], "mag": [], "hf": [], "colibri": []}
 
     base = os.path.join(root, "LM_Studio", "models")
     for pub in sorted(_subdirs(base)):
@@ -126,6 +127,14 @@ def _scan(root):
             out["comfy"].append({"name": rel, "size": size, "modified": st.st_mtime,
                                  "status": status.get("cmf|" + ("comfyui/models/" + rel).lower(), "")})
     out["comfy"].sort(key=lambda x: x["name"].lower())
+
+    mbase = os.path.join(root, "Magnitude", "models")
+    for owner in sorted(_subdirs(mbase)):
+        for mod in sorted(_subdirs(os.path.join(mbase, owner))):
+            w, t = [], []
+            size, files = _dir_size(os.path.join(mbase, owner, mod), w, t)
+            out["mag"].append({"name": f"{owner}/{mod}", "size": size, "files": files, "status": "", "weights": w,
+                               "modified": t[0], "revision": magnitude.revision(os.path.join(mbase, owner, mod))})
 
     hbase = os.path.join(root, "HuggingFace")
     for org in sorted(_subdirs(hbase)):
@@ -178,10 +187,10 @@ def _ollama_manifests(root, unreadable=None):
 
 
 # ---------- Delete: only on request, after the person typed the code shown to them ----------
-FOLDER_STORES = {"lms": ("LM_Studio", "models"), "hf": ("HuggingFace",), "colibri": ("Colibri_test",)}
-STORE_NAMES = {"lms": "LM Studio", "ollama": "Ollama", "comfy": "ComfyUI", "hf": "Hugging Face copies",
+FOLDER_STORES = {"lms": ("LM_Studio", "models"), "mag": ("Magnitude", "models"), "hf": ("HuggingFace",), "colibri": ("Colibri_test",)}
+STORE_NAMES = {"lms": "LM Studio", "ollama": "Ollama", "comfy": "ComfyUI", "mag": "Magnitude", "hf": "Hugging Face copies",
                "colibri": "Colibri test"}
-FROM_PCS = ("lms", "ollama", "comfy")      # copied from PCs: a pull copies them again while a PC still has them
+FROM_PCS = ("lms", "ollama", "comfy", "mag")      # copied from PCs: a pull copies them again while a PC still has them
 
 
 class DeleteError(ValueError):
