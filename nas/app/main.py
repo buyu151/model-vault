@@ -2662,6 +2662,11 @@ def _readiness(sm):
 def _offline_auto_note(cfg):
     nxt = offline.next_auto(cfg)
     if cfg["auto"] and nxt:
+        tabs = [lbl for p, lbl in offline.PARTS if p in cfg.get("retry_parts", []) and p in offline._enabled(cfg)]
+        regular = cfg["last_auto"] + cfg["every_days"] * 86400
+        if (cfg.get("retry_at") and tabs and cfg["retry_at"] < regular and cfg["last_auto"] and not offline._state["running"]
+                and cfg.get("retries", 0) < offline.RETRY_MAX):
+            return f"Trying again what didn't finish ({', '.join(tabs)}) at {fmt_ts(int(nxt))}, then as usual."
         return "Next " + (fmt_ts(int(nxt)) if cfg["last_auto"] else "within 10 minutes") + "."
     return "Only when you press Get everything now (or Get now on a tab)."
 
@@ -2929,6 +2934,8 @@ def offline_settings():
     def ch(s):
         if what == "main":
             s["auto"] = f.get("auto") == "on"
+            if not s["auto"]:
+                offline.clear_retry(s)      # off cancels a booked re-run (it mustn't fire when it's turned on again)
             try:
                 d = int(f.get("every_days", ""))
             except ValueError:
@@ -3417,7 +3424,7 @@ if not SETUP_NEEDED:
         integrity.stop()
         scanner.stop()
         repos.stop()
-        offline.stop()
+        offline.stop(by_hand=False)     # a pause only delays the Offline kit's re-run
         mirror.stop()
     storage.on_pause(_hold_everything)
     puller.start()
