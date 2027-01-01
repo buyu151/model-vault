@@ -14,7 +14,7 @@
   <p class="muted">Everything you'd need to set your AI machines up again <b>if the internet were gone tomorrow</b>, kept next to your models in <code>{{ 'offline' if standalone else 'Local_AI_models\\offline' }}</code>: offline Wikipedia and Stack Overflow, Ubuntu install media, NVIDIA's CUDA and cuDNN, Python packages (PyTorch, ComfyUI, vLLM, Unsloth){{ '' if standalone else ", the NAS's Docker images" }}, your VS Code extensions, your ComfyUI custom nodes and a starter pack of helper models. The app installers (with VS Code, Kiwix and the NVIDIA driver) are on the <a href="{{ url_for('installers_page') }}">Installers</a> page, and GitHub code on <a href="{{ url_for('repos_page') }}">Repos</a>.
     Downloads <b>carry on where they stopped</b> after a pause or restart, wait while the {{ 'computer' if standalone else 'NAS' }} is busy, and keep {{ min_free|size }} free for models. An older version is deleted only once the newer one is complete and checked.</p>
   <p style="margin:0 0 12px">The offline kit uses <b>{{ sm.total|size }}</b> <span class="muted">({{ disk.free|size }} free)</span></p>
-  {% if st.running %}<p id="oprog" style="margin:0 0 10px"><span class="st running">{{ st.part or 'Starting' }}</span> <span id="ofile" class="mono">{{ st.file or '' }}</span> <span id="opct" class="muted"></span> <span id="owait" class="warn">{{ ('Waiting: the NAS is busy (' ~ st.waiting ~ ')') if st.waiting else '' }}</span></p>{% endif %}
+  {% if st.running %}<p id="oprog" style="margin:0 0 10px"><span class="st running">{{ st.part or 'Starting' }}</span> <span id="ofile" class="mono">{{ st.file or '' }}</span> <span id="opct" class="muted"></span> <span id="owait" class="warn">{{ ('Waiting: ' ~ st.waiting) if st.waiting else '' }}</span></p>{% endif %}
   <form method="post" action="{{ url_for('offline_settings') }}" class="row" id="omain" style="gap:14px;flex-wrap:wrap">
     <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="what" value="main">
     <label><input type="checkbox" name="auto" {{ 'checked' if cfg.auto }}> Look for new versions by itself every</label>
@@ -234,7 +234,7 @@ const t=setInterval(async()=>{try{const d=await (await fetch('{{ url_for('api_of
   const el=document.getElementById('olog');el.style.display='';el.textContent=d.log.slice(-40).join('\n');
   document.getElementById('ofile').textContent=d.file||'';
   document.getElementById('opct').textContent=d.file&&d.total?fmt(d.done)+' of '+fmt(d.total)+(d.speed?' · '+fmt(d.speed)+'/s':''):'';
-  document.getElementById('owait').textContent=d.waiting?'Waiting: the NAS is busy ('+d.waiting+')':'';
+  document.getElementById('owait').textContent=d.waiting?'Waiting: '+d.waiting:'';
   if(!d.running){clearInterval(t);location.reload()}}catch(e){}},2000);
 </script>
 {% endif %}

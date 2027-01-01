@@ -13,6 +13,7 @@ and only past the "keep newest" number. Nothing runs by itself unless monthly up
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -140,13 +141,32 @@ LOG = applog.Log(os.path.join(DATA_DIR, "logs", "offline.log"), keep=300, stamp=
 _lock = threading.Lock()
 _settings_lock = threading.Lock()
 _stop = threading.Event()
+_stop_by_hand = [False]         # Stop pressed (cancels the early re-run), as opposed to Pause everything (delays it)
+# a mirror that stalls or drops the connection mid-file: ask again from where it stopped, this many times in a row
+# without progress, waiting longer each time (seconds), before the file counts as failed for this run.
+# A server that can't be reached at all (or answers 429/5xx) gets one short try more, so an outage doesn't hold the run.
+STALL_RETRIES = int(os.environ.get("OFFLINE_STALL_RETRIES", "5"))
+STALL_WAIT = 30
+STALL_MAX_TOTAL = 30            # tries per file in one run, whatever the progress
+_RETRY_STATUS = (429, 500, 502, 503, 504)
+# after a run with failures (or one cut short by a restart), the scheduled check runs again this many hours later,
+# up to RETRY_MAX times in a row, so a part download isn't left waiting a whole month
+RETRY_HOURS = 6
+RETRY_MAX = 8
+_NET_ERRORS = (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
+               requests.exceptions.ChunkedEncodingError)
 _state = {"running": False, "part": None, "file": None, "done": 0, "total": 0, "speed": 0.0, "waiting": None,
-          "at": 0, "error": None}
+          "at": 0, "error": None, "failures": 0, "retryable": 0}
 _auto_started = False
 
 
 class Stopped(Exception):
     pass
+
+
+class NoRetry(RuntimeError):
+    """A failure that won't go away by itself in a few hours (no free space, a checksum that doesn't match):
+    logged, but no early re-run is booked for it (the regular run tries again)."""
 
 
 # ---------- folders ----------
@@ -198,6 +218,13 @@ def settings(strict=False):
         s = {}
     s.setdefault("auto", False)          # big downloads: monthly updates only once turned on
     s.setdefault("last_auto", 0)
+    s.setdefault("retry_at", 0)          # an early re-run after failures (0 = none)
+    s.setdefault("retries", 0)
+    # the tabs that failed or didn't finish: the early re-run does only these (a hand-edited file can't break a run)
+    s["retry_parts"] = [p for p, _ in PARTS if isinstance(s.get("retry_parts"), list) and p in s["retry_parts"]]
+    for k in ("retry_at", "retries"):
+        if not isinstance(s.get(k), (int, float)) or isinstance(s.get(k), bool) or not math.isfinite(s[k]) or s[k] < 0:
+            s[k] = 0
     if s.get("every_days") not in EVERY_CHOICES:
         s["every_days"] = 30
     if not isinstance(s.get("parts"), dict):
@@ -333,7 +360,7 @@ def _hash_file(path, h):
 
 
 def _note_busy(why):
-    _state["waiting"] = why
+    _state["waiting"] = f"the NAS is busy ({why})" if why else None     # None: the wait is over
 
 
 def _sidecar(dest):
@@ -369,62 +396,96 @@ def fetch(http, url, dest, sha256=None, size=None, resume=True):
     have = os.path.getsize(part) if resume and os.path.isfile(part) else 0
     if have and size is not None and have > size:
         have = 0
+    if size is not None and size > have and _free(dest) - (size - have) < MIN_FREE:
+        raise NoRetry(f"{name}: not enough free space (keeping {MIN_FREE / 1024 ** 3:.0f} GB free for models), left for later")
     h = hashlib.sha256()
     if have:
         # the SHA-256 covers the whole file: read the part we have once (not again after a busy-NAS wait)
         _state.update(file=f"{name} (checking the part already downloaded)", done=0, total=have)
         _hash_file(part, h)
+    tries, total_tries, best, streamed = 0, 0, have, False
     while True:
         _check_stop()
         headers = {"Range": f"bytes={have}-"} if have else {}
-        with http.get(url, stream=True, timeout=60, headers=headers, allow_redirects=True) as r:
-            if have and r.status_code == 416:
-                mode = None                         # the part is already the whole file
-            else:
-                r.raise_for_status()
-                if have and r.status_code != 206:
-                    have, h = 0, hashlib.sha256()    # the server ignored the range: start again
-                mode = "ab" if have else "wb"
-                left = int(r.headers.get("Content-Length") or 0) if "Content-Encoding" not in r.headers else 0
-                total = have + left if left else (size or 0)
-                if size is not None and left and total != size:
-                    raise RuntimeError(f"{name}: the server offers {total} bytes, expected {size}")
-                if _free(dest) - max(left, 0) < MIN_FREE:
-                    raise RuntimeError(f"{name}: not enough free space (keeping {MIN_FREE / 1024 ** 3:.0f} GB free for models), left for later")
-            waited = False
-            if mode:
-                _state.update(file=name, done=have, total=total, speed=0.0, waiting=None)
-                t0, d0, since = time.time(), have, have
-                with open(part, mode) as out:
-                    for b in r.iter_content(CHUNK):
-                        _check_stop()
-                        if not b:
-                            continue
-                        out.write(b)
-                        h.update(b)
-                        have += len(b)
-                        dt = time.time() - t0
-                        if dt >= 2:
-                            _state.update(speed=(have - d0) / dt)
-                            t0, d0 = time.time(), have
-                        _state["done"] = have
-                        if have - since >= BUSY_EVERY:
-                            since = have
-                            if _free(dest) < MIN_FREE:
-                                raise RuntimeError(f"{name}: stopped, free space went below {MIN_FREE / 1024 ** 3:.0f} GB (kept the part)")
-                            if nasload.wait_quiet(_stop, note=_note_busy):
-                                waited = True       # the connection sat idle: ask again from where we are
-                                break
+        waited, streaming = False, False
+        try:
+            with http.get(url, stream=True, timeout=60, headers=headers, allow_redirects=True) as r:
+                encoded = "Content-Encoding" in r.headers
+                if have and r.status_code == 416:
+                    mode = None                         # the part is already the whole file
+                else:
+                    r.raise_for_status()
+                    if have and r.status_code != 206:
+                        have, h = 0, hashlib.sha256()    # the server ignored the range: start again (not progress)
+                    mode = "ab" if have else "wb"
+                    left = int(r.headers.get("Content-Length") or 0) if "Content-Encoding" not in r.headers else 0
+                    total = have + left if left else (size or 0)
+                    if size is not None and left and total != size:
+                        raise NoRetry(f"{name}: the server offers {total} bytes, expected {size}")
+                    if _free(dest) - max(left, 0) < MIN_FREE:
+                        raise NoRetry(f"{name}: not enough free space (keeping {MIN_FREE / 1024 ** 3:.0f} GB free for models), left for later")
+                if mode:
+                    _state.update(file=name, done=have, total=total, speed=0.0, waiting=None)
+                    t0, d0, since = time.time(), have, have
+                    streaming = True
+                    with open(part, mode) as out:
+                        for b in r.iter_content(CHUNK):
+                            _check_stop()
+                            if not b:
+                                continue
+                            out.write(b)
+                            h.update(b)
+                            have += len(b)
+                            dt = time.time() - t0
+                            if dt >= 2:
+                                _state.update(speed=(have - d0) / dt)
+                                t0, d0 = time.time(), have
+                            _state["done"] = have
+                            if have - since >= BUSY_EVERY:
+                                since = have
+                                if _free(dest) < MIN_FREE:
+                                    raise NoRetry(f"{name}: stopped, free space went below {MIN_FREE / 1024 ** 3:.0f} GB (kept the part)")
+                                if nasload.wait_quiet(_stop, note=_note_busy):
+                                    waited = True       # the connection sat idle: ask again from where we are
+                                    break
+        except _NET_ERRORS + (requests.HTTPError,) as e:
+            if isinstance(e, requests.exceptions.SSLError) and "CERTIFICATE_VERIFY_FAILED" in str(e):
+                raise                           # a certificate problem won't go away by asking again
+            if isinstance(e, requests.HTTPError) and getattr(e.response, "status_code", None) not in _RETRY_STATUS:
+                raise
+            # everything written so far is in the part and in the hash: carry on from there
+            streamed = streamed or streaming
+            if have > best:
+                tries, best = 0, have           # further than ever before: a fresh set of tries
+            tries += 1
+            total_tries += 1
+            if total_tries > STALL_MAX_TOTAL:
+                raise                           # however it creeps forward, one file can't hold the run for days
+            limit = STALL_RETRIES if streamed else 1    # it never started sending: one more short try
+            what = (f"connection lost at {have / 1024 ** 3:.1f} GB" if streamed else "the server didn't answer")
+            if streaming and (not resume or encoded):
+                # no checksum to catch a bad join (resume=False), or a compressed reply whose byte offsets aren't
+                # the file's: start the file again rather than join it
+                have, h = 0, hashlib.sha256()
+            if tries > limit:
+                raise
+            wait = STALL_WAIT * 2 ** (tries - 1)
+            _log(f"{name}: {what} ({type(e).__name__}), trying again in {wait} s ({tries} of {limit})")
+            _state.update(waiting=f"{what}, trying again in {wait} s")
+            _stop.wait(wait)
+            _check_stop()
+            _state.update(waiting=None)
+            continue
         if waited:
             continue
         got = os.path.getsize(part)
         if size is not None and got != size:
             os.remove(part)
-            raise RuntimeError(f"{name}: got {got} bytes, expected {size}; downloading again next time")
+            raise NoRetry(f"{name}: got {got} bytes, expected {size}; downloading again next time")
         sha = h.hexdigest()
         if sha256 and sha != sha256.lower():
             os.remove(part)
-            raise RuntimeError(f"{name}: SHA-256 doesn't match the publisher's checksum, not kept")
+            raise NoRetry(f"{name}: SHA-256 doesn't match the publisher's checksum, not kept")
         with open(_sidecar(dest) + ".tmp", "w", encoding="utf-8") as f:
             f.write(f"{sha}  {name}\n")
         os.replace(_sidecar(dest) + ".tmp", _sidecar(dest))
@@ -448,7 +509,9 @@ def _listing(http, url):
     if len(r.content) > 20 * 1024 * 1024:
         raise RuntimeError(f"{url}: listing too large")
     names = []
-    for href in re.findall(r'href="([^"?#]+)"', r.text):
+    # double, single or no quotes: NVIDIA's redist listing uses href='...'
+    for groups in re.findall(r"""href\s*=\s*(?:"([^"?#]*)"|'([^'?#]*)'|([^\s"'<>?#]+))""", r.text, re.I):
+        href = next((g for g in groups if g), "")
         n = unquote(href.rstrip("/").rsplit("/", 1)[-1])
         if n and n not in (".", "..") and n not in names:
             names.append(n)
@@ -469,6 +532,33 @@ def _safe_rel(rel):
 
 
 def _log(msg):
+    LOG.add(msg)
+
+
+# pip output that means the network, not the package, was the problem
+_PIP_NET = re.compile(r"Read timed out|ConnectionError|Connection (?:reset|refused|aborted)|Max retries exceeded|"
+                      r"Temporary failure in name resolution|NewConnectionError|IncompleteRead|HTTP error 5\d\d", re.I)
+# the same for Docker's own error text (registry network trouble)
+_NET_TEXT = re.compile(_PIP_NET.pattern + r"|i/o timeout|TLS handshake timeout|connection reset by peer|"
+                       r"no such host|toomanyrequests|unexpected EOF|50[234] ", re.I)
+
+
+def _transient(e):
+    """A network hiccup that asking again in a few hours may fix (a stall, a dropped or refused connection, a busy
+    server). Not found, no free space, a checksum mismatch or a certificate problem won't change by themselves."""
+    if isinstance(e, requests.exceptions.SSLError):
+        return "CERTIFICATE_VERIFY_FAILED" not in str(e)
+    if isinstance(e, _NET_ERRORS):
+        return True
+    return isinstance(e, requests.HTTPError) and getattr(e.response, "status_code", None) in _RETRY_STATUS
+
+
+def _fail(msg, retry=None):
+    """Log something that didn't work. Only a network hiccup (retry=None: judged from the exception being handled)
+    books the tab's early re-run; anything else waits for the regular run."""
+    _state["failures"] += 1
+    if retry if retry is not None else _transient(sys.exc_info()[1]):
+        _state["retryable"] += 1
     LOG.add(msg)
 
 
@@ -510,8 +600,9 @@ def _run_kiwix(http, cfg):
                 stem = name.rsplit("_", 1)[0] + "_"         # wiktionary_en_all_maxi -> wiktionary_en_all_
                 near = sorted({re.sub(r"_\d{4}-\d{2}\.zim$", "", n) for n in listings[sub]
                                if n.startswith(stem) and n.endswith(".zim")})
-                _log(f"Kiwix {name}: not found in {KIWIX}/{sub}/"
-                     + (f" (there is: {', '.join(near[:5])})" if near else " (check the name on library.kiwix.org)"))
+                _fail(f"Kiwix {name}: not found in {KIWIX}/{sub}/"
+                      + (f" (there is: {', '.join(near[:5])})" if near else " (check the name on library.kiwix.org)"),
+                      retry=False)
                 continue
             date, fname = found[-1]
             url = f"{KIWIX}/{sub}/{quote(fname)}"
@@ -538,7 +629,7 @@ def _run_kiwix(http, cfg):
         except Stopped:
             raise
         except Exception as e:
-            _log(f"Kiwix {book}: failed: {e}")
+            _fail(f"Kiwix {book}: failed: {e}")
 
 
 # ---------- Ubuntu ----------
@@ -581,7 +672,7 @@ def _run_ubuntu(http, cfg):
         except Stopped:
             raise
         except Exception as e:
-            _log(f"Ubuntu {rel}: failed: {e}")
+            _fail(f"Ubuntu {rel}: failed: {e}")
 
 
 # ---------- NVIDIA CUDA and cuDNN ----------
@@ -685,7 +776,7 @@ def _run_nvidia(http, cfg):
         except Stopped:
             raise
         except Exception as e:
-            _log(f"{what}: failed: {e}")
+            _fail(f"{what}: failed: {e}")
 
 
 # ---------- VS Code extensions ----------
@@ -785,7 +876,7 @@ def _run_vscode(http, cfg):
         except Stopped:
             raise
         except Exception as e:
-            _log(f"VS Code {ext}: failed: {e}")
+            _fail(f"VS Code {ext}: failed: {e}")
 
 
 # ---------- Python packages (wheels) ----------
@@ -815,12 +906,18 @@ def _torch_index(http, choice):
         return f"{PYTORCH_INDEX}/cpu"
     if choice != "auto":
         return f"{PYTORCH_INDEX}/{choice}"
+    last = None
     for cu in ("cu130", "cu129", "cu128", "cu126"):
         try:
-            if http.get(f"{PYTORCH_INDEX}/{cu}/torch/", timeout=30).ok:
+            r = http.get(f"{PYTORCH_INDEX}/{cu}/torch/", timeout=30)
+            if r.ok:
                 return f"{PYTORCH_INDEX}/{cu}"
-        except requests.RequestException:
-            pass
+            if r.status_code in _RETRY_STATUS:
+                last = requests.HTTPError(f"{r.status_code} from the PyTorch index", response=r)
+        except requests.RequestException as e:
+            last = e
+    if last is not None:
+        raise last              # a network hiccup or a busy server: worth an early re-run
     raise RuntimeError("no PyTorch CUDA index answered")
 
 
@@ -982,7 +1079,8 @@ def _run_wheels(http, cfg):
                     done += 1
                 else:
                     failed.append(f"{system} py{py} {pkg}")
-                    _log(f"Python packages {system} py{py}: {pkg} failed: " + " | ".join(t for t in tail if t)[-400:])
+                    why = " | ".join(t for t in tail if t)[-400:]
+                    _fail(f"Python packages {system} py{py}: {pkg} failed: " + why, retry=bool(_PIP_NET.search(why)))
             n = len([x for x in os.listdir(dest) if x.endswith(".whl")])
             _log(f"Python packages {system} py{py}: {done} package(s) up to date, {n} wheel(s) in the folder")
     # tidy: wheels none of the last N runs needed go (a newer version replaced them); never after a failure
@@ -992,6 +1090,8 @@ def _run_wheels(http, cfg):
     except (OSError, ValueError):
         runs = []
     runs = [r for r in runs if isinstance(r, dict)][-(cfg["keep"]["wheels"] - 1):] if cfg["keep"]["wheels"] > 1 else []
+    if cfg.get("_retry"):
+        return          # an early re-run isn't one of the "runs" replaced wheels are kept for: no history, no tidying
     runs.append({d: sorted(v) for d, v in used.items()})
     with open(_runs_path() + ".tmp", "w", encoding="utf-8") as f:
         json.dump(runs, f)
@@ -1067,7 +1167,8 @@ def _pull(http, ref):
                 msg = r.json().get("message") or r.text[:300]
             except ValueError:
                 msg = r.text[:300]
-            _log(f"Docker {ref}: not pulled: {msg[:200]}")
+            _fail(f"Docker {ref}: not pulled: {msg[:200]}",
+                  retry=r.status_code in _RETRY_STATUS or bool(_NET_TEXT.search(msg or "")))
             return False
         err, finished = None, False
         for line in r.iter_lines():
@@ -1092,10 +1193,10 @@ def _pull(http, ref):
             done, total = sum(c for c, _ in layers.values()), sum(t for _, t in layers.values())
             _state.update(done=done, total=total, speed=done / max(time.time() - t0, 0.1))
     if err:
-        _log(f"Docker {ref}: pull failed: {err[:200]}")
+        _fail(f"Docker {ref}: pull failed: {err[:200]}", retry=bool(_NET_TEXT.search(err)))
         return False
     if not finished:        # the stream was cut (Docker or the proxy restarted): tried again at the next run
-        _log(f"Docker {ref}: the pull didn't finish; it is tried again at the next run")
+        _fail(f"Docker {ref}: the pull didn't finish; it is tried again at the next run", retry=True)
         return False
     _log(f"Docker {ref}: pulled onto the NAS")
     return True
@@ -1128,7 +1229,7 @@ def _pull_wanted(http, cfg):
         except Stopped:
             raise
         except Exception as e:
-            _log(f"Docker {ref}: not pulled: {e}")
+            _fail(f"Docker {ref}: not pulled: {e}")
 
 
 def _docker_get(http, path, **kw):
@@ -1188,7 +1289,7 @@ def _run_docker(http, cfg):
         if os.path.isfile(dest):
             continue
         if _free(dest) - size < MIN_FREE:
-            _log(f"Docker {tag}: not enough free space, left for later")
+            _fail(f"Docker {tag}: not enough free space, left for later", retry=False)
             continue
         nasload.wait_quiet(_stop, note=_note_busy)
         _state.update(file=f"{tag} (docker save)", done=0, total=size, speed=0.0)
@@ -1341,10 +1442,12 @@ def ensure_folders():
 
 
 # ---------- runs ----------
-def _run(parts):
+def _run(parts, retry=False):
     http = _session()
+    ok_parts, stopped_by_hand = set(), False
     try:
         cfg = settings()
+        cfg["_retry"] = retry
         for p, label in PARTS:
             if p not in parts:
                 continue
@@ -1352,49 +1455,130 @@ def _run(parts):
                 _log("Stopped: " + storage.reason())
                 break
             _state.update(part=label, file=None, waiting=None)
+            f0 = _state["retryable"]
             try:
                 RUNNERS[p](http, cfg)
             except Stopped as e:
                 _log(f"Stopped ({e}); the next run carries on where it stopped")
                 break
             except Exception as e:
-                _log(f"{label}: failed: {e}")
+                _fail(f"{label}: failed: {e}")
+            if _state["retryable"] == f0:
+                ok_parts.add(p)         # finished, or failed only in ways an early re-run wouldn't fix
         else:
-            _log("Done.")
+            _log("Done." if not _state["failures"] else "Done, but something failed (see above).")
     finally:
-        _state.update(running=False, part=None, file=None, waiting=None, at=time.time())
+        # Stop cancels the early re-run; Pause everything (which also sets the stop flag) only delays it: it is booked
+        # RETRY_HOURS on, and nothing starts while paused
+        stopped_by_hand = _stop.is_set() and _stop_by_hand[0]
+        try:
+            _after_run(parts, ok_parts, stopped_by_hand)
+        finally:
+            _state.update(running=False, part=None, file=None, waiting=None, at=time.time())
+
+
+def clear_retry(cur):
+    cur["retry_at"], cur["retries"], cur["retry_parts"] = 0, 0, []
+
+
+def _after_run(parts, ok_parts, stopped_by_hand):
+    """Book or clear the early re-run. The tabs of this run that failed or didn't finish are added to it and the ones
+    that finished well are taken off (a run of one tab leaves the others' re-run as it was). With nothing left, after
+    Stop, or with automatic runs off, it is cleared; otherwise it is RETRY_HOURS later, RETRY_MAX times in a row."""
+    try:
+        with _settings_lock:
+            cur = settings(strict=True)
+            # a tab switched off since isn't pending any more (only this run's own tabs and enabled ones are)
+            pending = ((set(cur["retry_parts"]) | set(parts)) & set(_enabled(cur))) - set(ok_parts)
+            if stopped_by_hand or not cur["auto"] or not pending:
+                clear_retry(cur)
+            elif cur["retry_at"] and pending <= set(cur["retry_parts"]) and not set(parts) - set(ok_parts):
+                cur["retry_parts"] = [p for p, _ in PARTS if p in pending]   # a clean run of another tab: the
+                                                                              # booked re-run keeps its time
+            elif cur["retries"] < RETRY_MAX:
+                cur["retry_at"], cur["retry_parts"] = time.time() + RETRY_HOURS * 3600, [p for p, _ in PARTS if p in pending]
+                labels = ", ".join(dict(PARTS)[p] for p in cur["retry_parts"])
+                _log(f"Not finished: {labels}. Trying again at "
+                     f"{time.strftime('%d/%m %H:%M', time.localtime(cur['retry_at']))} ({cur['retries'] + 1} of {RETRY_MAX}); "
+                     "part downloads carry on where they stopped")
+            else:
+                clear_retry(cur)
+                _log(f"Not finished; the {RETRY_MAX} early re-runs are used up, so it waits for the next regular run")
+            save_settings(cur)
+    except (OSError, ValueError):
+        pass
+
+
+def _due(cur, now=None):
+    """'run' (the regular check), 'retry' (the early re-run after failures) or None."""
+    now = time.time() if now is None else now
+    if not cur["auto"]:
+        return None
+    if now - cur["last_auto"] >= cur["every_days"] * 86400:
+        return "run"
+    if cur.get("retry_at") and now >= cur["retry_at"]:
+        return "retry"
+    return None
+
+
+def _enabled(cfg):
+    return [p for p, _ in PARTS if cfg["parts"].get(p) and (p != "docker" or DOCKER_API)]
 
 
 def start(parts=None, auto=False):
     """Fetch what is missing or new, in the background. parts=None: every part that is on.
-    auto: the scheduled run; only if turned on and due."""
+    auto: the scheduled run (or the early re-run of what didn't finish); only if turned on and due."""
+    retry = False
     with _lock:
         if _state["running"]:
             return False
         if auto:
             with _settings_lock:
                 cur = settings(strict=True)
-                if not cur["auto"] or time.time() - cur["last_auto"] < cur["every_days"] * 86400:
+                if not cur["auto"]:
+                    if cur["retry_at"] or cur["retry_parts"]:
+                        clear_retry(cur)           # turned off: a stale re-run must not fire when it's turned on again
+                        save_settings(cur)
+                    return False
+                due = _due(cur)
+                if not due:
                     return False
                 if not storage.ok():
                     return False
-                cur["last_auto"] = time.time()
+                if due == "run":
+                    parts = _enabled(cur)
+                    if not parts:
+                        return False
+                    cur["last_auto"], cur["retries"] = time.time(), 0
+                else:
+                    parts = [p for p in _enabled(cur) if p in cur["retry_parts"]]
+                    if not parts or cur["retries"] >= RETRY_MAX:
+                        clear_retry(cur)           # nothing left to retry, or tried enough: the regular run does it
+                        save_settings(cur)
+                        return False
+                    cur["retries"] += 1
+                    retry = True
+                # booked before the run, so a run cut short by a restart is tried again too (cleared when it ends well)
+                cur["retry_at"] = time.time() + RETRY_HOURS * 3600
+                cur["retry_parts"] = [p for p, _ in PARTS if p in set(cur["retry_parts"]) | set(parts)]
                 save_settings(cur)
         elif not storage.ok():
             return False
-        cfg = settings(strict=parts is None)
-        parts = [p for p, _ in PARTS if (parts is None and cfg["parts"].get(p) and (p != "docker" or DOCKER_API))
-                 or (parts and p in parts)]
+        else:
+            cfg = settings(strict=parts is None)
+            parts = [p for p in _enabled(cfg)] if parts is None else [p for p, _ in PARTS if p in parts]
         if not parts:
             return False
         _stop.clear()
-        _state.update(running=True, error=None, done=0, total=0, speed=0.0)
-        _log("Starting: " + ", ".join(dict(PARTS)[p] for p in parts))
-    threading.Thread(target=_run, args=(parts,), daemon=True).start()
+        _stop_by_hand[0] = False
+        _state.update(running=True, error=None, done=0, total=0, speed=0.0, failures=0, retryable=0)
+        _log(("Trying again: " if retry else "Starting: ") + ", ".join(dict(PARTS)[p] for p in parts))
+    threading.Thread(target=_run, args=(parts, retry), daemon=True).start()
     return True
 
 
-def stop():
+def stop(by_hand=True):
+    _stop_by_hand[0] = _stop_by_hand[0] or by_hand     # Stop stays Stop if Pause everything follows
     _stop.set()
 
 
@@ -1406,7 +1590,11 @@ def next_auto(cfg=None):
     cfg = cfg or settings()
     if not cfg["auto"]:
         return None
-    return max(time.time(), cfg["last_auto"] + cfg["every_days"] * 86400)
+    nxt = cfg["last_auto"] + cfg["every_days"] * 86400
+    if (cfg.get("retry_at") and not _state["running"] and cfg.get("retries", 0) < RETRY_MAX
+            and set(cfg.get("retry_parts") or []) & set(_enabled(cfg))):     # while running, it's only the marker for a cut-short run
+        nxt = min(nxt, cfg["retry_at"])
+    return max(time.time(), nxt)
 
 
 def _auto_loop():

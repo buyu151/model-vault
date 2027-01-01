@@ -13,6 +13,7 @@ import time
 from datetime import datetime
 
 import pytest
+import requests
 from werkzeug.serving import make_server
 from flask import Flask, Response, request, abort
 
@@ -8422,3 +8423,340 @@ def test_installers_magnitude():
     owner = lambda n: next(sid for rx, sid in installers.IMPORT_RULES if re.search(rx, n, re.I))  # noqa: E731
     assert owner("magnitude-desktop-windows-x64-0.3.55.exe") == "magnitude-win"
     assert owner("magnitude-desktop_0.3.55-126_amd64.deb") == "magnitude-linux"
+
+
+class _FakeResp:
+    def __init__(self, status, body, cut_after=None, text=""):
+        self.status_code, self._body, self._cut, self.text = status, body, cut_after, text
+        self.content = text.encode()
+        self.headers = {"Content-Length": str(len(body))} if body else {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(str(self.status_code), response=self)
+
+    def iter_content(self, n):
+        sent = 0
+        for i in range(0, len(self._body), 100):
+            if self._cut is not None and sent >= self._cut:
+                raise requests.exceptions.ConnectionError("Read timed out.")
+            yield self._body[i:i + 100]
+            sent += 100
+
+
+class _FakeHttp:
+    def __init__(self, data, cuts):
+        self.data, self.cuts, self.ranges = data, list(cuts), []
+
+    def get(self, url, headers=None, **kw):
+        m = re.match(r"bytes=(\d+)-", (headers or {}).get("Range", ""))
+        start = int(m.group(1)) if m else 0
+        self.ranges.append(start)
+        cut = self.cuts.pop(0) if self.cuts else None
+        return _FakeResp(206 if start else 200, self.data[start:], cut)
+
+
+def test_offline_listing_reads_single_quoted_links():
+    """NVIDIA's redist folder lists files as href='redistrib_13.5.1.json': these were missed before v5.27.2,
+    so CUDA and cuDNN were never downloaded ("no redistrib_<version>.json")."""
+    import offline
+
+    class H:
+        def get(self, url, **kw):
+            return _FakeResp(200, b"", text="<a href='redistrib_13.4.3.json'>a</a> <A HREF=\"redistrib_13.5.1.json\">b</a>"
+                                             " <a href=redistrib_13.5.0.json>c</a> <a href='../'>up</a>")
+    assert offline._listing(H(), "x/") == ["redistrib_13.4.3.json", "redistrib_13.5.1.json", "redistrib_13.5.0.json"]
+
+
+def test_offline_fetch_carries_on_after_a_stall(monkeypatch, tmp_path):
+    """A mirror that stops sending mid-file (Read timed out) is asked again from where it stopped, in the same run,
+    and the SHA-256 still covers the whole file."""
+    import offline
+    monkeypatch.setattr(offline, "STALL_WAIT", 0)
+    monkeypatch.setattr(offline, "MIN_FREE", 0)
+    data = os.urandom(5000)
+    http = _FakeHttp(data, [1000, 1500, None])      # cut twice, then the rest
+    dest = str(tmp_path / "book.zim")
+    assert offline.fetch(http, "u", dest, sha256=hashlib.sha256(data).hexdigest()) == "new"
+    assert open(dest, "rb").read() == data
+    assert http.ranges == [0, 1000, 2500]
+    assert "connection lost at" in "\n".join(offline.LOG.lines(10))
+
+
+def test_offline_fetch_gives_up_without_progress_and_keeps_the_part(monkeypatch, tmp_path):
+    import offline
+    monkeypatch.setattr(offline, "STALL_WAIT", 0)
+    monkeypatch.setattr(offline, "MIN_FREE", 0)
+    data = os.urandom(5000)
+    http = _FakeHttp(data, [1000] + [0] * 20)        # some bytes, then nothing more on every try
+    dest = str(tmp_path / "book.zim")
+    with pytest.raises(requests.exceptions.ConnectionError):
+        offline.fetch(http, "u", dest)
+    assert len(http.ranges) == 1 + offline.STALL_RETRIES       # the first try, then STALL_RETRIES more
+    assert open(dest + ".part", "rb").read() == data[:1000]       # kept for the next try
+    assert not os.path.exists(dest)
+
+
+def test_offline_fetch_unreachable_server_gets_one_short_retry(monkeypatch, tmp_path):
+    """A host that can't be reached (or answers 503) gets one more try, not the long stall back-off, so an outage
+    doesn't hold the run for hours; other HTTP errors fail at once."""
+    import offline
+    monkeypatch.setattr(offline, "STALL_WAIT", 0)
+
+    class Down:
+        n = 0
+
+        def get(self, url, **kw):
+            Down.n += 1
+            raise requests.exceptions.ConnectionError("refused")
+    with pytest.raises(requests.exceptions.ConnectionError):
+        offline.fetch(Down(), "u", str(tmp_path / "a.zim"))
+    assert Down.n == 2
+
+    class Busy:
+        def __init__(self, status):
+            self.status, self.n = status, 0
+
+        def get(self, url, **kw):
+            self.n += 1
+            return _FakeResp(self.status, b"x")
+    for status, calls in ((503, 2), (404, 1)):
+        b = Busy(status)
+        with pytest.raises(requests.HTTPError):
+            offline.fetch(b, "u", str(tmp_path / f"b{status}.zim"))
+        assert b.n == calls
+
+
+def _retry_cfg(offline, **kw):
+    cfg = offline.settings()
+    cfg.update(auto=True, last_auto=time.time() - 86400, every_days=30, retry_at=0, retries=0, retry_parts=[])
+    cfg["parts"].update({p: p in ("kiwix", "nvidia", "ubuntu") for p, _ in offline.PARTS})
+    cfg.update(kw)
+    offline.save_settings(cfg)
+    return cfg
+
+
+def test_offline_early_retry_after_failures(monkeypatch):
+    """Tabs that failed are tried again RETRY_HOURS later, only those tabs, up to RETRY_MAX times (also when the runs
+    are cut short), without moving the regular date. A clean run of one tab leaves the others' re-run alone;
+    Stop, a run where everything finished, or turning automatic runs off clears it."""
+    import offline
+    saved = offline.settings()
+    ran, fail = [], {"kiwix"}
+
+    def runner(p):
+        def r(http, cfg):
+            ran.append((p, cfg.get("_retry")))
+            if p in fail:
+                offline._fail(f"{p}: failed: test", retry=True)
+        return r
+    monkeypatch.setattr(offline, "RUNNERS", {p: runner(p) for p, _ in offline.PARTS})
+    monkeypatch.setattr(offline.storage, "ok", lambda *a, **k: True)
+
+    def go(**kw):
+        ok = offline.start(**kw)
+        wait_for(lambda: not offline._state["running"], timeout=10)
+        return ok
+    try:
+        last = time.time() - 40 * 86400
+        _retry_cfg(offline, last_auto=last)
+        assert go(auto=True)                                   # the regular run: kiwix fails
+        c = offline.settings()
+        assert c["retry_parts"] == ["kiwix"] and c["retries"] == 0 and c["last_auto"] > last
+        assert abs(c["retry_at"] - (time.time() + offline.RETRY_HOURS * 3600)) < 60
+        assert "Done, but something failed" in "\n".join(offline.LOG.lines(10))
+        assert not go(auto=True)                               # not due yet
+        ran.clear()
+        c.update(retry_at=time.time() - 1)
+        offline.save_settings(c)
+        assert offline._due(offline.settings()) == "retry"
+        assert go(auto=True)
+        assert ran == [("kiwix", True)]                        # only what failed, marked as a re-run
+        c = offline.settings()
+        assert c["retries"] == 1 and c["retry_parts"] == ["kiwix"]
+        # a clean manual run of another tab leaves the kiwix re-run booked
+        go(parts=["ubuntu"])
+        assert offline.settings()["retry_parts"] == ["kiwix"] and offline.settings()["retry_at"]
+        # runs cut short (no _after_run) still stop after RETRY_MAX
+        monkeypatch.setattr(offline, "_after_run", lambda *a: None)
+        n = 0
+        for _ in range(offline.RETRY_MAX + 3):
+            c = offline.settings()
+            c.update(retry_at=time.time() - 1)
+            offline.save_settings(c)
+            n += go(auto=True)
+        assert n == offline.RETRY_MAX - 1 and offline.settings()["retry_at"] == 0
+        monkeypatch.undo()
+        monkeypatch.setattr(offline, "RUNNERS", {p: runner(p) for p, _ in offline.PARTS})
+        monkeypatch.setattr(offline.storage, "ok", lambda *a, **k: True)
+        # once kiwix works, the re-run clears everything
+        _retry_cfg(offline, retry_at=time.time() - 1, retry_parts=["kiwix"], retries=2)
+        fail.clear()
+        assert go(auto=True)
+        c = offline.settings()
+        assert c["retry_at"] == 0 and c["retry_parts"] == [] and c["retries"] == 0
+        # Stop clears it; Pause everything doesn't
+        _retry_cfg(offline, retry_parts=["kiwix"], retry_at=time.time() + 100)
+        offline._after_run(["nvidia"], set(), False)
+        assert offline.settings()["retry_parts"] == ["nvidia", "kiwix"]
+        offline._after_run(["nvidia"], set(), True)
+        assert offline.settings()["retry_at"] == 0
+        # turned off: cleared, so turning it on later doesn't fire a stale re-run
+        _retry_cfg(offline, auto=False, retry_parts=["kiwix"], retry_at=time.time() - 1)
+        assert not go(auto=True)
+        assert offline.settings()["retry_parts"] == [] and offline.settings()["retry_at"] == 0
+    finally:
+        offline.save_settings(saved)
+
+
+def test_offline_fetch_retry_edge_cases(monkeypatch, tmp_path):
+    """After a mid-file stall, a reconnect that fails before any data still gets the full set of tries; a server that
+    ignores Range and drops every time can't loop forever (starting again from 0 isn't progress)."""
+    import offline
+    monkeypatch.setattr(offline, "STALL_WAIT", 0)
+    monkeypatch.setattr(offline, "MIN_FREE", 0)
+    data = os.urandom(5000)
+
+    class Flaky(_FakeHttp):
+        def get(self, url, headers=None, **kw):
+            if len(self.ranges) in (1, 2):              # after the stall: two reconnects that time out on the headers
+                self.ranges.append(None)
+                raise requests.exceptions.ReadTimeout("headers")
+            return super().get(url, headers=headers, **kw)
+    http = Flaky(data, [1000, None, None, None])
+    dest = str(tmp_path / "a.zim")
+    assert offline.fetch(http, "u", dest, sha256=hashlib.sha256(data).hexdigest()) == "new"
+    assert open(dest, "rb").read() == data
+
+    class NoRange:
+        n = 0
+
+        def get(self, url, **kw):
+            NoRange.n += 1
+            return _FakeResp(200, data, cut_after=1000)     # always the whole file from 0, cut at 1000
+    with pytest.raises(requests.exceptions.ConnectionError):
+        offline.fetch(NoRange(), "u", str(tmp_path / "b.zim"))
+    assert NoRange.n <= 1 + offline.STALL_RETRIES + 1
+
+
+def test_offline_retry_stop_pause_and_turning_off(c, monkeypatch):
+    import offline
+    saved = offline.settings()
+    try:
+        _retry_cfg(offline, retry_parts=["kiwix"], retry_at=time.time() + 100)
+        offline._stop.clear()
+        offline.stop(by_hand=False)                     # Pause everything: the re-run stays
+        assert offline._stop.is_set() and not offline._stop_by_hand[0]
+        offline.stop()                                  # the Stop button
+        assert offline._stop_by_hand[0]
+        offline._stop.clear()
+        offline._stop_by_hand[0] = False
+        # turning automatic updates off on the page cancels the re-run straight away
+        form = {"csrf": c.token, "what": "main", "every_days": "30"}
+        form.update({"part_" + p: "on" for p in ("kiwix", "nvidia", "ubuntu")})
+        c.post("/offline/settings", data=form)
+        s = offline.settings()
+        assert not s["auto"] and s["retry_at"] == 0 and s["retry_parts"] == []
+        # a hand-edited offline.json can't break the settings
+        bad = offline.settings()
+        bad.update(retry_parts=[{"x": 1}, "kiwix", "nosuch"], retries="2", retry_at=None)
+        offline.save_settings(bad)
+        s = offline.settings()
+        assert s["retry_parts"] == ["kiwix"] and s["retries"] == 0 and s["retry_at"] == 0
+    finally:
+        offline.save_settings(saved)
+
+
+def test_offline_no_early_retry_for_lasting_failures_and_pause_keeps_it(monkeypatch, tmp_path):
+    """No free space or a checksum that doesn't match won't change in 6 hours: logged, but no early re-run.
+    A pause during a run keeps the re-run; resume=False starts the file again after a stall instead of joining it."""
+    import offline
+    monkeypatch.setattr(offline, "STALL_WAIT", 0)
+    monkeypatch.setattr(offline, "MIN_FREE", 0)
+    data = os.urandom(3000)
+    http = _FakeHttp(data, [1000, None])
+    dest = str(tmp_path / "x.vsix")
+    assert offline.fetch(http, "u", dest, resume=False) == "new"
+    assert http.ranges == [0, 0] and open(dest, "rb").read() == data
+    saved = offline.settings()
+    try:
+        def bad_sum(http_, cfg):
+            offline.fetch(_FakeHttp(data, []), "u", str(tmp_path / "y.iso"), sha256="0" * 64)
+
+        def lasting(http_, cfg):
+            try:
+                bad_sum(http_, cfg)
+            except Exception as e:
+                offline._fail(f"Ubuntu: failed: {e}")
+
+        def paused(http_, cfg):
+            offline.stop(by_hand=False)
+            raise offline.Stopped("everything is paused")
+        monkeypatch.setattr(offline.storage, "ok", lambda *a, **k: True)
+        for runner, booked in ((lasting, False), (paused, True)):
+            monkeypatch.setattr(offline, "RUNNERS", {p: runner for p, _ in offline.PARTS})
+            _retry_cfg(offline)
+            assert offline.start(["ubuntu"])
+            wait_for(lambda: not offline._state["running"], timeout=10)
+            s = offline.settings()
+            assert bool(s["retry_at"]) is booked and (s["retry_parts"] == ["ubuntu"]) is booked
+        assert "SHA-256 doesn't match" in "\n".join(offline.LOG.lines(20))
+    finally:
+        offline.save_settings(saved)
+
+
+def test_offline_only_network_hiccups_book_an_early_rerun():
+    """A stall, a refused connection or a busy server books the early re-run; not found, a certificate problem or
+    a pip package with no wheel waits for the regular run (but still counts for "Done, but something failed")."""
+    import offline
+
+    def judged(exc):
+        offline._state.update(failures=0, retryable=0)
+        try:
+            raise exc
+        except Exception:
+            offline._fail("x: failed")
+        return offline._state["retryable"], offline._state["failures"]
+    busy, missing = _FakeResp(503, b""), _FakeResp(404, b"")
+    assert judged(requests.exceptions.ConnectionError("Read timed out.")) == (1, 1)
+    assert judged(requests.exceptions.ChunkedEncodingError("reset")) == (1, 1)
+    assert judged(requests.HTTPError("503", response=busy)) == (1, 1)
+    assert judged(requests.HTTPError("404", response=missing)) == (0, 1)
+    assert judged(requests.exceptions.SSLError("CERTIFICATE_VERIFY_FAILED")) == (0, 1)
+    assert judged(offline.NoRetry("SHA-256 doesn't match")) == (0, 1)
+    assert judged(RuntimeError("not found on the Marketplace")) == (0, 1)
+    assert offline._PIP_NET.search("ReadTimeoutError: HTTPSConnectionPool: Read timed out.")
+    assert not offline._PIP_NET.search("ERROR: No matching distribution found for foo")
+
+
+def test_offline_network_text_and_status_line(monkeypatch, tmp_path):
+    """Docker and PyTorch-index network trouble books the early re-run; the status line during a stall wait says
+    what happened instead of blaming the NAS."""
+    import offline
+    offline._stop.clear()
+    offline._stop_by_hand[0] = False
+    assert offline._NET_TEXT.search("Get https://registry-1.docker.io/v2/: net/http: TLS handshake timeout")
+    assert not offline._NET_TEXT.search("manifest for foo/bar:latest not found: manifest unknown")
+
+    class Down:
+        def get(self, url, **kw):
+            raise requests.exceptions.ConnectionError("refused")
+    with pytest.raises(requests.exceptions.ConnectionError):
+        offline._torch_index(Down(), "auto")
+    offline._note_busy("disk")
+    assert offline._state["waiting"] == "the NAS is busy (disk)"
+    offline._note_busy(None)                            # the wait is over: nothing shown
+    assert offline._state["waiting"] is None
+    monkeypatch.setattr(offline, "STALL_WAIT", 0)
+    seen = []
+    monkeypatch.setattr(offline._stop, "wait", lambda t: seen.append(offline._state["waiting"]))
+    with pytest.raises(requests.exceptions.ConnectionError):
+        offline.fetch(Down(), "u", str(tmp_path / "a.zim"))
+    assert seen == ["the server didn't answer, trying again in 0 s"]
+    offline._state["waiting"] = None
