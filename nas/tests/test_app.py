@@ -8645,6 +8645,70 @@ def test_offline_fetch_retry_edge_cases(monkeypatch, tmp_path):
     assert NoRange.n <= 1 + offline.STALL_RETRIES + 1
 
 
+def test_offline_fetch_big_gains_dont_use_up_the_tries(monkeypatch, tmp_path):
+    """A flaky mirror that brings 1 GB or more before each drop (a big Kiwix book) isn't stopped by the cap on tries
+    per file; one that creeps forward in small steps still is, and so is one that makes the file start again from 0."""
+    import offline
+    monkeypatch.setattr(offline, "STALL_WAIT", 0)
+    monkeypatch.setattr(offline, "MIN_FREE", 0)
+    monkeypatch.setattr(offline, "STALL_MAX_TOTAL", 3)
+    monkeypatch.setattr(offline, "STALL_GAIN", 500)
+    data = os.urandom(5000)
+    cuts = [500] * 8 + [None]                            # 8 drops, each after 500 bytes: more than the cap of 3
+    http = _FakeHttp(data, cuts)
+    dest = str(tmp_path / "big.zim")
+    assert offline.fetch(http, "u", dest, sha256=hashlib.sha256(data).hexdigest()) == "new"
+    assert open(dest, "rb").read() == data and len(http.ranges) == 9
+    # small steps (100 bytes each) still stop at the cap, and the part is kept
+    http = _FakeHttp(data, [100] * 20)
+    with pytest.raises(requests.exceptions.ConnectionError):
+        offline.fetch(http, "u", str(tmp_path / "small.zim"))
+    assert len(http.ranges) == 1 + offline.STALL_MAX_TOTAL
+    assert os.path.getsize(str(tmp_path / "small.zim") + ".part") == 100 * len(http.ranges)
+    # the gain is measured per try, not from the start of the run: small steps that add up past it still count
+    http = _FakeHttp(data, [200] * 20)
+    with pytest.raises(requests.exceptions.ConnectionError):
+        offline.fetch(http, "u", str(tmp_path / "steps.zim"))
+    assert len(http.ranges) == 1 + offline.STALL_MAX_TOTAL
+    # whenever the file has to start again from 0, a big gain isn't exempt: each drop gets further than the last
+    # (so the 5-in-a-row rule never stops it) and only the cap of 3 can, after 1 + 3 connections
+    monkeypatch.setattr(offline, "STALL_RETRIES", 50)
+    growing = [600 * (i + 1) for i in range(8)]
+    http = _FakeHttp(data, growing)                      # resume=False: no checksum to catch a bad join
+    with pytest.raises(requests.exceptions.ConnectionError):
+        offline.fetch(http, "u", str(tmp_path / "again.zim"), resume=False)
+    assert len(http.ranges) == 1 + offline.STALL_MAX_TOTAL
+
+    class NoRange(_FakeHttp):                            # ignores Range: always the whole file, with a 200
+        def get(self, url, headers=None, **kw):
+            self.ranges.append(0)
+            return _FakeResp(200, self.data, self.cuts.pop(0) if self.cuts else None)
+    http = NoRange(data, growing)
+    with pytest.raises(requests.exceptions.ConnectionError):
+        offline.fetch(http, "u", str(tmp_path / "norange.zim"))
+    # the first connection (from 0, nothing to ignore) is real progress; every later one restarts, so it counts
+    assert len(http.ranges) == 2 + offline.STALL_MAX_TOTAL
+
+    class Gzip(_FakeHttp):                               # a compressed reply: its byte offsets aren't the file's
+        def get(self, url, headers=None, **kw):
+            r = super().get(url, headers=headers, **kw)
+            r.headers["Content-Encoding"] = "gzip"
+            return r
+    http = Gzip(data, growing)
+    with pytest.raises(requests.exceptions.ConnectionError):
+        offline.fetch(http, "u", str(tmp_path / "gzip.zim"))
+    assert len(http.ranges) == 1 + offline.STALL_MAX_TOTAL
+
+    # a busy NAS re-asks every BUSY_EVERY bytes (less than the gain): what came in over those re-asks adds up
+    import nasload
+    monkeypatch.setattr(offline, "STALL_MAX_TOTAL", 1)
+    monkeypatch.setattr(offline, "BUSY_EVERY", 300)
+    monkeypatch.setattr(nasload, "wait_quiet", lambda *a, **k: True)
+    http = _FakeHttp(data, [None, 200] * 20)             # 300 bytes, busy re-ask, 200 more, drop: 500 per try
+    assert offline.fetch(http, "u", str(tmp_path / "busy.zim"), sha256=hashlib.sha256(data).hexdigest()) == "new"
+    assert open(str(tmp_path / "busy.zim"), "rb").read() == data
+
+
 def test_offline_retry_stop_pause_and_turning_off(c, monkeypatch):
     import offline
     saved = offline.settings()

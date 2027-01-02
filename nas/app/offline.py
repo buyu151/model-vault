@@ -147,7 +147,8 @@ _stop_by_hand = [False]         # Stop pressed (cancels the early re-run), as op
 # A server that can't be reached at all (or answers 429/5xx) gets one short try more, so an outage doesn't hold the run.
 STALL_RETRIES = int(os.environ.get("OFFLINE_STALL_RETRIES", "5"))
 STALL_WAIT = 30
-STALL_MAX_TOTAL = 30            # tries per file in one run, whatever the progress
+STALL_MAX_TOTAL = 30            # tries per file in one run; a drop after STALL_GAIN or more, joined on, doesn't count
+STALL_GAIN = 1024 ** 3          # 1 GB: a connection that brought this much before it dropped was real progress
 _RETRY_STATUS = (429, 500, 502, 503, 504)
 # after a run with failures (or one cut short by a restart), the scheduled check runs again this many hours later,
 # up to RETRY_MAX times in a row, so a part download isn't left waiting a whole month
@@ -404,6 +405,7 @@ def fetch(http, url, dest, sha256=None, size=None, resume=True):
         _state.update(file=f"{name} (checking the part already downloaded)", done=0, total=have)
         _hash_file(part, h)
     tries, total_tries, best, streamed = 0, 0, have, False
+    at, joined = have, True     # where the current connection started (kept over a busy-NAS re-ask), and no restart
     while True:
         _check_stop()
         headers = {"Range": f"bytes={have}-"} if have else {}
@@ -417,6 +419,7 @@ def fetch(http, url, dest, sha256=None, size=None, resume=True):
                     r.raise_for_status()
                     if have and r.status_code != 206:
                         have, h = 0, hashlib.sha256()    # the server ignored the range: start again (not progress)
+                        joined = False
                     mode = "ab" if have else "wb"
                     left = int(r.headers.get("Content-Length") or 0) if "Content-Encoding" not in r.headers else 0
                     total = have + left if left else (size or 0)
@@ -458,15 +461,20 @@ def fetch(http, url, dest, sha256=None, size=None, resume=True):
             if have > best:
                 tries, best = 0, have           # further than ever before: a fresh set of tries
             tries += 1
-            total_tries += 1
+            # a try that brought 1 GB or more since the last drop (busy-NAS re-asks included) was real progress: a slow,
+            # flaky mirror can then finish a big book in one run. Only when this try joined on to the part and the next
+            # one will ask from here (resume on, reply not compressed), never after the file started again from 0.
+            if not (have - at >= STALL_GAIN and joined and resume and not encoded):
+                total_tries += 1
             if total_tries > STALL_MAX_TOTAL:
-                raise                           # however it creeps forward, one file can't hold the run for days
+                raise                           # small steps or restarts from 0 can't hold the run for days
             limit = STALL_RETRIES if streamed else 1    # it never started sending: one more short try
             what = (f"connection lost at {have / 1024 ** 3:.1f} GB" if streamed else "the server didn't answer")
             if streaming and (not resume or encoded):
                 # no checksum to catch a bad join (resume=False), or a compressed reply whose byte offsets aren't
                 # the file's: start the file again rather than join it
                 have, h = 0, hashlib.sha256()
+            at, joined = have, True     # the next connection starts here
             if tries > limit:
                 raise
             wait = STALL_WAIT * 2 ** (tries - 1)
